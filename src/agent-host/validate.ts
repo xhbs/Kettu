@@ -1305,9 +1305,9 @@ function webhookId(o: Fields): string {
 }
 
 /** Highest grant level an external entry (webhook or channel) may reach. */
-function externalMaxLevel(value: unknown): Exclude<BotGrantLevel, 'full'> {
-  if (value !== 'read' && value !== 'write' && value !== 'commands') {
-    throw invalidParams('maxLevel must be read, write or commands')
+function externalMaxLevel(value: unknown): BotGrantLevel {
+  if (!isBotGrantLevel(value)) {
+    throw invalidParams('maxLevel must be read, write, commands or full')
   }
   return value
 }
@@ -1441,6 +1441,9 @@ function botDraft(value: unknown): BotDraft {
       ? {}
       : { effort: o.effort === null ? null : string(o, 'effort', 200) }),
     ...(o.chatLevel === undefined ? {} : { chatLevel: grantLevel(o.chatLevel) }),
+    ...(o.chatMode === undefined
+      ? {}
+      : { chatMode: o.chatMode === null ? null : string(o, 'chatMode', 200) }),
     ...(o.grants === undefined ? {} : { grants: botGrants(o.grants) }),
     ...(o.authorizedHosts === undefined ? {} : { authorizedHosts: o.authorizedHosts }),
     ...(o.unassignedTargetPolicy === undefined
@@ -1478,6 +1481,7 @@ function botChanges(value: unknown): BotChanges {
     'paused',
     'roleMarkdown',
     'chatLevel',
+    'chatMode',
     'notify',
     'collab',
   ])
@@ -1503,6 +1507,9 @@ function botChanges(value: unknown): BotChanges {
   }
   if (o.agentId !== undefined) changes.agentId = agentId(o)
   if (o.chatLevel !== undefined) changes.chatLevel = grantLevel(o.chatLevel)
+  if (o.chatMode !== undefined) {
+    changes.chatMode = o.chatMode === null ? null : string(o, 'chatMode', 200)
+  }
   if (o.model !== undefined) {
     changes.model = o.model === null ? null : string(o, 'model', 200)
   }

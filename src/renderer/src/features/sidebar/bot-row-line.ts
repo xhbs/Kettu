@@ -12,6 +12,7 @@ import {
 } from '@shared/bots'
 import type { Platform } from '@shared/platform'
 import type { AgentId, ConfigOption } from '@shared/thread'
+import { botTaskLists } from '@renderer/features/bots/bot-tasks'
 import { splitQualifier } from '@renderer/features/session/composer/model-list'
 import { collapsedFolderStatus } from './folder-status'
 import type { RowStatus } from './row-status'
@@ -87,7 +88,7 @@ function cleanOneLine(text: string | null | undefined): string {
  * 按优先级返回 Bot 当前最需要被感知的动态状态：
  * 等你 > 失败 > 暂停 > 在做 > 等电脑上线 > 刚完成未读 > 空闲。
  */
-export function botRowLine(bot: BotView, requests: readonly BotRequest[]): BotLine {
+export function botRowLine(bot: BotView, requests: readonly BotRequest[], now: number): BotLine {
   const open = requests.filter((r) => r.archivedAt === null)
   const { rows } = groupBotAttempts(open)
   const newest = (list: BotRequest[]) => list.sort((a, b) => b.updatedAt - a.updatedAt)[0]
@@ -98,7 +99,8 @@ export function botRowLine(bot: BotView, requests: readonly BotRequest[]): BotLi
   if (waiting || bot.needsYouCount > workAsking.length) {
     return { kind: 'needs', title: waiting?.waitingTitle ?? waiting?.title ?? null }
   }
-  const failed = newest(rows.filter((r) => r.status === 'failed'))
+  // A failure only needs attention here while it is visible in the Tasks view.
+  const failed = newest(botTaskLists(requests, now).notDone.filter((r) => r.status === 'failed'))
   if (failed) return { kind: 'failed', title: failed.title }
 
   const working = rows.filter((r) => r.status === 'running' || r.status === 'received')

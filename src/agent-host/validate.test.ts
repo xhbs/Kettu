@@ -14,6 +14,21 @@ function rejects(run: () => unknown): void {
 }
 
 describe('createValidators', () => {
+  it('validates and preserves a Bot default chat mode and its reset', () => {
+    const draft = { name: 'Dev', handle: 'dev', agentId: 'codex', chatMode: 'agent-full-access' }
+    expect(posix['bots.create'](draft)).toMatchObject(draft)
+    for (const chatMode of ['workspace-write', 'agent-full-access', null]) {
+      expect(posix['bots.update']({ botId: 'bot-1', changes: { chatMode } })).toEqual({
+        botId: 'bot-1',
+        changes: { chatMode },
+      })
+    }
+    for (const chatMode of ['', 1, {}, 'x'.repeat(201)]) {
+      rejects(() => posix['bots.create']({ ...draft, chatMode }))
+      rejects(() => posix['bots.update']({ botId: 'bot-1', changes: { chatMode } }))
+    }
+  })
+
   it('has a validator for every method', () => {
     expect(Object.keys(posix).sort()).toEqual([...HOST_METHODS].sort())
   })
@@ -3646,7 +3661,7 @@ describe('worktree requests', () => {
     const botId = 'bot-aabbcc112233'
     const channelKey = 'plugin:telegram:main'
 
-    for (const maxLevel of ['read', 'write', 'commands'] as const) {
+    for (const maxLevel of ['read', 'write', 'commands', 'full'] as const) {
       expect(
         posix['bots.channelBind']({
           botId,
@@ -3707,7 +3722,7 @@ describe('worktree requests', () => {
       binding: { enabled: true },
     })
 
-    for (const bad of ['full', 'admin', '', null, 123, true]) {
+    for (const bad of ['admin', '', null, 123, true]) {
       rejects(() =>
         posix['bots.channelBind']({
           botId,
@@ -3715,6 +3730,36 @@ describe('worktree requests', () => {
           binding: { maxLevel: bad },
         }),
       )
+    }
+  })
+
+  it('accepts webhook grant levels through full access and rejects invalid ceilings', () => {
+    const botId = 'bot-aabbcc112233'
+    const webhookId = 'A'.repeat(24)
+    const webhook = { name: 'CI', instruction: 'Check the build.' }
+
+    for (const maxLevel of ['read', 'write', 'commands', 'full'] as const) {
+      expect(posix['bots.webhookCreate']({ botId, webhook: { ...webhook, maxLevel } })).toEqual({
+        botId,
+        webhook: { ...webhook, maxLevel },
+      })
+      expect(posix['bots.webhookUpdate']({ botId, webhookId, changes: { maxLevel } })).toEqual({
+        botId,
+        webhookId,
+        changes: { maxLevel },
+      })
+    }
+
+    expect(posix['bots.webhookCreate']({ botId, webhook })).toEqual({ botId, webhook })
+    expect(posix['bots.webhookUpdate']({ botId, webhookId, changes: { enabled: true } })).toEqual({
+      botId,
+      webhookId,
+      changes: { enabled: true },
+    })
+
+    for (const maxLevel of ['admin', '', null, 123, true]) {
+      rejects(() => posix['bots.webhookCreate']({ botId, webhook: { ...webhook, maxLevel } }))
+      rejects(() => posix['bots.webhookUpdate']({ botId, webhookId, changes: { maxLevel } }))
     }
   })
 })

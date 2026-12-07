@@ -42,13 +42,14 @@ import { toast } from '@renderer/components/ui/toast'
 import { BotAvatar, type BotAvatarSize } from '@renderer/features/bots/bot-avatar'
 import { DeleteBotDialog } from '@renderer/features/bots/delete-bot-dialog'
 import { useBotChannels } from '@renderer/features/bots/bot-page-model'
+import { startOfDay } from '@renderer/features/bots/bot-tasks'
 import { ChannelMark } from '@renderer/features/bots/channel-mark'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { HostIcon } from '@renderer/features/settings/remote-parts'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { shortAgo } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
-import { useNow } from '@renderer/lib/use-now'
+import { useClock, useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
 import { agentName } from '@renderer/stores/agents'
@@ -378,7 +379,8 @@ const BotRow = memo(function BotRow({
     [bot.agentId, bot.model, modelChoices],
   )
 
-  const line = useMemo(() => botRowLine(bot, requests), [bot, requests])
+  const today = useClock(startOfDay)
+  const line = useMemo(() => botRowLine(bot, requests, today), [bot, requests, today])
   const idleSummary = useMemo(
     () => botIdleSummary(bot, openChats, chatSummaries, requests),
     [bot, openChats, chatSummaries, requests],

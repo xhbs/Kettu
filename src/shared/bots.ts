@@ -1173,6 +1173,8 @@ export interface Bot {
   chats?: BotChat[]
   /** The level new chats start at; absent means `DEFAULT_BOT_CHAT_LEVEL`. */
   chatLevel?: BotGrantLevel
+  /** Native mode for new personal chats on `agentId`; absent keeps the level-based default. */
+  chatMode?: string | null
   /** Which notifications it shows; absent means all of them. */
   notify?: BotNotify
   /** Hand-offs from other Bots and privacy; absent means the defaults. */
@@ -1315,6 +1317,8 @@ export interface BotDraft {
   createdBy?: BotCreatedBy
   /** The level new chats start at. */
   chatLevel?: BotGrantLevel
+  /** Native mode for new personal chats on the Bot's agent. */
+  chatMode?: string | null
 }
 
 /** Partial update payload for an existing Bot. */
@@ -1340,6 +1344,8 @@ export interface BotChanges {
   paused?: boolean
   /** The level new chats start at; chats already open keep theirs. */
   chatLevel?: BotGrantLevel
+  /** Native mode for new personal chats; null restores the level-based default. */
+  chatMode?: string | null
   /** The switches given replace the kept ones. */
   notify?: Partial<BotNotify>
   /** The collaboration switches given replace the kept ones. */

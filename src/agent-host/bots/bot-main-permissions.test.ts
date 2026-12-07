@@ -189,6 +189,42 @@ describe("A Bot main chat's permissions in its workspace", () => {
     return { sessions, getTarget: () => target, setConfigCalls }
   }
 
+  it('uses the saved chat mode, permits an override, and isolates outside chats', async () => {
+    const { sessions, setConfigCalls } = createHarness({
+      agentId: 'codex',
+      initialConfig: [
+        {
+          id: 'mode',
+          name: 'Mode',
+          category: 'mode',
+          type: 'select',
+          value: 'workspace-write',
+          choices: [
+            { value: 'read-only', name: 'Read only' },
+            { value: 'workspace-write', name: 'Workspace access' },
+            { value: 'agent-full-access', name: 'Full access' },
+          ],
+        },
+      ],
+    })
+    await sessions.load()
+    const bot = makeBot({ agentId: 'codex', chatMode: 'agent-full-access' })
+    const params = { bot, workspaceDir, workspaceScoped: true, title: bot.name }
+
+    await sessions.createBotMainSession(params)
+    expect(setConfigCalls).toContainEqual({ optionId: 'mode', value: 'agent-full-access' })
+
+    setConfigCalls.length = 0
+    await sessions.createBotMainSession({ ...params, mode: 'read-only' })
+    expect(setConfigCalls).toContainEqual({ optionId: 'mode', value: 'read-only' })
+    expect(setConfigCalls).not.toContainEqual({ optionId: 'mode', value: 'agent-full-access' })
+
+    setConfigCalls.length = 0
+    await sessions.createBotMainSession({ ...params, outside: true, level: 'write' })
+    expect(setConfigCalls).toContainEqual({ optionId: 'mode', value: 'workspace-write' })
+    expect(setConfigCalls).not.toContainEqual({ optionId: 'mode', value: 'agent-full-access' })
+  })
+
   it('allows reads, edits and commands inside workspaceDir and never outside it', async () => {
     const { sessions, getTarget } = createHarness()
     await sessions.load()

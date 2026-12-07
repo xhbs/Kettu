@@ -21,7 +21,7 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
-import { isFullAccessMode } from '@shared/agents'
+import { harnessOf, isFullAccessMode, type AgentId } from '@shared/agents'
 import { highestGrantLevel } from '@shared/bot-grants'
 import {
   BOT_WORKING_STATUSES,
@@ -1536,13 +1536,21 @@ function ChatMenuTitle({ chat }: { chat: BotChat }) {
 
 /** 依据 Bot 对话预设级别，为未启动会话挑选与后端一致的默认原生权限模式值。 */
 function defaultBotEmptyMode(
+  agentId: AgentId,
   choices: readonly SelectOption['choices'][number][],
   level: BotGrantLevel,
 ): string | null {
   const findBy = (pred: (value: string) => boolean): string | null =>
     choices.find((choice) => pred(choice.value))?.value ?? null
   if (level === 'full') return findBy((v) => isFullAccessMode(v))
-  if (level === 'commands') return findBy((v) => v === 'auto' || v === 'agent')
+  const harness = harnessOf(agentId)
+  if (harness === 'claude-code') return findBy((v) => v === 'default')
+  if (harness === 'codex') {
+    return findBy((v) => v === (level === 'read' ? 'read-only' : 'workspace-write'))
+  }
+  if (level === 'commands') {
+    return findBy((v) => v === 'auto' || v === 'agent') ?? findBy((v) => v === 'workspace-write')
+  }
   if (level === 'write') {
     return findBy((v) => v === 'accept-edits' || v === 'acceptEdits' || v === 'workspace-write')
   }
@@ -1622,11 +1630,18 @@ export function BotEmptyComposer({
   const emptyMode = useMemo<SelectOption | undefined>(() => {
     if (!rawMode) return undefined
     const chosen =
-      start.mode && rawMode.choices.some((choice) => choice.value === start.mode)
-        ? start.mode
-        : (defaultBotEmptyMode(rawMode.choices, chatLevel) ?? String(rawMode.value))
-    return { ...rawMode, value: chosen }
-  }, [rawMode, start.mode, chatLevel])
+      start.mode ??
+      (!chatOutside && start.agentId === bot.agentId ? bot.chatMode : null) ??
+      defaultBotEmptyMode(start.agentId, rawMode.choices, chatLevel) ??
+      String(rawMode.value)
+    return {
+      ...rawMode,
+      value: chosen,
+      choices: rawMode.choices.some((choice) => choice.value === chosen)
+        ? rawMode.choices
+        : [...rawMode.choices, { value: chosen, name: chosen }],
+    }
+  }, [rawMode, start.mode, start.agentId, bot.agentId, bot.chatMode, chatLevel, chatOutside])
   const modeControl = useModeControl(
     emptyMode,
     (_optionId, next) => {

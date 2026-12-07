@@ -28,6 +28,7 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { ExtraProps } from 'streamdown'
+import { isFullAccessMode } from '@shared/agents'
 import {
   BOT_HANDLE_RE,
   BOT_NAME_CHARS,
@@ -62,13 +63,28 @@ import { toast } from '@renderer/components/ui/toast'
 import { minutesLabel, scheduleWords } from '@renderer/features/routines/model'
 import { Markdown } from '@renderer/features/session/markdown'
 import { TurnDots } from '@renderer/features/session/turn-dots'
-import { DangerButton, Pill, SetButton, SettingSwitch } from '@renderer/features/settings/controls'
+import { isSelect } from '@renderer/features/session/composer/options'
+import { readFirstOptions } from '@renderer/features/session/new-session/prepared'
+import { useStartConfig } from '@renderer/features/session/new-session/use-start-config'
+import {
+  DangerButton,
+  Pill,
+  SetButton,
+  SettingSelect,
+  SettingSwitch,
+} from '@renderer/features/settings/controls'
 import { EmptyRow, GroupLabel, GroupNote, RowGroup } from '@renderer/features/settings/rows'
 import { errorMessage, host } from '@renderer/lib/host'
 import { mediumAgo, storageBytes } from '@renderer/lib/format'
 import { memoryErrorText } from '@renderer/lib/memory-errors'
 import { fileManagerName, isWeb } from '@renderer/lib/platform'
 import { agentName } from '@renderer/stores/agents'
+import {
+  agentKey,
+  optionsLoaded,
+  optionsOn,
+  useAgentOptionsStore,
+} from '@renderer/stores/agent-options'
 import { useBackLayersStore } from '@renderer/stores/back-layers'
 import { openBotMemoryDoc } from '@renderer/stores/bot-panel'
 import { useBotsStore } from '@renderer/stores/bots'
@@ -485,12 +501,59 @@ const ROLE_COMPONENTS = {
   ),
 }
 
-/**
- * 角色与大脑页：
- * 1. 前置默认对话引擎（Agent 与模型，彻底移除残留 chatLevel）；
- * 2. ROLE.md 职责卡片（保留交付规则自动识别与就地编辑）；
- * 3. Bot 记忆中心（待审外部提案就地审批 + 记忆列表直达 720px 文档化编辑器）。
- */
+function ChatModeRow({ bot, home }: { bot: BotView; home: string | null }) {
+  const { t } = useTranslation('bots')
+  const save = useSave(bot.id)
+  const [saving, setSaving] = useState(false)
+  const entry = useAgentOptionsStore((s) => optionsOn(s, home)[bot.agentId])
+  const loaded = useAgentOptionsStore((s) => optionsLoaded(s, home))
+  const read = useAgentOptionsStore((s) => s.firstReads[agentKey(home, bot.agentId)])
+  const known = !!entry && !entry.provisional
+  useEffect(() => {
+    if (loaded && !known) void readFirstOptions(home, bot.agentId)
+  }, [home, bot.agentId, loaded, known])
+  const config = useStartConfig(bot.agentId, undefined, home)
+  const mode = config?.find((option) => option.category === 'mode' && isSelect(option))
+  const choices = mode && isSelect(mode) ? mode.choices : []
+  const stored = bot.chatMode ?? ''
+  const loading = !loaded || read?.reading === true
+  return (
+    <PlainRow name={t('manage.chatMode')} line={t('manage.chatModeHint')}>
+      <SettingSelect
+        label={t('manage.chatMode')}
+        value={stored}
+        disabled={saving || loading || (choices.length === 0 && !stored)}
+        options={[
+          { value: '', label: loading ? t('manage.chatModeLoading') : t('manage.chatModeDefault') },
+          ...choices.map((choice) => ({
+            value: choice.value,
+            label: choice.name,
+            hint: choice.description,
+            danger: isFullAccessMode(choice.value),
+          })),
+          ...(stored && !choices.some((choice) => choice.value === stored)
+            ? [{ value: stored, label: stored, danger: isFullAccessMode(stored) }]
+            : []),
+        ]}
+        onChange={(chatMode) => {
+          setSaving(true)
+          void save({ chatMode: chatMode || null }).finally(() => setSaving(false))
+        }}
+      />
+      {!loading && choices.length === 0 && (
+        <span role="status" className="text-tertiary">
+          {t('manage.chatModeUnavailable')}
+        </span>
+      )}
+      {read?.error && (
+        <SetButton onClick={() => void readFirstOptions(home, bot.agentId, true)}>
+          {t('manage.chatModeRetry')}
+        </SetButton>
+      )}
+    </PlainRow>
+  )
+}
+
 function BrainPage({
   bot,
   home,
@@ -578,7 +641,7 @@ function BrainPage({
     <>
       <Lede>{t('manage.brainSub', { name: bot.name })}</Lede>
       <div className="k-groups">
-        {/* 1. 默认对话引擎（无残留 chatLevel） */}
+        {/* Default engine and permission mode for new chats. */}
         <Section label={t('manage.brainEngine')} foot={t('manage.brainModeFoot')}>
           <PlainRow name={t('manage.agentAndModel')} line={t('manage.chatAgentHint')}>
             <AgentModelPicker
@@ -591,6 +654,7 @@ function BrainPage({
               className="kbs-agent-field"
             />
           </PlainRow>
+          <ChatModeRow key={bot.agentId} bot={bot} home={home} />
         </Section>
 
         {/* 2. ROLE.md 职责 */}

@@ -179,6 +179,7 @@ function makeHarness(tmpDir: string) {
   }
 
   return {
+    bridge,
     sessions,
     sent,
     cards,
@@ -408,6 +409,44 @@ describe('BotManager chats', () => {
     await third.load()
     expect(botChats(await third.get(bot.id))).toHaveLength(2)
     expect(h.restored).toEqual([topic.sessionId])
+  })
+
+  it('persists the default chat mode and clears it when the default agent changes', async () => {
+    const manager = h.makeManager()
+    const bot = await manager.create({
+      name: 'Dev',
+      handle: 'dev',
+      agentId: 'codex',
+      chatMode: 'workspace-write',
+    })
+    const main = await manager.sendMain({ botId: bot.id, text: 'Hello' })
+    await manager.update(bot.id, { chatMode: 'agent-full-access' })
+    const restored = h.makeManager()
+    await restored.load()
+    expect((await restored.get(bot.id)).chatMode).toBe('agent-full-access')
+    expect((await restored.get(bot.id)).mainSessionId).toBe(main.sessionId)
+    expect(h.levels).toEqual([])
+
+    const { chatId } = await restored.newChat(bot.id)
+    await restored.sendChat({
+      botId: bot.id,
+      chatId,
+      text: 'Other agent',
+      start: { agentId: 'claude-code' },
+    })
+    expect(h.bridge.createMainSession).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        bot: expect.objectContaining({ agentId: 'claude-code', chatMode: null }),
+      }),
+    )
+
+    await restored.update(bot.id, { agentId: 'claude-code' })
+    expect((await restored.get(bot.id)).chatMode).toBeUndefined()
+    await restored.update(bot.id, { chatMode: 'default' })
+    await restored.update(bot.id, { chatMode: null })
+    const cleared = h.makeManager()
+    await cleared.load()
+    expect((await cleared.get(bot.id)).chatMode).toBeUndefined()
   })
 
   it('opens a new chat on its first message with its own agent and the default level', async () => {

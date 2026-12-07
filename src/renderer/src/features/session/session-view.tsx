@@ -774,7 +774,7 @@ function SessionBody({
                     ) : summary.origin === 'subagent' ? (
                       <SubagentBar summary={summary} session={session} />
                     ) : isBotWork ? (
-                      <BotWorkBar summary={summary} />
+                      <BotWorkBar summary={summary} session={session} />
                     ) : sessionIsArchived ? (
                       archivedBar !== undefined ? (
                         archivedBar

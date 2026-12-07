@@ -3154,6 +3154,7 @@ export class BotManager {
       ...(draft.chatLevel && isBotGrantLevel(draft.chatLevel)
         ? { chatLevel: draft.chatLevel }
         : {}),
+      ...(draft.chatMode ? { chatMode: draft.chatMode } : {}),
       ...(roleMarkdown ? { roleChangedAt: now } : {}),
       createdBy,
       createdAt: now,
@@ -3219,15 +3220,20 @@ export class BotManager {
       next.description = changes.description.trim().slice(0, BOT_DESCRIPTION_CHARS)
     }
     if (changes.avatar !== undefined) next.avatar = normalizeBotAvatar(changes.avatar)!
-    // The agent, model, effort and level are what new chats start on; open chats keep their own.
+    // Defaults apply to new chats; open chats keep their own settings.
     if (changes.agentId !== undefined && changes.agentId !== current.agentId) {
       next.agentId = changes.agentId
       if (changes.model === undefined) next.model = null
       if (changes.effort === undefined) next.effort = null
+      delete next.chatMode
     }
     if (changes.model !== undefined) next.model = changes.model
     if (changes.effort !== undefined) next.effort = changes.effort
     if (changes.chatLevel !== undefined) next.chatLevel = changes.chatLevel
+    if (changes.chatMode !== undefined) {
+      if (changes.chatMode === null) delete next.chatMode
+      else next.chatMode = changes.chatMode
+    }
     if (nextGrants !== null) next.grants = nextGrants
     if (changes.limits !== undefined) {
       next.limits = normalizeBotLimits({ ...current.limits, ...changes.limits })
@@ -5368,6 +5374,7 @@ export class BotManager {
       agentId,
       model: start.model !== undefined ? start.model : sameAgent ? bot.model : null,
       effort: start.effort !== undefined ? start.effort : sameAgent ? bot.effort : null,
+      chatMode: sameAgent ? bot.chatMode : null,
     }
   }
 

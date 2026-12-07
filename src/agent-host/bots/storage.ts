@@ -711,6 +711,9 @@ function parseBotJson(raw: unknown): Bot | null {
     ...(defaultChatId ? { defaultChatId } : {}),
     chats,
     ...(isBotGrantLevel(o.chatLevel) ? { chatLevel: o.chatLevel } : {}),
+    ...(typeof o.chatMode === 'string' && o.chatMode.length > 0 && o.chatMode.length <= 200
+      ? { chatMode: o.chatMode }
+      : {}),
     // Kept only once a switch is off, so a Bot with every one on stores none.
     ...(Object.values(notify).includes(false) ? { notify } : {}),
     // Kept only once it differs from a new Bot's, so a Bot saved before it loads unchanged.

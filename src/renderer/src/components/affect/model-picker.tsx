@@ -1456,6 +1456,7 @@ export function ModelPicker({
                       {m.group}
                     </div>
                   )}
+                  {/* Kettu: keep focus in the search until the click picks a model, before an ancestor can close the menu on blur. */}
                   <div
                     id={`${uid}-more-${i}`}
                     role="option"
@@ -1463,6 +1464,7 @@ export function ModelPicker({
                     className="ui-mdpc__fly-row"
                     data-active={i === flyActive ? "" : undefined}
                     onPointerEnter={() => setFlyActive(i)}
+                    onMouseDown={(e) => e.preventDefault()}
                     onClick={() => pickModel(m)}
                   >
                     <Glyph model={m} />

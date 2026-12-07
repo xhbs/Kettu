@@ -5809,11 +5809,13 @@ export class SessionManager {
     await mkdir(params.workspaceDir, { recursive: true })
     const now = this.now()
     const effectiveLevel = params.level ?? BOT_WORKSPACE_LEVEL
+    const requestedMode = params.mode ?? (params.outside ? null : params.bot.chatMode)
     const explicitMode =
-      typeof params.mode === 'string' &&
-      params.mode.length > 0 &&
-      (!params.outside || botModeAllowedByCeiling(params.bot.agentId, params.mode, effectiveLevel))
-        ? params.mode
+      typeof requestedMode === 'string' &&
+      requestedMode.length > 0 &&
+      (!params.outside ||
+        botModeAllowedByCeiling(params.bot.agentId, requestedMode, effectiveLevel))
+        ? requestedMode
         : null
     const agyNativeMode =
       !params.outside && !explicitMode && harnessOf(params.bot.agentId) === 'antigravity'

@@ -96,7 +96,8 @@ export function botDoneWeekStart(now: number): number {
   return now - BOT_DONE_DAYS * DAY_MS
 }
 
-function startOfDay(at: number): number {
+/** The local date boundary shared by the Tasks view and sidebar status. */
+export function startOfDay(at: number): number {
   const date = new Date(at)
   date.setHours(0, 0, 0, 0)
   return date.getTime()
