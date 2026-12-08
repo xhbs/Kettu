@@ -32,7 +32,7 @@ import {
   redrawPictures,
   type Highlight,
 } from '@renderer/viewers/document/doc-plugins'
-import { DocumentCodec } from '@renderer/viewers/document/markdown-doc'
+import { DocumentCodec, type Base } from '@renderer/viewers/document/markdown-doc'
 import {
   CALLOUT_KINDS,
   documentExtensions,
@@ -185,6 +185,8 @@ const readerScroll = new BoundedMap<string, number>(100)
 export default function MarkdownReader({
   viewKey,
   text,
+  editable,
+  onChange,
   preview,
   path,
   sessionId,
@@ -197,6 +199,8 @@ export default function MarkdownReader({
 }: {
   viewKey: string
   text: string
+  editable: boolean
+  onChange: (text: string) => void
   /** The project the file is in, whose images it shows; null for a file outside one. */
   preview: PreviewFile | null
   /** The file as a quote names it. */
@@ -217,6 +221,12 @@ export default function MarkdownReader({
   const box = useRef<HTMLDivElement>(null)
   const page = useRef<HTMLDivElement>(null)
   const read = useMemo(() => codec.read(text), [text])
+  const base = useRef<Base | null>(null)
+  const lastWritten = useRef<string | null>(null)
+  const onChangeRef = useRef(onChange)
+  useEffect(() => {
+    onChangeRef.current = onChange
+  }, [onChange])
   const spans = useMemo(() => blockSpans(text), [text])
   const granted = useGrantedImages(
     useMemo(() => collectReaderImages(read.content), [read]),
@@ -268,17 +278,32 @@ export default function MarkdownReader({
       immediatelyRender: true,
       shouldRerenderOnTransaction: false,
       editorProps: { attributes: { class: 'kd-prose', spellcheck: 'false' } },
+      onUpdate: ({ editor }) => {
+        const previous = base.current
+        if (!previous) return
+        const written = codec.write(editor.state.doc, previous)
+        base.current = written.base
+        lastWritten.current = written.text
+        onChangeRef.current(written.text)
+      },
     },
     [extensions],
   )
   useEffect(() => {
-    if (!editor.isDestroyed) {
+    if (editor.isDestroyed) return
+    if (lastWritten.current !== text) {
       editor.commands.setContent(content, { emitUpdate: false })
+      base.current = codec.base(read, editor.state.doc)
+      lastWritten.current = text
     }
     if (page.current) {
       syncGrantedHtmlImages(page.current, granted)
     }
-  }, [editor, content, granted])
+  }, [editor, content, granted, read, text])
+
+  useEffect(() => {
+    if (!editor.isDestroyed) editor.setEditable(editable)
+  }, [editor, editable])
 
   // Diagrams are drawn in the theme's colors, so a new theme draws them again.
   useEffect(() => {
@@ -366,7 +391,13 @@ export default function MarkdownReader({
       onScroll={(event) => readerScroll.set(viewKey, event.currentTarget.scrollTop)}
     >
       <div ref={page} className="kd-page">
-        <article className="kd-doc" data-mode="view" data-compact="" onClick={onClick}>
+        <article
+          className="kd-doc"
+          data-mode={editable ? 'edit' : 'view'}
+          data-compact=""
+          data-file-markdown=""
+          onClick={onClick}
+        >
           <EditorContent editor={editor} />
         </article>
         {selected && (canComment || agent) && (

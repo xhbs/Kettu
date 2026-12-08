@@ -3,6 +3,7 @@ import { Copy01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import { PaneIcon } from '@renderer/features/shell/panel-button'
+import type { MarkdownMode } from '@renderer/stores/files'
 
 /** Between a Markdown or SVG file drawn as it shows and its text in the editor. */
 export function PreviewEditToggle({
@@ -23,6 +24,33 @@ export function PreviewEditToggle({
       options={[
         { value: 'preview', label: t('preview.preview') },
         { value: 'edit', label: t('preview.edit') },
+      ]}
+    />
+  )
+}
+
+/** Between a Markdown document's rendered view, visual editing and its source. */
+export function MarkdownModeToggle({
+  value,
+  editable,
+  onChange,
+}: {
+  value: MarkdownMode
+  editable: boolean
+  onChange: (value: MarkdownMode) => void
+}) {
+  const { t } = useTranslation('files')
+  return (
+    <SegmentedControl
+      aria-label={t('preview.view')}
+      variant="tray"
+      size="md"
+      value={value}
+      onChange={onChange}
+      options={[
+        { value: 'preview', label: t('preview.preview') },
+        ...(editable ? [{ value: 'visual' as const, label: t('preview.visualEdit') }] : []),
+        { value: 'source', label: t('preview.source') },
       ]}
     />
   )

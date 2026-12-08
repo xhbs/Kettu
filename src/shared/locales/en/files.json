@@ -84,6 +84,8 @@
     "view": "Show the file as",
     "preview": "Preview",
     "edit": "Edit",
+    "visualEdit": "Visual",
+    "source": "Source",
     "copyPath": "Copy path",
     "showChanges": "Show changes",
     "reference": "Reference in conversation",

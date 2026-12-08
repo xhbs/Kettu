@@ -434,6 +434,7 @@ function createBuffer(
     state: EditorState.create(),
     scroll: null,
     jumped: -1,
+    lineSeparator: lineBreakOf(content.text),
   }
   const extensions: Extension[] = [
     basicSetup,
@@ -576,16 +577,29 @@ export default function CodeEditor({
   // Mount directly with the file's resolved buffer state; a cached buffer keeps its edits,
   // history and scroll position without an intermediate empty EditorView or redundant reconfigure.
   const mountEditor = useEffectEvent((parent: HTMLDivElement): EditorView => {
+    const cached = getBuffer(projectPath, file.path)
     const { view: editor } = mountCodeEditorView({
-      existingBuffer: getBuffer(projectPath, file.path),
-      createBuffer: () =>
-        createBuffer(
+      existingBuffer: cached?.needsSetup ? undefined : cached,
+      createBuffer: () => {
+        const buffer = createBuffer(
           projectPath,
           file.path,
           content,
           colors.current,
           file.relativePath ?? file.path,
-        ),
+        )
+        if (cached?.needsSetup) {
+          const text = cached.state.sliceDoc()
+          if (text !== content.text) {
+            buffer.state = buffer.state.update({
+              changes: { from: 0, to: buffer.state.doc.length, insert: text },
+            }).state
+          }
+          buffer.base = cached.base
+          buffer.version = cached.version
+        }
+        return buffer
+      },
       saveBuffer: (buffer) => putBuffer(projectPath, buffer),
       themeCompartment: theme,
       colors: colors.current,

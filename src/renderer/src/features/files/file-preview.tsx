@@ -90,9 +90,11 @@ import {
   readAgain,
   renewOpenFile,
   saveFile,
-  showMarkdownRendered,
+  setMarkdownMode,
   showSvgSource,
+  updateMarkdownText,
   useFilesStore,
+  type MarkdownMode,
   type OpenFile,
 } from '@renderer/stores/files'
 import {
@@ -104,7 +106,7 @@ import {
 import { addPreviewChatContext, usePreviewFloatingChat } from '@renderer/stores/preview-chat'
 import { ChangeBadge } from './change-badge'
 import { OfficeOpenBar } from './office-open'
-import { PathCopy, PreviewEditToggle } from './file-header'
+import { MarkdownModeToggle, PathCopy, PreviewEditToggle } from './file-header'
 import { FileCommentPop, type AnchorBox } from './file-comment-pop'
 import { clampRectToBounds, type AnchorRect } from './file-note-model'
 import { isHtmlFile, previewHtml, useHtmlPreview } from './html-preview'
@@ -154,7 +156,8 @@ export function FilePreview({
   onShowDiff?: () => void
 }) {
   const { t } = useTranslation(['files', 'composer'])
-  const source = useFilesStore((s) => s.markdownSource)
+  const markdownMode = useFilesStore((s) => s.markdownMode)
+  const source = markdownMode === 'source'
   const svgSource = useFilesStore((s) => s.svgSource)
   // The picture's own zoom, shown in the bar and turned by the keys; a clip or a text has none.
   const [media, setMedia] = useState<{ path: string; picture: Picture } | null>(null)
@@ -169,6 +172,13 @@ export function FilePreview({
   const relPath = file.relativePath ?? file.path
   const displayPath = displayPathOf(file)
   const markdown = isMarkdown(relPath) && file.content?.kind === 'text'
+  const canEditMarkdown = file.content?.kind === 'text' && file.content.editable && !file.agent
+  const markdownValue: MarkdownMode =
+    file.line !== null
+      ? 'source'
+      : markdownMode === 'visual' && !canEditMarkdown
+        ? 'preview'
+        : markdownMode
   const office = officeFormatOf(relPath)
   const local = isLocalProject(fileRoot)
   const sessionId = panelSession(panel)
@@ -445,13 +455,13 @@ export function FilePreview({
             )}
             {picture && <ZoomControls zoom={picture.zoom} controls={picture.controls} size="xs" />}
             {markdown && (
-              <PreviewEditToggle
-                value={rendered(file, source) ? 'preview' : 'edit'}
-                onChange={(next) =>
-                  next === 'edit'
-                    ? useFilesStore.setState({ markdownSource: true })
-                    : showMarkdownRendered(projectPath, file.path)
-                }
+              <MarkdownModeToggle
+                value={markdownValue}
+                editable={canEditMarkdown}
+                onChange={(next) => {
+                  if (markdownMode === 'visual') void autoSaveFile(projectPath, file.path)
+                  setMarkdownMode(projectPath, file.path, next)
+                }}
               />
             )}
             {isSvgFile(relPath) && file.content && (
@@ -549,6 +559,7 @@ export function FilePreview({
           projectPath={projectPath}
           panel={panel}
           file={file}
+          markdownMode={markdownMode}
           onPicture={onPicture}
           reviews={fileReviews}
           hoveredReviewId={hoveredReviewId}
@@ -863,6 +874,7 @@ function Body({
   projectPath,
   panel,
   file,
+  markdownMode,
   onPicture,
   reviews,
   hoveredReviewId,
@@ -873,6 +885,7 @@ function Body({
   projectPath: string
   panel: string
   file: OpenFile
+  markdownMode: MarkdownMode
   onPicture: (path: string, picture: Picture | null) => void
   reviews: readonly { item: FileReviewItem; number: number }[]
   hoveredReviewId: string | null
@@ -881,7 +894,7 @@ function Body({
   onEditorBlur: () => void
 }) {
   const { t } = useTranslation('files')
-  const source = useFilesStore((s) => s.markdownSource)
+  const source = markdownMode === 'source'
   const { content, error } = file
   const fileRoot = file.root ?? projectPath
   const relPath = file.relativePath ?? file.path
@@ -951,6 +964,8 @@ function Body({
         panel={panel}
         file={file}
         text={editedText(projectPath, file) ?? content.text}
+        editable={markdownMode === 'visual' && content.editable && !file.agent}
+        onChange={(text) => updateMarkdownText(projectPath, file.path, text)}
       />
     )
   }
@@ -1056,11 +1071,15 @@ function FileReader({
   panel,
   file,
   text,
+  editable,
+  onChange,
 }: {
   projectPath: string
   panel: string
   file: OpenFile
   text: string
+  editable: boolean
+  onChange: (text: string) => void
 }) {
   const fileRoot = file.root ?? projectPath
   const relPath = file.relativePath ?? file.path
@@ -1075,6 +1094,8 @@ function FileReader({
       <MarkdownReader
         viewKey={`${projectPath}\0${panel}\0${file.path}`}
         text={text}
+        editable={editable}
+        onChange={onChange}
         preview={preview}
         sessionId={send.sessionId}
         {...send.actions}

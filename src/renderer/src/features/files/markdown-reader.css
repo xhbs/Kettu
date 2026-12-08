@@ -1,4 +1,11 @@
 /* An image the project has not granted, such as a remote one, is not shown at all. */
+.kd-doc[data-file-markdown] .kd-prose pre,
+.kd-doc[data-file-markdown] .kd-prose .kd-code-block > pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-x: hidden;
+}
+
 .kd-prose img:not([src]) {
   display: none;
 }
