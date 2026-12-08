@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, type RefObject } from 'react'
 import { windowFrame } from '@renderer/lib/platform'
 import { computeSidebarHeadFit, type SidebarHeadFit } from '@renderer/lib/sidebar-head-fit'
+import { useWindowFullScreen } from '@renderer/lib/window-fullscreen'
 import { useDebugStore } from '@renderer/stores/debug'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { useViewStore } from '@renderer/stores/view'
@@ -14,8 +15,9 @@ function applyFitAttribute(el: HTMLElement | null, fit: SidebarHeadFit): void {
 }
 
 /**
- * 监听 macOS 侧边栏实际宽度，在较窄时同步为 `.ui-as-corner` 与 `.ui-as-side` 设置 `data-side-fit`，
- * 使顶栏图标按钮始终保持在同一行且永不折行；侧边栏收起时自动还原标准间距以精确对齐主区顶栏。
+ * 监听 macOS 侧边栏实际宽度，仅在 `.ui-as-side` 上写入 `data-side-fit`，
+ * 用于在较窄时收紧或下移右侧操作按钮，避免与左上角控件重叠；
+ * 左上角 `.ui-as-corner` 始终维持固定边距与按钮尺寸，确保收起/悬停浮出/展开时零跳动。
  */
 export function useSidebarHeadFit(frame: RefObject<HTMLDivElement | null>): void {
   const collapsed = useViewStore((s) => s.sidebarCollapsed)
@@ -24,6 +26,7 @@ export function useSidebarHeadFit(frame: RefObject<HTMLDivElement | null>): void
   const narrow = useNarrowWindow()
   const zoom = useSettingsStore((s) => s.settings.appearance.zoom)
   const debug = useDebugStore((s) => s.status.on)
+  const fullScreen = useWindowFullScreen()
   const applied = useRef<SidebarHeadFit>(null)
 
   const active = windowFrame === 'mac' && (narrow ? drawer : !collapsed || peek)
@@ -31,15 +34,13 @@ export function useSidebarHeadFit(frame: RefObject<HTMLDivElement | null>): void
   useLayoutEffect(() => {
     const root = frame.current
     if (!root) return
-    const corner = root.querySelector<HTMLElement>('.ui-as-app > .ui-as-corner')
     const side = root.querySelector<HTMLElement>('.ui-as-app > .ui-as-side')
-    if (!corner || !side) return
+    if (!side) return
 
     const sync = (width: number): void => {
-      const next = computeSidebarHeadFit({ width, zoom, debug, active })
+      const next = computeSidebarHeadFit({ width, zoom, debug, active, fullScreen })
       if (next === applied.current) return
       applied.current = next
-      applyFitAttribute(corner, next)
       applyFitAttribute(side, next)
     }
 
@@ -57,13 +58,12 @@ export function useSidebarHeadFit(frame: RefObject<HTMLDivElement | null>): void
     return () => {
       observer.disconnect()
     }
-  }, [frame, active, zoom, debug])
+  }, [frame, active, zoom, debug, fullScreen])
 
   useLayoutEffect(() => {
     const root = frame.current
     return () => {
       if (!root) return
-      applyFitAttribute(root.querySelector<HTMLElement>('.ui-as-app > .ui-as-corner'), null)
       applyFitAttribute(root.querySelector<HTMLElement>('.ui-as-app > .ui-as-side'), null)
       applied.current = null
     }

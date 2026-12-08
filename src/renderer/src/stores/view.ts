@@ -37,6 +37,7 @@ import { armStopGuard } from '@renderer/features/session/composer/stop-guard'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { readJson, writeRaw } from '@renderer/lib/storage'
 import { resetArtifactsListState, useArtifactsStore } from '@renderer/stores/artifacts'
+import { detachPendingPane, reconcilePendingPanes } from '@renderer/stores/pending-sessions'
 import { useSettingsStore } from '@renderer/stores/settings-store'
 import type { SettingsSection } from '@shared/settings-catalog'
 
@@ -1545,10 +1546,16 @@ export function dropViewAt(
   place: Place,
   size: { width: number; height: number },
 ): void {
+  let dropped = false
   useViewStore.setState((s) => {
     const layout = dropViewInLayout(s.layout, view, place, size)
-    return layout ? withLayout(s, layout, true) : s
+    if (!layout) return s
+    dropped = true
+    return withLayout(s, layout, true)
   })
+  if (dropped && view.kind === 'new' && place.side === 'center') {
+    detachPendingPane(place.paneId)
+  }
 }
 
 /** Puts a session no pane shows to the right of, or below, the pane in focus. */
@@ -1622,7 +1629,7 @@ export function showCreatedSession(
       const layoutChanges = withLayout(
         s,
         setPaneViewInLayout(s.layout, paneId, { kind: 'session', sessionId, projectPath }),
-        true,
+        false,
       )
       const handedPanels = from ? handPanel(s, from, sessionId) : null
       const explicitDraftChoice = from ? s.boardDraftChoice[from] : undefined
@@ -1724,9 +1731,7 @@ function handed<T>(panels: Record<string, T>, from: string, to: string): Record<
 
 /** 判断视图是否属于产出品板块（产出品列表、最近删除或由产出品列表打开的查看器）。 */
 function isArtifactsSection(view: MainView): view is ArtifactsSectionView {
-  return (
-    view.kind === 'artifacts' || (view.kind === 'artifact' && view.back.kind === 'artifacts')
-  )
+  return view.kind === 'artifacts' || (view.kind === 'artifact' && view.back.kind === 'artifacts')
 }
 
 /** 校验待恢复的产出品板块视图：若记忆中的产出品已被隐藏或永久删除，则回落回列表页。 */
@@ -1981,17 +1986,15 @@ export function openBotEditor(
  *   - 若当前仅被设置浮层遮挡，关闭设置并保持底层市场页面原样；
  *   - 若当前已停留在市场页内，再次点击则回到市场首页（保留当前显式选中的主机，已在首页则不变）。
  */
-export function openMarketplace(
-  options?: {
-    item?: string
-    tab?: MarketplaceTab
-    subtab?: MarketplaceInstalledTab
-    hostId?: string | null
-    from?: SessionView
-    /** 返回目录页时是否恢复离开前的滚动位置。 */
-    restoreScroll?: boolean
-  },
-): void {
+export function openMarketplace(options?: {
+  item?: string
+  tab?: MarketplaceTab
+  subtab?: MarketplaceInstalledTab
+  hostId?: string | null
+  from?: SessionView
+  /** 返回目录页时是否恢复离开前的滚动位置。 */
+  restoreScroll?: boolean
+}): void {
   const hasExplicitTarget =
     options !== undefined &&
     (options.item !== undefined ||
@@ -2007,10 +2010,7 @@ export function openMarketplace(
       // 当前已经在市场页且未被设置浮层遮挡时，再次点击市场入口回到市场首页。
       if (s.main.kind === 'marketplace' && !s.settings.open) {
         const alreadyHome =
-          !s.main.item &&
-          (!s.main.tab || s.main.tab === 'all') &&
-          !s.main.subtab &&
-          !s.main.from
+          !s.main.item && (!s.main.tab || s.main.tab === 'all') && !s.main.subtab && !s.main.from
         if (alreadyHome) {
           return s.lastMarketplaceView === s.main ? s : { lastMarketplaceView: s.main }
         }
@@ -2323,7 +2323,9 @@ export function closeHiddenArtifacts(hidden: ReadonlySet<string>): void {
         const sideArtifactPage = { ...s.sideArtifactPage }
         if (hideMain) delete sideArtifactPage[MAIN_ARTIFACT_PANEL]
         return {
-          ...(hideMain && s.main.kind === 'artifact' ? { main: s.main.back, sideArtifactPage } : {}),
+          ...(hideMain && s.main.kind === 'artifact'
+            ? { main: s.main.back, sideArtifactPage }
+            : {}),
           ...(hideLast && s.lastArtifactsView?.kind === 'artifact'
             ? { lastArtifactsView: s.lastArtifactsView.back }
             : {}),
@@ -2364,14 +2366,20 @@ export function openNewSession(
   noProject = false,
   hostId?: string | null,
 ): void {
-  useViewStore.setState((s) => ({
-    ...withLayout(
-      s,
-      showViewInLayout(s.layout, newSessionView(s, projectPath, agentId, noProject, hostId)),
-      true,
-    ),
-    settings: { ...s.settings, open: false },
-  }))
+  let targetPaneId: string | null = null
+  useViewStore.setState((s) => {
+    const nextLayout = showViewInLayout(
+      s.layout,
+      newSessionView(s, projectPath, agentId, noProject, hostId),
+    )
+    targetPaneId = focusedPane(nextLayout).id
+    return {
+      ...withLayout(s, nextLayout, true),
+      settings: { ...s.settings, open: false },
+    }
+  })
+  // 显式进入新建会话页时，解绑该 pane 上正在启动的会话（转为后台完成），避免被 PendingSessionView 卡住。
+  detachPendingPane(targetPaneId)
 }
 
 /** New session for a sub-session of `parent`, in its project, with the agent the menu chose. */
@@ -2386,10 +2394,16 @@ export function openNewSubSession(
     noProject: false,
     parentId: parent.id,
   }
-  useViewStore.setState((s) => ({
-    ...withLayout(s, showViewInLayout(s.layout, view), true),
-    settings: { ...s.settings, open: false },
-  }))
+  let targetPaneId: string | null = null
+  useViewStore.setState((s) => {
+    const nextLayout = showViewInLayout(s.layout, view)
+    targetPaneId = focusedPane(nextLayout).id
+    return {
+      ...withLayout(s, nextLayout, true),
+      settings: { ...s.settings, open: false },
+    }
+  })
+  detachPendingPane(targetPaneId)
 }
 
 /** Puts New session in the main area as `openNewSession` does, leaving Settings as it is. */
@@ -2399,13 +2413,16 @@ export function placeNewSession(
   noProject = false,
   hostId?: string | null,
 ): void {
-  useViewStore.setState((s) =>
-    withLayout(
-      s,
-      showViewInLayout(s.layout, newSessionView(s, projectPath, agentId, noProject, hostId)),
-      true,
-    ),
-  )
+  let targetPaneId: string | null = null
+  useViewStore.setState((s) => {
+    const nextLayout = showViewInLayout(
+      s.layout,
+      newSessionView(s, projectPath, agentId, noProject, hostId),
+    )
+    targetPaneId = focusedPane(nextLayout).id
+    return withLayout(s, nextLayout, true)
+  })
+  detachPendingPane(targetPaneId)
 }
 
 /** The regular draft's choices, with an explicitly requested project taking precedence. */
@@ -3821,6 +3838,9 @@ function stepBetween(before: ViewStore, after: ViewStore, at: number): Step | nu
 }
 
 useViewStore.subscribe((state, previous) => {
+  if (state.layout !== previous.layout) {
+    reconcilePendingPanes(state.layout)
+  }
   if (!recording) return
   if (
     state.main === previous.main &&

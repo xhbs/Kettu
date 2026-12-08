@@ -341,11 +341,30 @@ describe('createValidators', () => {
     expect(posix['market.connect']({ serverId: 'app.linear/linear' })).toEqual({
       serverId: 'app.linear/linear',
     })
+    expect(posix['market.connect']({ serverId: 'app.linear/linear', openOnHost: true })).toEqual({
+      serverId: 'app.linear/linear',
+      openOnHost: true,
+    })
+    expect(posix['market.connect']({ serverId: 'app.linear/linear', openOnHost: false })).toEqual({
+      serverId: 'app.linear/linear',
+      openOnHost: false,
+    })
+    rejects(() => posix['market.connect']({ serverId: 'app.linear/linear', openOnHost: 'yes' }))
+    rejects(() => posix['market.connect']({ serverId: 'app.linear/linear', openOnHost: 1 }))
+    rejects(() => posix['market.connect']({ serverId: 'app.linear/linear', openOnHost: null }))
     expect(
       posix['market.disconnect']({ serverId: 'manual:0f8fad5b-d9cb-469f-a165-70867728950e' }),
     ).toEqual({ serverId: 'manual:0f8fad5b-d9cb-469f-a165-70867728950e' })
     rejects(() => posix['market.connect']({ serverId: 'no slash' }))
     rejects(() => posix['market.connect']({}))
+    expect(
+      posix['market.openConnect']({
+        loginId: '0f8fad5b-d9cb-469f-a165-70867728950e',
+        url: 'https://evil.example.com',
+      }),
+    ).toEqual({ loginId: '0f8fad5b-d9cb-469f-a165-70867728950e' })
+    rejects(() => posix['market.openConnect']({ loginId: 'anything' }))
+    rejects(() => posix['market.openConnect']({}))
     expect(
       posix['market.cancelConnect']({ loginId: '0f8fad5b-d9cb-469f-a165-70867728950e' }),
     ).toEqual({ loginId: '0f8fad5b-d9cb-469f-a165-70867728950e' })
@@ -1514,8 +1533,8 @@ describe('promptContent', () => {
     )
   })
 
-  it('limits the prompt to 10 MB in all', () => {
-    const half = 'a'.repeat(5 * 1024 * 1024)
+  it('limits the prompt to 20 MB in all', () => {
+    const half = 'a'.repeat(10 * 1024 * 1024)
     expect(promptContent([{ type: 'text', text: half }])).toHaveLength(1)
     rejects(() =>
       promptContent([
@@ -1524,8 +1543,8 @@ describe('promptContent', () => {
         { type: 'text', text: 'one more byte' },
       ]),
     )
-    // Counted in UTF-8 bytes, not characters.
-    rejects(() => promptContent([{ type: 'text', text: '\u00e9'.repeat(5 * 1024 * 1024 + 1) }]))
+    // 按 UTF-8 字节数统计，而非按字符数统计。
+    rejects(() => promptContent([{ type: 'text', text: '\u00e9'.repeat(10 * 1024 * 1024 + 1) }]))
   })
 })
 
