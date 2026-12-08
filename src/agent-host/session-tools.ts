@@ -306,6 +306,8 @@ export interface SessionToolsDeps {
   ): Promise<string | null>
   /** The Bot's name and avatar, which head its message in the user's session. */
   botSender?(botId: string): { name: string; avatar?: BotAvatar } | null
+  /** Current Bot model for this agent, or null when the Bot has no default for it. */
+  botModel?(botId: string, agentId: AgentId): string | null
   /** Sends a Bot's message into one of the user's sessions on this host, as a turn of its own. */
   sendFromBot?(sessionId: string, text: string, from: FromSession): Promise<ToolDelivery>
   /**
@@ -635,7 +637,8 @@ const MODEL: Schema = {
   type: 'string',
   minLength: 1,
   maxLength: OPTION_CHARS,
-  description: 'Model id from list_agents.',
+  description:
+    "Model id from list_agents. Omit to follow the Bot's configured model for Bot work; specify only to choose another model.",
 }
 const EFFORT: Schema = {
   type: 'string',
@@ -2004,6 +2007,7 @@ export class SessionTools {
   }
 
   private async listAgents(caller: Caller, o: Args): Promise<CallToolResult> {
+    const botId = this.callerBot(caller)
     const only = agent(o)
     const remoteHost = await this.resolveRemoteHost(hostArg(o))
     if (remoteHost && remoteHost.hostId) {
@@ -2045,6 +2049,7 @@ export class SessionTools {
           status: state,
           modes: await this.modesOf(status.id, starter, caller, scope),
           models: offer.models,
+          ...(botId ? { default_model: this.deps.botModel?.(botId, status.id) ?? null } : {}),
           efforts: offer.efforts,
           ...(offer.serviceTiers ? { service_tiers: offer.serviceTiers } : {}),
         }
@@ -2078,6 +2083,7 @@ export class SessionTools {
       )
     }
     const scope = this.scopeOf(caller, { hostId: remoteHost.hostId })
+    const botId = this.callerBot(caller)
     const starter = this.deps.starterRank(caller.sessionId)
     const agents = filtered.map((entry: RemoteAgentCatalogEntry) => {
       const harness = harnessOf(entry.id)
@@ -2100,6 +2106,7 @@ export class SessionTools {
         status: entry.status,
         modes,
         models: entry.models,
+        ...(botId ? { default_model: this.deps.botModel?.(botId, entry.id) ?? null } : {}),
         efforts: entry.efforts,
         ...(entry.serviceTiers ? { service_tiers: entry.serviceTiers } : {}),
       }
@@ -2116,6 +2123,7 @@ export class SessionTools {
       status: ToolAgentStatus
       modes: { id: string; name: string; description: string }[]
       models: OfferedModel[] | null
+      default_model?: string | null
       efforts: string[] | null
       service_tiers?: OfferedServiceTier[] | null
     }[],
@@ -2149,6 +2157,9 @@ export class SessionTools {
               (item) =>
                 `${item.id}: ${item.name} (${item.harness}), ${item.status}` +
                 (item.is_you ? ', yours' : '') +
+                (item.default_model
+                  ? `; default model ${item.default_model} (omit model to follow the Bot)`
+                  : '') +
                 (item.modes.length > 0 ? `; modes ${item.modes.map((m) => m.id).join(', ')}` : '') +
                 (item.models
                   ? `; models ${modelsText(item.models)}`
@@ -2947,20 +2958,26 @@ export class SessionTools {
       rawWantedMode === undefined ? undefined : await this.resolveWantedMode(target, rawWantedMode)
     const wanted = resolvedWanted?.kind === 'ranked' ? resolvedWanted.mode : undefined
     const carried = external ? {} : this.deps.carried(caller.sessionId, target)
+    const botId = this.callerBot(caller)
+    const botModel = botId ? this.deps.botModel?.(botId, target) : null
+    const defaultPick = pick.model === undefined && botModel ? { ...pick, model: botModel } : pick
     const fits = role !== null && (wantedAgent === undefined || suggested?.id === target)
     const wished = fits ? await this.wishedPick(target, role.suggests, pick) : null
     let options: Record<string, string | boolean>
     if (wished && (wished.pick.model !== pick.model || wished.pick.effort !== pick.effort)) {
       try {
-        options = await this.picked(target, carried, wished.pick)
+        options = await this.picked(target, carried, {
+          ...wished.pick,
+          model: wished.pick.model ?? defaultPick.model,
+        })
         set.push(...wished.set)
       } catch (error) {
         if (!(error instanceof SessionToolError)) throw error
         left.push(...wished.set)
-        options = await this.pickedOrCarried(target, carried, pick)
+        options = await this.pickedOrCarried(target, carried, defaultPick)
       }
     } else {
-      options = await this.pickedOrCarried(target, carried, pick)
+      options = await this.pickedOrCarried(target, carried, defaultPick)
     }
     if (resolvedWanted?.kind === 'unranked') {
       options = { ...options, [resolvedWanted.optionId]: resolvedWanted.value }

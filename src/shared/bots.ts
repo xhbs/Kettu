@@ -1488,6 +1488,8 @@ export interface BotRequest {
   handoffOrigin?: 'routine'
   agentId: AgentId
   model: string | null
+  /** Resolves the Bot's current model on launch; absent keeps explicit and legacy picks. */
+  inheritBotModel?: true
   /** Reasoning effort the work session starts with; absent to keep the agent's own. */
   effort?: string | null
   scope: PermissionScope

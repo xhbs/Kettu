@@ -467,6 +467,110 @@ describe('BotManager & BotTools', () => {
     expect(sessions.syncedIdentities).toHaveLength(2)
   })
 
+  it.each([
+    { projectPath: '/Users/dev/app', workspace: undefined, targetHostId: null },
+    { projectPath: '', workspace: true as const, targetHostId: null },
+    { projectPath: '/srv/api', workspace: undefined, targetHostId: 'host-linux' },
+  ])(
+    'refreshes inherited Bot models for queued work at $projectPath on $targetHostId',
+    async (target) => {
+      const bot = await manager.create({
+        name: 'Model defaults',
+        handle: 'model-defaults',
+        agentId: 'codex',
+        model: 'old/model',
+        grants: [
+          { kind: 'computer', hostId: null, level: 'read' },
+          { kind: 'computer', hostId: 'host-linux', level: 'read' },
+        ],
+        limits: { maxConcurrent: 1 },
+      })
+      const main = await manager.sendMain({ botId: bot.id, text: 'Start work' })
+      await manager.dispatch({
+        botId: bot.id,
+        targetHostId: null,
+        workspace: true,
+        projectPath: '',
+        title: 'Blocker',
+        prompt: 'Wait',
+      })
+      const inherited = await manager.dispatch({
+        botId: bot.id,
+        ...target,
+        title: 'Inherited',
+        prompt: 'Check',
+      })
+      const explicit = await manager.dispatch({
+        botId: bot.id,
+        ...target,
+        title: 'Explicit',
+        prompt: 'Check',
+        model: 'chosen/model',
+      })
+      const stored = await new BotStorage(tmpDir, () => {}).loadRequests()
+      expect(stored.find((r) => r.id === inherited.id)).toMatchObject({
+        model: 'old/model',
+        inheritBotModel: true,
+      })
+      expect(stored.find((r) => r.id === explicit.id)?.inheritBotModel).toBeUndefined()
+      remoteTargets[0]!.online = true
+      await manager.update(bot.id, { model: 'new/model', limits: { maxConcurrent: null } })
+      if (target.targetHostId) {
+        await manager.retryPending(inherited.id)
+        await manager.retryPending(explicit.id)
+      }
+      expect(sessions.dirtyMainSessions).toContain(main.sessionId)
+      expect(await manager.mainContextPreamble(bot.id)).toContain('new/model')
+      await vi.waitFor(async () => {
+        const work = await manager.workOf(bot.id)
+        expect(work.find((r) => r.id === inherited.id)).toMatchObject({
+          status: 'running',
+          model: 'new/model',
+        })
+        expect(work.find((r) => r.id === explicit.id)).toMatchObject({
+          status: 'running',
+          model: 'chosen/model',
+        })
+      })
+      if (target.targetHostId) {
+        expect(remoteCalls).toContainEqual(
+          expect.objectContaining({ kind: 'dispatch_session', model: 'new/model' }),
+        )
+        expect(remoteCalls).toContainEqual(
+          expect.objectContaining({ kind: 'dispatch_session', model: 'chosen/model' }),
+        )
+      } else {
+        expect(sessions.bridge.createWorkSession).toHaveBeenCalledWith(
+          expect.objectContaining({ model: 'new/model' }),
+        )
+        expect(sessions.bridge.createWorkSession).toHaveBeenCalledWith(
+          expect.objectContaining({ model: 'chosen/model' }),
+        )
+      }
+    },
+  )
+
+  it('does not give another agent the Bot model when no model was requested', async () => {
+    const bot = await manager.create({
+      name: 'Defaults',
+      handle: 'defaults',
+      agentId: 'codex',
+      model: 'provider/codex-model',
+    })
+    const request = await manager.dispatch({
+      botId: bot.id,
+      targetHostId: null,
+      projectPath: '/Users/dev/app',
+      title: 'Other agent',
+      prompt: 'Check',
+      agentId: 'claude-code',
+    })
+    expect(request.model).toBeNull()
+    expect(sessions.bridge.createWorkSession).toHaveBeenCalledWith(
+      expect.objectContaining({ agentId: 'claude-code', model: null }),
+    )
+  })
+
   it('dedupes, queues, keeps work for an offline host, starts it on reconnect and merges reports', async () => {
     const bot = await manager.create({
       name: '管家',

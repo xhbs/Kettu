@@ -459,6 +459,7 @@ function starting(
     read?: AgentOptions | null
     carried?: Record<string, string | boolean>
     held?: boolean
+    botModel?: () => string | null
     agent?: { id: string; name: string }
     startMode?: string | Record<string, string | undefined>
     defaultMode?: string | null | Record<string, string | null | undefined>
@@ -474,7 +475,11 @@ function starting(
   } = {},
 ) {
   const sessions = [
-    { ...session('starter', null), status: 'running' as const },
+    {
+      ...session('starter', null),
+      status: 'running' as const,
+      ...(opts.botModel ? { origin: 'bot_work' as const } : {}),
+    },
     { ...session('started', 'starter'), status: 'running' as const },
   ]
   let cache = opts.cached === undefined ? CODEX_OPTIONS : opts.cached
@@ -511,6 +516,7 @@ function starting(
           return value ?? null
         }
   const deps = {
+    ...(opts.botModel ? { botIdOfSession: () => 'bot-1', botModel: opts.botModel } : {}),
     info: (id: string) => sessions.find((item) => item.id === id) ?? null,
     started: () => opts.started ?? [],
     ...(opts.usages !== undefined
@@ -1204,6 +1210,35 @@ describe('start_session mode', () => {
 })
 
 describe('list_agents models', () => {
+  it('shows the Bot model as the default without changing the offered catalog', async () => {
+    const { tools: t } = starting({ botModel: () => 'gpt-mini' })
+    const out = await t.call(caller, 'list_agents', {})
+    expect(out.structuredContent).toMatchObject({ agents: [{ default_model: 'gpt-mini' }] })
+    expect(text(out)).toContain('omit model to follow the Bot')
+  })
+
+  it('uses current Bot defaults for child sessions but respects an explicit model', async () => {
+    let model = 'gpt-mini'
+    const { tools: t, start } = starting({ botModel: () => model, carried: { model: 'gpt-big' } })
+    const out = await t.call(caller, 'start_session', { prompt: 'Check' })
+    expect(out.isError).toBeUndefined()
+    expect(start).toHaveBeenLastCalledWith(
+      'starter',
+      expect.objectContaining({ options: { model: 'gpt-mini' } }),
+    )
+    model = 'gpt-big'
+    await t.call(caller, 'start_session', { prompt: 'Check again' })
+    expect(start).toHaveBeenLastCalledWith(
+      'starter',
+      expect.objectContaining({ options: { model: 'gpt-big' } }),
+    )
+    await t.call(caller, 'start_session', { prompt: 'Override', model: 'gpt-mini' })
+    expect(start).toHaveBeenLastCalledWith(
+      'starter',
+      expect.objectContaining({ options: { model: 'gpt-mini' } }),
+    )
+  })
+
   it("lists each model's efforts", async () => {
     const { tools: t } = starting()
     const out = await t.call(caller, 'list_agents', {})

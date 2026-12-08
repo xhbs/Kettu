@@ -2223,6 +2223,7 @@ export class AgentHost {
             : answer.message
         },
         botSender: (botId) => this.bots.senderOf(botId),
+        botModel: (botId, agentId) => this.bots.defaultWorkModel(botId, agentId),
         sendFromBot: (sessionId, text, from) => this.sessions.sendFromBot(sessionId, text, from),
         handoffFollowUp: (callerSessionId, targetSessionId, text) =>
           this.bots.handoffFollowUp(callerSessionId, targetSessionId, text),

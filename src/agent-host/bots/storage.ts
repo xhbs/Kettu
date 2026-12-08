@@ -874,6 +874,7 @@ function parseRequest(raw: unknown): BotRequest | null {
     ...(o.handoffOrigin === 'routine' ? { handoffOrigin: 'routine' as const } : {}),
     agentId: o.agentId,
     model: typeof o.model === 'string' ? o.model : null,
+    ...(o.inheritBotModel === true ? { inheritBotModel: true as const } : {}),
     ...(typeof o.effort === 'string' && o.effort.length > 0 ? { effort: o.effort } : {}),
     scope,
     ...(isWorkflowPermissionMode(o.permissionMode) ? { permissionMode: o.permissionMode } : {}),

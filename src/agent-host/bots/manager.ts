@@ -2392,6 +2392,12 @@ export class BotManager {
     return this.roles.get(botId) ?? ''
   }
 
+  /** The model new work inherits, only on the agent the Bot was configured for. */
+  defaultWorkModel(botId: string, agentId: AgentId): string | null {
+    const bot = this.bots.get(botId)
+    return bot?.agentId === agentId ? bot.model : null
+  }
+
   /**
    * The scope Kettu answers a chat's requests within when its session starts or reloads, from the
    * chat's level; null where the agent asks for itself or the chat is at full access.
@@ -3525,7 +3531,12 @@ export class BotManager {
         }),
       ).catch(() => {})
     }
-    if (changes.roleMarkdown !== undefined || nextGrants !== null) {
+    if (
+      changes.roleMarkdown !== undefined ||
+      nextGrants !== null ||
+      next.agentId !== current.agentId ||
+      next.model !== current.model
+    ) {
       for (const sessionId of this.openChatSessions(next)) {
         this.deps.sessions.markBotContextDirty?.(sessionId)
       }
@@ -6265,6 +6276,7 @@ export class BotManager {
       'You own your work sessions; the user views them read-only and talks to you here. When a work session pauses on a question, plan review, or permission request beyond its grant, Kettu wakes you here: answer questions or plans yourself with answer_work_request when you know the answer, or write one brief sentence explaining why it needs the user and call escalate_work_request so the card appears in this chat (you cannot self-approve risky, outside-scope, above-grant, or elicitation requests).',
       "Each work session runs at the lower of its grant and who asked for the work; you may ask for less with start_session's mode. A project, folder or computer that is not granted does not exist for you: start_session to it, or request_bot_target_access, shows the user a card to grant it instead of failing.",
       'Extra folders listed under a computer are granted non-project directories (never added to the sidebar); pass their path to start_session.',
+      `New work defaults to agent ${bot.agentId}${bot.model ? ` and model ${bot.model}` : ''}. Omit model to follow the Bot's latest configured model, including after a provider switch; pass model only to deliberately choose a different one.`,
       'When a target computer is offline, start_session (with the project name or path) saves the work on this computer as waiting for it: it starts by itself once that computer is back, or expires if it is not back within 24 hours, and the user is notified once at each.',
       "To start work only once earlier work is done, such as a review of a change still being made, pass that work's request id as start_session's after: it waits in the queue without taking a slot, and fails if that work is not done.",
       bot.description ? `Summary: ${bot.description}` : '',
@@ -6987,8 +6999,9 @@ export class BotManager {
       projectPath = await this.assertLocalExtraFolderSafeAtDispatch(projectPath)
     }
     const projectName = authorized.project.name
-    const agentId = params.agentId ?? bot.agentId
-    const model = params.model !== undefined ? params.model : bot.model
+    const agentId = params.agentId ?? freshBot.agentId
+    const model = params.model !== undefined ? params.model : this.defaultWorkModel(bot.id, agentId)
+    const inheritBotModel = params.model === undefined && agentId === freshBot.agentId
     const effort = this.effortFor(bot, agentId, params.effort)
     const granted =
       grantLevelForTarget(
@@ -7062,6 +7075,7 @@ export class BotManager {
       ...(isExtraFolder ? { extraFolder: true, folderAccess } : {}),
       agentId,
       model,
+      ...(inheritBotModel ? { inheritBotModel: true as const } : {}),
       ...(effort ? { effort } : {}),
       scope,
       level,
@@ -7283,7 +7297,8 @@ export class BotManager {
       )
     }
     const agentId = params.agentId ?? bot.agentId
-    const model = params.model !== undefined ? params.model : bot.model
+    const model = params.model !== undefined ? params.model : this.defaultWorkModel(bot.id, agentId)
+    const inheritBotModel = params.model === undefined && agentId === bot.agentId
     await this.assertUnattendedPlanQuota(bot, agentId, model, params.source, fromMain, parent)
     const entry = this.entryOf(bot, params.source, fromMainChat)
     const ceiling = entryCeiling(entry)
@@ -7334,6 +7349,7 @@ export class BotManager {
       workspace: true,
       agentId,
       model,
+      ...(inheritBotModel ? { inheritBotModel: true as const } : {}),
       ...(effort ? { effort } : {}),
       scope: scopeOfLevel(level === 'full' ? 'commands' : level),
       level,
@@ -7825,6 +7841,9 @@ export class BotManager {
     request: BotRequest,
     options?: { fromDispatch?: boolean },
   ): Promise<BotRequest> {
+    if (request.inheritBotModel && request.agentId === (this.bots.get(bot.id) ?? bot).agentId) {
+      request.model = this.defaultWorkModel(bot.id, request.agentId)
+    }
     if (!options?.fromDispatch) {
       this.resetRequestForRestart(request)
     }
