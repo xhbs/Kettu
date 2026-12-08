@@ -18,6 +18,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: main
 
       - uses: pnpm/action-setup@v6
 
@@ -73,4 +75,4 @@ jobs:
           --verify-tag
           --repo "$env:GITHUB_REPOSITORY"
           --title "Kettu xhbs v$env:VERSION"
-          --notes "Windows x64 installer for the xhbs fork, built from KettuAI/Kettu v$env:UPSTREAM_VERSION with the xhbs fix tag $env:VERSION."
+          --notes "Windows x64 installer for the xhbs fork, built from xhbs main based on KettuAI/Kettu v$env:UPSTREAM_VERSION, release version $env:VERSION."
