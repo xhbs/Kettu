@@ -1,0 +1,73 @@
+name: xhbs Release
+
+on:
+  push:
+    tags:
+      - 'xhbs-v*.*.*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: xhbs-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'xhbs/Kettu'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Read and verify version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -notmatch '^xhbs-v(?<version>\d+\.\d+\.\d+)$') {
+            throw "Unexpected release tag: $env:GITHUB_REF_NAME"
+          }
+          $version = $Matches.version
+          $upstreamTag = git ls-remote --exit-code https://github.com/KettuAI/Kettu.git "refs/tags/v$version"
+          if ($LASTEXITCODE -ne 0 -or -not $upstreamTag) {
+            throw "KettuAI/Kettu has no matching v$version tag"
+          }
+          npm pkg set "version=$version"
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Could not set the package version'
+          }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Fetch Cua Driver
+        run: node tools/install/cua-driver.mjs
+
+      - name: Build app
+        run: pnpm build
+        env:
+          MAIN_VITE_UPDATE_MODE: link
+          NODE_OPTIONS: --max-old-space-size=8192
+
+      - name: Fetch and build device helpers
+        run: node tools/install/device-helpers.mjs
+
+      - name: Package Windows x64 installer
+        run: pnpm exec electron-builder --win --x64 --publish never --config electron-builder.xhbs.yml
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ env.VERSION }}
+        run: >-
+          gh release create "xhbs-v$env:VERSION"
+          "dist/Kettu-xhbs-$env:VERSION-x64-setup.exe"
+          --verify-tag
+          --repo "$env:GITHUB_REPOSITORY"
+          --title "Kettu xhbs v$env:VERSION"
+          --notes "Windows x64 installer for the xhbs fork, built from the matching KettuAI/Kettu v$env:VERSION release."

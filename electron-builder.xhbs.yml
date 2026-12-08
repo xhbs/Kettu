@@ -1,0 +1,4 @@
+extends: ./electron-builder.yml
+
+nsis:
+  artifactName: Kettu-xhbs-${version}-${arch}-setup.${ext}
