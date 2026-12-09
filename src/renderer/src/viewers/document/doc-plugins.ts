@@ -686,6 +686,14 @@ class CodeBlockView implements NodeView {
   }
 
   ignoreMutation(mutation: ViewMutationRecord): boolean {
+    // render() owns the language class. Parsing that attribute change as an edit rebuilds the
+    // NodeView and resets its fold/wrap state; text and selection changes still reach the editor.
+    if (
+      mutation.type === 'attributes' &&
+      mutation.target === this.contentDOM &&
+      mutation.attributeName === 'class'
+    )
+      return true
     return mutation.type !== 'selection' && !this.contentDOM.contains(mutation.target)
   }
 

@@ -187,6 +187,13 @@ export function CodeFrame({
     >
       {compact && (
         <div className="block-frame-float">
+          <BlockAction
+            label={t('block.wrap')}
+            aria-pressed={wrap}
+            onClick={() => setWrapOverride(!wrap)}
+          >
+            <HugeiconsIcon icon={TextWrapIcon} strokeWidth={1.9} aria-hidden />
+          </BlockAction>
           <BlockCopy text={code} label={t('block.copy')} />
         </div>
       )}
