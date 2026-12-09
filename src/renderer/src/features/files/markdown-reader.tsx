@@ -25,6 +25,7 @@ import { createCodePlugin } from '@renderer/features/session/markdown/code-plugi
 import { kettuCodeTheme } from '@renderer/features/session/markdown/code-themes'
 import { handleSessionLinkClick } from '@renderer/features/session/open-link'
 import { host } from '@renderer/lib/host'
+import { useSettingsStore } from '@renderer/stores/settings-store'
 import {
   codeBlockHeads,
   codeHighlight,
@@ -266,6 +267,8 @@ export default function MarkdownReader({
       codeBlockHeads({
         label: t('common:actions.copy'),
         copiedLabel: t('common:actions.copied'),
+        wrapLabel: t('session:block.wrap'),
+        wrap: useSettingsStore.getState().settings.appearance.codeBlockWrap,
         showMore: (count) => t('session:block.showMore', { count }),
         showLess: t('session:block.showLess'),
         write: (code) => navigator.clipboard.writeText(code),

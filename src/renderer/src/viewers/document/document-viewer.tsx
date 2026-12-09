@@ -337,7 +337,7 @@ function setBase(r: Run, editor: Editor, base: Base): void {
 }
 
 export function DocumentViewer({ config, view }: { config: ViewerConfig; view: ViewerView }) {
-  const { t } = useTranslation('viewers')
+  const { t } = useTranslation(['viewers', 'session'])
   const asks = useRef<(ask: DocAsk) => void>(() => {})
   const state = useDrive((ask) => asks.current(ask))
   const source = useSource(config, state?.version ?? null)
@@ -413,6 +413,7 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
       codeBlockHeads({
         label: t('document.code.copy'),
         copiedLabel: t('document.code.copied'),
+        wrapLabel: t('session:block.wrap'),
         write: copyThroughWindow,
       }),
       pictures(drawDiagram, () => document.documentElement.dataset.theme ?? 'light'),

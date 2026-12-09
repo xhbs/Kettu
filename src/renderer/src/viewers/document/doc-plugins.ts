@@ -3,7 +3,7 @@
 // colored code, code blocks' heads, drawn diagrams and the captions under pictures. It also keeps the section an agent
 // is writing from being typed in.
 
-import { Copy01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
+import { Copy01Icon, TextWrapIcon, Tick02Icon } from '@hugeicons/core-free-icons'
 import type { IconSvgElement } from '@hugeicons/react'
 import { Extension } from '@tiptap/core'
 import type { Node as PMNode } from '@tiptap/pm/model'
@@ -524,6 +524,8 @@ export function redrawPictures(view: EditorView): void {
 export interface CodeCopy {
   label: string
   copiedLabel: string
+  wrapLabel?: string
+  wrap?: boolean
   showMore?: (count: number) => string
   showLess?: string
   /** Resolves once the code is on the clipboard; rejects when it could not be written. */
@@ -564,10 +566,12 @@ class CodeBlockView implements NodeView {
   readonly contentDOM: HTMLElement
   private readonly head: HTMLElement
   private readonly language: HTMLElement
+  private readonly wrap: HTMLButtonElement | null
   private readonly button: HTMLButtonElement
   private readonly fold: HTMLButtonElement | null
   private node: PMNode
   private expanded = false
+  private wrapped: boolean
   private timer: ReturnType<typeof setTimeout> | undefined
 
   constructor(
@@ -575,6 +579,7 @@ class CodeBlockView implements NodeView {
     private readonly copy: CodeCopy,
   ) {
     this.node = node
+    this.wrapped = copy.wrap ?? false
     this.dom = document.createElement('div')
     this.dom.className = 'kd-code-block'
     this.head = document.createElement('div')
@@ -582,6 +587,19 @@ class CodeBlockView implements NodeView {
     this.head.contentEditable = 'false'
     this.language = document.createElement('span')
     this.language.className = 'kd-code-lang'
+    this.wrap = copy.wrapLabel ? document.createElement('button') : null
+    if (this.wrap) {
+      this.wrap.type = 'button'
+      this.wrap.className = 'kd-code-wrap'
+      this.wrap.setAttribute('aria-label', copy.wrapLabel!)
+      this.wrap.title = copy.wrapLabel!
+      this.wrap.addEventListener('mousedown', (event) => event.preventDefault())
+      this.wrap.addEventListener('click', () => {
+        this.wrapped = !this.wrapped
+        this.render()
+      })
+      this.wrap.append(glyph(TextWrapIcon))
+    }
     this.button = document.createElement('button')
     this.button.type = 'button'
     this.button.className = 'kd-code-copy'
@@ -601,6 +619,7 @@ class CodeBlockView implements NodeView {
     }
     this.head.append(this.language)
     if (this.fold) this.head.append(this.fold)
+    if (this.wrap) this.head.append(this.wrap)
     this.head.append(this.button)
     const pre = document.createElement('pre')
     this.contentDOM = document.createElement('code')
@@ -615,6 +634,8 @@ class CodeBlockView implements NodeView {
     if (language) this.dom.dataset.language = language
     else delete this.dom.dataset.language
     this.contentDOM.className = language ? `language-${language}` : ''
+    this.dom.toggleAttribute('data-wrap', this.wrapped)
+    this.wrap?.setAttribute('aria-pressed', String(this.wrapped))
     const lines = this.node.textContent.replace(/\n$/, '').split('\n')
     const foldable =
       this.fold !== null && language.toLowerCase() === 'text' && lines.length > TEXT_FOLD_OVER

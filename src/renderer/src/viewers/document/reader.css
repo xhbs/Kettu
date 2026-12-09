@@ -352,6 +352,11 @@ html:not([data-print]) .kd-prose .tableWrapper:has(col:nth-child(4)) :is(th, td)
   background: none;
   white-space: pre;
 }
+.kd-prose .kd-code-block[data-wrap] > pre {
+  overflow-x: hidden;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
 .kd-code-head {
   display: flex;
   align-items: center;
@@ -393,6 +398,33 @@ html:not([data-print]) .kd-prose .tableWrapper:has(col:nth-child(4)) :is(th, td)
 }
 .kd-code-fold[hidden] {
   display: none;
+}
+.kd-code-wrap {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-tile);
+  background: none;
+  color: var(--text-tertiary);
+  cursor: pointer;
+}
+.kd-code-wrap svg {
+  width: 14px;
+  height: 14px;
+}
+.kd-code-wrap:hover,
+.kd-code-wrap:focus-visible,
+.kd-code-wrap[aria-pressed='true'] {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.kd-code-wrap:focus-visible {
+  outline: 1.5px solid var(--focus-ring-color);
+  outline-offset: 2px;
 }
 .kd-code-block[data-folded] > pre {
   max-height: calc(10 * 1.7em);
