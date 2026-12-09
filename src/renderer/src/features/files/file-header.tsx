@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Copy01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
+import { Switch } from '@renderer/components/ui/switch'
 import { PaneIcon } from '@renderer/features/shell/panel-button'
 import type { MarkdownMode } from '@renderer/stores/files'
 
@@ -40,19 +41,19 @@ export function MarkdownModeToggle({
   onChange: (value: MarkdownMode) => void
 }) {
   const { t } = useTranslation('files')
+  const source = value === 'source'
   return (
-    <SegmentedControl
-      aria-label={t('preview.view')}
-      variant="tray"
-      size="md"
-      value={value}
-      onChange={onChange}
-      options={[
-        { value: 'preview', label: t('preview.preview') },
-        ...(editable ? [{ value: 'visual' as const, label: t('preview.visualEdit') }] : []),
-        { value: 'source', label: t('preview.source') },
-      ]}
-    />
+    <div className="inline-flex h-8 items-center gap-2 px-1.5">
+      <span className="text-xs text-secondary">
+        {source ? t('preview.source') : editable ? t('preview.edit') : t('preview.read')}
+      </span>
+      <Switch
+        size="sm"
+        checked={source}
+        aria-label={t('preview.view')}
+        onCheckedChange={(checked) => onChange(checked ? 'source' : 'visual')}
+      />
+    </div>
   )
 }
 

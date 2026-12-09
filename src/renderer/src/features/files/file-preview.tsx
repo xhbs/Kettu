@@ -157,7 +157,6 @@ export function FilePreview({
 }) {
   const { t } = useTranslation(['files', 'composer'])
   const markdownMode = useFilesStore((s) => s.markdownMode)
-  const source = markdownMode === 'source'
   const svgSource = useFilesStore((s) => s.svgSource)
   // The picture's own zoom, shown in the bar and turned by the keys; a clip or a text has none.
   const [media, setMedia] = useState<{ path: string; picture: Picture } | null>(null)
@@ -173,12 +172,8 @@ export function FilePreview({
   const displayPath = displayPathOf(file)
   const markdown = isMarkdown(relPath) && file.content?.kind === 'text'
   const canEditMarkdown = file.content?.kind === 'text' && file.content.editable && !file.agent
-  const markdownValue: MarkdownMode =
-    file.line !== null
-      ? 'source'
-      : markdownMode === 'visual' && !canEditMarkdown
-        ? 'preview'
-        : markdownMode
+  const markdownValue: MarkdownMode = file.line !== null ? 'source' : markdownMode
+  const source = markdownValue === 'source'
   const office = officeFormatOf(relPath)
   const local = isLocalProject(fileRoot)
   const sessionId = panelSession(panel)
@@ -459,7 +454,9 @@ export function FilePreview({
                 value={markdownValue}
                 editable={canEditMarkdown}
                 onChange={(next) => {
-                  if (markdownMode === 'visual') void autoSaveFile(projectPath, file.path)
+                  if (markdownValue === 'visual' && canEditMarkdown) {
+                    void autoSaveFile(projectPath, file.path)
+                  }
                   setMarkdownMode(projectPath, file.path, next)
                 }}
               />
@@ -559,7 +556,7 @@ export function FilePreview({
           projectPath={projectPath}
           panel={panel}
           file={file}
-          markdownMode={markdownMode}
+          markdownMode={markdownValue}
           onPicture={onPicture}
           reviews={fileReviews}
           hoveredReviewId={hoveredReviewId}

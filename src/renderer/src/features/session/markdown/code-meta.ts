@@ -39,8 +39,14 @@ export const FOLD_OVER = 20
 export const FOLDED_LINES = 7
 
 /** The lines a block shows, and how many it hides, folded or not. */
-export function foldLines(code: string, folded: boolean): { shown: string; hidden: number } {
+export function foldLines(
+  code: string,
+  folded: boolean,
+  options: { foldOver?: number; shownLines?: number } = {},
+): { shown: string; hidden: number } {
+  const foldOver = options.foldOver ?? FOLD_OVER
+  const shownLines = options.shownLines ?? FOLDED_LINES
   const lines = code.replace(/\n$/, '').split('\n')
-  if (!folded || lines.length <= FOLD_OVER) return { shown: code, hidden: 0 }
-  return { shown: lines.slice(0, FOLDED_LINES).join('\n'), hidden: lines.length - FOLDED_LINES }
+  if (!folded || lines.length <= foldOver) return { shown: code, hidden: 0 }
+  return { shown: lines.slice(0, shownLines).join('\n'), hidden: lines.length - shownLines }
 }

@@ -37,6 +37,7 @@ function loadMermaidBlock(): Promise<{ default: ComponentType<BlockProps> }> {
 
 const MermaidBlock = lazy(loadMermaidBlock)
 const MathBlock = lazy(() => import('./math').then((m) => ({ default: m.MathBlock })))
+const TEXT_FOLD_OPTIONS = { foldOver: 10, shownLines: 10 }
 
 function codeOf(children: ReactNode): string {
   if (typeof children === 'string') return children
@@ -120,7 +121,7 @@ export interface BlockProps {
 
 /**
  * Code in the block frame: its file and language on the left, Wrap and Copy on the right, line
- * numbers, and anything over 20 lines folded to its first lines until opened.
+ * numbers, and long blocks folded to their first lines until opened (text blocks at 10 lines).
  */
 export function CodeFrame({
   code,
@@ -140,13 +141,15 @@ export function CodeFrame({
   const live = useContext(LiveContext)
   const [startedLive] = useState(live)
   const [foldedOverride, setFoldedOverride] = useState<boolean | null>(null)
-  const folded = foldedOverride ?? (!startedLive && !defaultExpand)
   const lang = fenceLanguage(language)
+  const isText = lang.toLowerCase() === 'text'
+  const folded = foldedOverride ?? (!startedLive && (isText || !defaultExpand))
+  const foldOptions = isText ? TEXT_FOLD_OPTIONS : undefined
   const file = fenceFileName(language, meta)
   const startLine = fenceStartLine(meta)
   // A block still being written shows every line, so it never shrinks under the reader.
-  const { shown, hidden } = foldLines(code, folded && !isIncomplete)
-  const foldable = !isIncomplete && foldLines(code, true).hidden > 0
+  const { shown, hidden } = foldLines(code, folded && !isIncomplete, foldOptions)
+  const foldable = !isIncomplete && foldLines(code, true, foldOptions).hidden > 0
   const lineCount = code.replace(/\n$/, '').split('\n').length
   const compact = !isIncomplete && !name && !file && !foldable && lineCount <= 3
   return (

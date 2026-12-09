@@ -141,7 +141,7 @@ interface FilesStore {
   byProject: Record<string, ProjectFiles>
   /** By project, the files its sessions' file tabs show, with what was read of each. */
   open: Record<string, OpenFile[]>
-  /** How Markdown files in the Files pane show: rendered, visually edited, or source. */
+  /** How Markdown files in the Files pane show: rendered/visually edited, or source. */
   markdownMode: MarkdownMode
   /** SVG files show their source instead of the picture, for every file. */
   svgSource: boolean
@@ -165,7 +165,7 @@ const HIDE_IGNORED_KEY = 'files-hide-ignored'
 export const useFilesStore = create<FilesStore>()(() => ({
   byProject: {},
   open: {},
-  markdownMode: 'preview',
+  markdownMode: 'visual',
   svgSource: false,
   pending: null,
   diffs: {},
@@ -247,7 +247,7 @@ export interface Buffer {
   needsSetup?: boolean
 }
 
-export type MarkdownMode = 'preview' | 'visual' | 'source'
+export type MarkdownMode = 'visual' | 'source'
 
 const buffers = new Map<string, Buffer>()
 
