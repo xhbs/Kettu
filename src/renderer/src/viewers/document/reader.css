@@ -372,6 +372,32 @@ html:not([data-print]) .kd-prose .tableWrapper:has(col:nth-child(4)) :is(th, td)
   font-variant-ligatures: none;
   letter-spacing: 0.01em;
 }
+.kd-code-fold {
+  flex: none;
+  padding: 2px 7px;
+  border: 0;
+  border-radius: var(--radius-tile);
+  background: transparent;
+  color: var(--text-secondary);
+  font: 11px/18px var(--font-sans);
+  cursor: pointer;
+}
+.kd-code-fold:hover,
+.kd-code-fold:focus-visible {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.kd-code-fold:focus-visible {
+  outline: 1.5px solid var(--focus-ring-color);
+  outline-offset: 1px;
+}
+.kd-code-fold[hidden] {
+  display: none;
+}
+.kd-code-block[data-folded] > pre {
+  max-height: calc(10 * 1.7em);
+  overflow: hidden;
+}
 .kd-code-copy {
   display: grid;
   place-items: center;

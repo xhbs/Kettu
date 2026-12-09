@@ -218,7 +218,7 @@ export default function MarkdownReader({
   onComment: (passage: FilePassage, note: string) => Promise<void>
   onAsk: (passage: FilePassage) => void
 }) {
-  const { t } = useTranslation(['files', 'common'])
+  const { t } = useTranslation(['files', 'common', 'session'])
   const box = useRef<HTMLDivElement>(null)
   const page = useRef<HTMLDivElement>(null)
   const read = useMemo(() => codec.readForView(text, hasHtmlImages), [text])
@@ -266,6 +266,8 @@ export default function MarkdownReader({
       codeBlockHeads({
         label: t('common:actions.copy'),
         copiedLabel: t('common:actions.copied'),
+        showMore: (count) => t('session:block.showMore', { count }),
+        showLess: t('session:block.showLess'),
         write: (code) => navigator.clipboard.writeText(code),
       }),
       pictures(drawDiagram, theme),

@@ -524,11 +524,15 @@ export function redrawPictures(view: EditorView): void {
 export interface CodeCopy {
   label: string
   copiedLabel: string
+  showMore?: (count: number) => string
+  showLess?: string
   /** Resolves once the code is on the clipboard; rejects when it could not be written. */
   write: (text: string) => Promise<void>
 }
 
 const COPIED_MS = 1500
+const TEXT_FOLD_OVER = 10
+const TEXT_SHOWN_LINES = 10
 const SVG = 'http://www.w3.org/2000/svg'
 
 /** A Hugeicons icon drawn at the 1.9 stroke the app's icon buttons use. */
@@ -561,7 +565,9 @@ class CodeBlockView implements NodeView {
   private readonly head: HTMLElement
   private readonly language: HTMLElement
   private readonly button: HTMLButtonElement
+  private readonly fold: HTMLButtonElement | null
   private node: PMNode
+  private expanded = false
   private timer: ReturnType<typeof setTimeout> | undefined
 
   constructor(
@@ -583,7 +589,19 @@ class CodeBlockView implements NodeView {
     // Keeps the selection, and the passage it reads, where it was.
     this.button.addEventListener('mousedown', (event) => event.preventDefault())
     this.button.addEventListener('click', () => this.write())
-    this.head.append(this.language, this.button)
+    this.fold = copy.showMore && copy.showLess ? document.createElement('button') : null
+    if (this.fold) {
+      this.fold.type = 'button'
+      this.fold.className = 'kd-code-fold'
+      this.fold.addEventListener('mousedown', (event) => event.preventDefault())
+      this.fold.addEventListener('click', () => {
+        this.expanded = !this.expanded
+        this.render()
+      })
+    }
+    this.head.append(this.language)
+    if (this.fold) this.head.append(this.fold)
+    this.head.append(this.button)
     const pre = document.createElement('pre')
     this.contentDOM = document.createElement('code')
     pre.append(this.contentDOM)
@@ -597,6 +615,18 @@ class CodeBlockView implements NodeView {
     if (language) this.dom.dataset.language = language
     else delete this.dom.dataset.language
     this.contentDOM.className = language ? `language-${language}` : ''
+    const lines = this.node.textContent.replace(/\n$/, '').split('\n')
+    const foldable =
+      this.fold !== null && language.toLowerCase() === 'text' && lines.length > TEXT_FOLD_OVER
+    const folded = foldable && !this.expanded
+    this.dom.toggleAttribute('data-folded', folded)
+    if (this.fold) {
+      this.fold.hidden = !foldable
+      this.fold.setAttribute('aria-expanded', String(this.expanded))
+      this.fold.textContent = folded
+        ? this.copy.showMore!(lines.length - TEXT_SHOWN_LINES)
+        : this.copy.showLess!
+    }
   }
 
   private show(copied: boolean): void {
@@ -630,7 +660,9 @@ class CodeBlockView implements NodeView {
   }
 
   stopEvent(event: Event): boolean {
-    return event.target instanceof Node && this.head.contains(event.target)
+    if (!(event.target instanceof Node) || !this.head.contains(event.target)) return false
+    // Text blocks are folded only in the read mode; leave their contents selectable there.
+    return !this.fold?.contains(event.target)
   }
 
   ignoreMutation(mutation: ViewMutationRecord): boolean {
