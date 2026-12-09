@@ -151,7 +151,9 @@ export function CodeFrame({
   const { shown, hidden } = foldLines(code, folded && !isIncomplete, foldOptions)
   const foldable = !isIncomplete && foldLines(code, true, foldOptions).hidden > 0
   const lineCount = code.replace(/\n$/, '').split('\n').length
-  const compact = !isIncomplete && !name && !file && !foldable && lineCount <= 3
+  const hasLongLine = code.split('\n').some((line) => line.length > 80)
+  const compact =
+    !isIncomplete && !name && !file && !foldable && !isText && !hasLongLine && lineCount <= 3
   return (
     <BlockFrame
       ref={frameRef}

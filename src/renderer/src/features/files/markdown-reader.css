@@ -1,6 +1,5 @@
-/* An image the project has not granted, such as a remote one, is not shown at all. */
-.kd-doc[data-file-markdown] .kd-prose pre,
-.kd-doc[data-file-markdown] .kd-prose .kd-code-block > pre {
+/* A raw pre block can wrap; code-block NodeViews keep their own per-block wrap setting. */
+.kd-doc[data-file-markdown] .kd-prose > pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   overflow-x: hidden;

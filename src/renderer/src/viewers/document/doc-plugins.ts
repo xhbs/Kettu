@@ -681,9 +681,8 @@ class CodeBlockView implements NodeView {
   }
 
   stopEvent(event: Event): boolean {
-    if (!(event.target instanceof Node) || !this.head.contains(event.target)) return false
-    // Text blocks are folded only in the read mode; leave their contents selectable there.
-    return !this.fold?.contains(event.target)
+    // Header controls own their pointer and click events; ProseMirror must not treat them as text.
+    return event.target instanceof Node && this.head.contains(event.target)
   }
 
   ignoreMutation(mutation: ViewMutationRecord): boolean {
