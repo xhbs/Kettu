@@ -237,7 +237,6 @@ export function configOptions(choices: Choices, models: readonly ModelChoice[]):
         modelId: choice.model,
         ...(grouped ? { group: choice.group } : {}),
       })),
-      idleOnly: true,
     },
   ]
   if (model && model.efforts.length > 0 && choices.effort !== null) {

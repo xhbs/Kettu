@@ -5636,6 +5636,85 @@ describe('next-message suggestion clearing on send (#2903)', () => {
 })
 
 describe('SessionManager.setConfigOption serialization', () => {
+  it.each(['running', 'auth_required', 'failed'] as const)(
+    'allows a stored idle-only model to change while the session is %s',
+    async (state) => {
+      const repo = path.join(dir, 'repo-model-switch')
+      await mkdir(repo, { recursive: true })
+      let config: ConfigOption[] = [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          value: 'first',
+          choices: [
+            { value: 'first', name: 'First' },
+            { value: 'second', name: 'Second' },
+          ],
+          idleOnly: true,
+        },
+      ]
+      let finish: (() => void) | undefined
+      const setConfigOption = vi.fn(
+        async (_sessionId: string, optionId: string, value: string | boolean) => {
+          config = config.map((option) => (option.id === optionId ? { ...option, value } : option))
+          return config
+        },
+      )
+      const connection = {
+        isClosed: false,
+        register: () => {},
+        unregister: () => {},
+        newSession: async () => ({ sessionId: 'acp-model-switch', config }),
+        setConfigOption,
+        prompt: async () => {
+          if (state !== 'running') {
+            throw new AgentRequestError(
+              state === 'auth_required' ? 'auth_required' : 'agent_error',
+              'The request failed',
+            )
+          }
+          await new Promise<void>((resolve) => {
+            finish = resolve
+          })
+          return { stopReason: 'end_turn', tokens: null }
+        },
+        cancel: async () => finish?.(),
+      }
+      const runtime = { init: { capabilities: {} }, connection }
+      const { sessions } = manager(
+        {},
+        {
+          agents: {
+            name: () => 'DeepSeek Harness',
+            status: () => ({ capabilities: {}, limits: [] }),
+            runtime: () => runtime,
+            ensureReady: async () => runtime,
+            signedIn: () => {},
+            authRequired: () => {},
+          },
+        },
+      )
+      await sessions.load()
+      const created = await sessions.create({
+        agentId: 'deepseek',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Continue this task' }],
+      })
+      try {
+        await vi.waitFor(() => {
+          expect(sessions.summary(created.id).status).toBe(state === 'failed' ? 'ready' : state)
+        })
+        await sessions.setConfigOption(created.id, 'model', 'second')
+        expect(setConfigOption).toHaveBeenCalledWith('acp-model-switch', 'model', 'second')
+        expect(sessions.summary(created.id).model).toBe('second')
+      } finally {
+        finish?.()
+      }
+    },
+  )
+
   const agyConfig = (
     model: string,
     thoughtLevel: string,

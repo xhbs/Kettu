@@ -827,7 +827,9 @@ export class DshConnection implements AgentConnection {
             t('agentRun.noChoice', { option: optionId, value }),
           )
         }
-        if (session.turn) throw new AgentRequestError('agent_error', t('agentRun.betweenTurns'))
+        if (optionId === CONFIG.effort && session.turn) {
+          throw new AgentRequestError('agent_error', t('agentRun.betweenTurns'))
+        }
         const changed =
           optionId === CONFIG.model ? session.model !== value : session.effort !== value
         if (optionId === CONFIG.model) session.model = value

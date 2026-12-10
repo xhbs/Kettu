@@ -4,7 +4,7 @@
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import type { ChildProcess } from 'node:child_process'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { DEEPSEEK } from '../agents/deepseek'
 import { AgentRequestError, type PermissionRequest, type SessionTarget } from '../connection'
 import {
@@ -174,7 +174,7 @@ describe('dsh turns', () => {
   })
 })
 
-describe('dsh full-access permission upgrades', () => {
+describe('dsh session configuration', () => {
   function fakeDsh() {
     const stdin = new PassThrough()
     const stdout = new PassThrough()
@@ -236,6 +236,66 @@ describe('dsh full-access permission upgrades', () => {
 
     return { child, received, request, notify }
   }
+
+  it('changes model during a turn through the existing process restart path', async () => {
+    const processes: ReturnType<typeof fakeDsh>[] = []
+    const connection = new DshConnection({
+      def: DEEPSEEK,
+      spec: {
+        command: 'dsh',
+        args: ['acp'],
+        env: {},
+        shell: false,
+        display: { command: 'dsh', args: ['acp'], env: {} },
+      },
+      env: { DSH_HOME: '/nonexistent-dsh-home' },
+      spawn: () => {
+        const proc = fakeDsh()
+        processes.push(proc)
+        return proc.child
+      },
+      hooks: { log: () => {}, traffic: () => {}, ignored: () => {}, account: () => {} },
+    })
+    try {
+      const opened = await connection.newSession('/repo')
+      expect(opened.config?.find((option) => option.category === 'model')?.idleOnly).not.toBe(true)
+      expect(opened.config?.find((option) => option.category === 'thought_level')?.idleOnly).toBe(
+        true,
+      )
+      const running = connection
+        .prompt(opened.sessionId, [{ type: 'text', text: 'Work on this task' }])
+        .catch((error: unknown) => error)
+      await vi.waitFor(() => {
+        expect(
+          processes.some((proc) => proc.received.some((msg) => msg.method === 'session/prompt')),
+        ).toBe(true)
+      })
+      const current = processes.find((proc) =>
+        proc.received.some((msg) => msg.method === 'session/prompt'),
+      )!
+      await expect(connection.setConfigOption(opened.sessionId, 'effort', 'low')).rejects.toThrow(
+        AgentRequestError,
+      )
+      const config = await connection.setConfigOption(opened.sessionId, 'model', 'deepseek-v4-pro')
+      expect(config.find((option) => option.category === 'model')?.value).toBe('deepseek-v4-pro')
+      expect(current.received.some((msg) => msg.method === 'shutdown')).toBe(true)
+      await running
+
+      const next = connection.prompt(opened.sessionId, [{ type: 'text', text: 'Continue' }])
+      await vi.waitFor(() => {
+        expect(
+          processes.filter((proc) => proc.received.some((msg) => msg.method === 'session/prompt')),
+        ).toHaveLength(2)
+      })
+      processes.at(-1)!.notify('session.event', {
+        sessionId: opened.sessionId,
+        event: { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+      })
+      await next
+    } finally {
+      connection.close()
+    }
+  })
 
   it('auto-approves root and subagent approval/request after upgrading from read-only to danger-full-access, while respecting PLUG-7', async () => {
     const proc = fakeDsh()

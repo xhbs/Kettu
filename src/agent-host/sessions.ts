@@ -27668,7 +27668,11 @@ export class SessionManager {
       if (!isValueOf(option, value)) {
         throw invalidParams(t('session.notAChoice', { value: String(value), option: option.name }))
       }
-      if (option.idleOnly && (live.turn || (status !== 'ready' && status !== 'closed'))) {
+      if (
+        option.category !== 'model' &&
+        option.idleOnly &&
+        (live.turn || (status !== 'ready' && status !== 'closed'))
+      ) {
         throw new HostError('busy', t('session.configBetweenTurns', { option: option.name }))
       }
       // 外部群聊 Bot 对话受入口权限上限强制约束，禁止通过原生模式菜单越权。
