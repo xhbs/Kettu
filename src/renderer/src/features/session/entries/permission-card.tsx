@@ -7,7 +7,10 @@ import {
   TickDouble02Icon,
 } from '@hugeicons/core-free-icons'
 import { Trans, useTranslation } from 'react-i18next'
-import { KETTU_ALLOW_SESSION_OPTION_ID } from '@shared/permission-modes'
+import {
+  KETTU_ALLOW_BOT_MCP_OPTION_ID,
+  KETTU_ALLOW_SESSION_OPTION_ID,
+} from '@shared/permission-modes'
 import {
   previewsCommand,
   type AgentId,
@@ -170,6 +173,7 @@ export function PermissionEntry({
   agentIdOverride,
   hostIdOverride,
   hideStepCard = false,
+  respondSessionId,
 }: {
   ref: Ref<HTMLDivElement>
   sessionId: string
@@ -181,6 +185,7 @@ export function PermissionEntry({
   agentIdOverride?: AgentId | null
   hostIdOverride?: string | null
   hideStepCard?: boolean
+  respondSessionId?: string
 }) {
   const { t } = useTranslation(['session', 'routines'])
   const sessionAgentId = useSessionsStore((s) => s.byId[sessionId]?.agentId ?? null)
@@ -191,7 +196,8 @@ export function PermissionEntry({
   const level = useRoutinesStore((s) =>
     routine ? (s.byId[routine.routineId]?.scope.level ?? null) : null,
   )
-  const { answering, error, away, send } = useAnswering(sessionId)
+  const targetSessionId = respondSessionId ?? sessionId
+  const { answering, error, away, send } = useAnswering(sessionId, targetSessionId)
   const toolLabels = useToolCallLabels()
   const root = useRef<HTMLDivElement>(null)
   useDiffStats(entry.content)
@@ -219,7 +225,7 @@ export function PermissionEntry({
     // after a denial the user says what to do instead in the composer.
     const focused = !!root.current?.contains(document.activeElement)
     const sent = await send(option.id, () =>
-      respondToPermission(sessionId, permission.requestId, option.id),
+      respondToPermission(targetSessionId, permission.requestId, option.id),
     )
     if (sent && (focused || !isAllow(option))) emitAppEvent({ kind: 'focus-composer' })
   }
@@ -240,6 +246,7 @@ export function PermissionEntry({
     const option = answers.allows[s]
     if (!option) return ''
     if (option.id === KETTU_ALLOW_SESSION_OPTION_ID) return t('permission.card.allowSession')
+    if (option.id === KETTU_ALLOW_BOT_MCP_OPTION_ID) return t('permission.card.allowBotMcp')
     const alike = answers.scopes.filter((x) => answers.allows[x]?.kind === option.kind).length
     if (alike === 1 && option.kind === 'allow_once') return t('permission.card.allowOnce')
     if (alike === 1 && option.kind === 'allow_always') return t('permission.card.allowAlways')
@@ -250,7 +257,12 @@ export function PermissionEntry({
   const allowNote = (s: PermissionScope): string | undefined => {
     const option = answers.allows[s]
     if (!option) return undefined
-    if (option.id === KETTU_ALLOW_SESSION_OPTION_ID) return option.description
+    if (
+      option.id === KETTU_ALLOW_SESSION_OPTION_ID ||
+      option.id === KETTU_ALLOW_BOT_MCP_OPTION_ID
+    ) {
+      return option.description
+    }
     const name = plainName(option.name)
     return name === allowWords(s) ? option.description : name
   }
@@ -299,7 +311,12 @@ export function PermissionEntry({
       }
     }
     const isSessionAllow = result.optionId === KETTU_ALLOW_SESSION_OPTION_ID
-    const key = isSessionAllow ? 'allowSession' : ANSWER_KEY[result.kind]
+    const isBotMcpAllow = result.optionId === KETTU_ALLOW_BOT_MCP_OPTION_ID
+    const key = isSessionAllow
+      ? 'allowSession'
+      : isBotMcpAllow
+        ? 'allowBotMcp'
+        : ANSWER_KEY[result.kind]
     const note = t(`permission.card.note.${key}`, { agent: agentName })
     const { relayed } = result
     if (relayed) {
@@ -408,7 +425,11 @@ export function PermissionEntry({
               title={option.description}
               onClick={() => void respond(option)}
             >
-              {plainName(option.name)}
+              {option.id === KETTU_ALLOW_BOT_MCP_OPTION_ID
+                ? t('permission.card.allowBotMcp')
+                : option.id === KETTU_ALLOW_SESSION_OPTION_ID
+                  ? t('permission.card.allowSession')
+                  : plainName(option.name)}
             </button>
           ))}
           trailingActions={rest.map((s) => (

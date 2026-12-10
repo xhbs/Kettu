@@ -6,6 +6,7 @@ import type { SettingsFile } from '@shared/settings'
 import {
   LOCAL_UPDATE_INITIATOR,
   restartWaitsFor,
+  summarizeBusyTerminalDetails,
   updateConfirmationChoices,
   type UpdateBusySummary,
   type UpdateConfirmationAction,
@@ -144,10 +145,10 @@ export class QuitFlow {
   }
 
   /** Quits and starts Kettu again with `relaunch`'s arguments, asking first as quitting does. */
-  restart(relaunch: () => Electron.RelaunchOptions): void {
-    if (this.phase !== 'idle') return
+  restart(relaunch: () => Electron.RelaunchOptions, confirmed = false): boolean {
+    if (this.phase !== 'idle') return false
     this.relaunch = relaunch
-    this.request('restart')
+    return this.request('restart', confirmed)
   }
 
   /**
@@ -326,10 +327,14 @@ export class QuitFlow {
           : [[], []]
       if (sessions.length > 0 || terminals.length > 0 || unsaved.length > 0) {
         const waitableSessions = sessions.filter(restartWaitsFor).length
+        const backgroundTerminals = terminals.filter((terminal) => terminal.background).length
+        const terminalDetails = summarizeBusyTerminalDetails(terminals)
         const busy: UpdateBusySummary = {
           sessions: sessions.length,
           waitableSessions,
           terminals: terminals.length,
+          ...(backgroundTerminals > 0 ? { backgroundTerminals } : {}),
+          ...(terminalDetails.length > 0 ? { terminalDetails } : {}),
           unsavedFiles: unsaved.length,
         }
         const choices = updateConfirmationChoices(busy)

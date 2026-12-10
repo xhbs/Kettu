@@ -27,6 +27,7 @@ import { usePhoneWindow } from '@renderer/features/shell/narrow'
 import { useCloudOff } from '@renderer/lib/cloud'
 import { usePersistentStyles, type PersistentStyleSheet } from '@renderer/lib/persistent-styles'
 import { formatShortcut, isMod, isWeb } from '@renderer/lib/platform'
+import { isShortcutRecordingActive } from '@renderer/lib/shortcuts'
 import {
   hostScope,
   HostScopeContext,
@@ -35,6 +36,7 @@ import {
   type HostScope,
 } from '@renderer/stores/host-scope'
 import { isAway, useOtherHost } from '@renderer/stores/hosts'
+import { useWebHostStore } from '@renderer/stores/web-host'
 import {
   closeSettings,
   openSettings,
@@ -78,8 +80,10 @@ import {
 } from './section-defs'
 import { useAdvancedSection } from './advanced-section'
 import { useComputerUseSection } from './computer-section'
+import { useSystemPermissionsSection } from './system-permissions-section'
 import { useMemorySection } from './memory-section'
 import { useProvidersSection } from './providers/providers-section'
+import { useShortcutsSection } from './shortcuts-section'
 import { useSshServersSection } from './ssh-servers/ssh-servers-section'
 import { useSyncSection } from './sync-section-def'
 
@@ -121,15 +125,18 @@ function SettingsStyles() {
  */
 export function SettingsContent({ titleId }: { titleId?: string }) {
   const cloudOff = useCloudOff()
+  const webHasConfigSync = useWebHostStore((s) => s.info?.configSync !== false)
   const account = useAccountSection()
   const sync = useSyncSection()
+  const showSync = !isWeb || webHasConfigSync
   const client = [
     useGeneralSection(),
     useConversationSection(),
     useAppearanceSection(),
+    useShortcutsSection(),
     useNotificationsSection(),
     ...(cloudOff ? [] : [account]),
-    sync,
+    ...(showSync ? [sync] : []),
     useHostsSection(),
     useBrowserSection(),
     useDevicesSection(),
@@ -173,6 +180,7 @@ function SettingsLayout({
   titleId?: string
 }) {
   const { t } = useTranslation('settings')
+  const systemPermissions = useSystemPermissionsSection()
   // The list in clusters: what belongs to this client first, then the host's, then About.
   const all: SectionDef[][] = [
     client,
@@ -191,6 +199,7 @@ function SettingsLayout({
       useTerminalSection(),
       useSshServersSection(),
       useComputerUseSection(),
+      ...(systemPermissions ? [systemPermissions] : []),
     ],
     [useRemoteSection(), useAdvancedSection()],
     [about],
@@ -293,6 +302,7 @@ function SettingsLayout({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isShortcutRecordingActive()) return
       if (isMod(event) && !event.shiftKey && event.key.toLowerCase() === 'f') {
         // A dialog or menu over Settings keeps the focus: the search lies under it.
         if (popupOpen()) return

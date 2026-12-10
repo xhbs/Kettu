@@ -14,6 +14,7 @@ import {
   type NotificationSoundTiming,
 } from './notification-sounds'
 import type { DirectAddress } from './remote/protocol'
+import type { CustomShortcutOverrides } from './shortcuts'
 import { DEFAULT_STARTED_LIMITS, type StartedSessionLimits } from './started-sessions'
 import { BUILTIN_THEME_ID } from './themes'
 import type { AgentId, HarnessId } from './thread'
@@ -24,6 +25,17 @@ import {
   type ToolbarHideableItem,
   type ToolbarItem,
 } from './toolbar'
+import {
+  DEFAULT_TRAY_ICON_COLOR,
+  defaultTrayIconStyle,
+  isTrayIconColor,
+  isTrayIconStyle,
+  normalizeTrayIconColor,
+  normalizeTrayIconStyle,
+  resolveTrayIconStyle,
+  TRAY_ICON_STYLES,
+  type TrayIconStyle,
+} from './tray-icon'
 import { cloneTrayWidgets, DEFAULT_TRAY_WIDGETS, type TrayWidgetItem } from './tray-widgets'
 import type { UserFonts } from './user-fonts'
 import {
@@ -52,6 +64,17 @@ export {
   type ToolbarLayout,
   type ToolbarSide,
 } from './toolbar'
+export {
+  DEFAULT_TRAY_ICON_COLOR,
+  defaultTrayIconStyle,
+  isTrayIconColor,
+  isTrayIconStyle,
+  normalizeTrayIconColor,
+  normalizeTrayIconStyle,
+  resolveTrayIconStyle,
+  TRAY_ICON_STYLES,
+  type TrayIconStyle,
+}
 export { DEFAULT_WORKFLOW_STEP_AGENT, type WorkflowDefaultStepAgent }
 export {
   cjkFontKey,
@@ -175,6 +198,7 @@ export interface SettingsFile {
     confirmQuitWhileRunning: boolean
     openAtLogin: boolean // start at login, so routines keep their schedule
     background: boolean // keep running with the tray icon after the last window closes
+    trayIcon: boolean // show the icon in the menu bar, notification area or system tray
     sessionTitles: boolean // a small model titles a session its agent leaves untitled
     promptSuggestions: boolean // the agent guesses the next message after a turn, filled with Tab
     continueAfterLimit: boolean // a session carries on when the window that stopped it resets
@@ -184,6 +208,8 @@ export interface SettingsFile {
     localizeUpstreamTitles: boolean // localize upstream English session titles for non-English UI
     sessionTitleConstraints: string // optional custom naming constraints appended to session title prompts
     thinkingTranslationModel: ThinkingTranslationModel // replaced whole
+    /** 无项目（Scratch）会话自定义默认根目录；null 表示使用 Kettu 数据目录下的默认 scratch 目录。 */
+    scratchRoot: string | null
   }
   thread: {
     outlineSummaries: boolean // a small model titles the outline's messages
@@ -204,11 +230,15 @@ export interface SettingsFile {
     isolateTabs: boolean // only expose Kettu-created and user-shared external tabs to agents
     autoTakeOverOnInteract: boolean // 历史兼容字段（外部浏览器已统一为严格锁屏 + 显式接管，不再自动穿透接管）
     idleDetach: BrowserIdleDetachMode // when to detach external CDP after a turn goes idle
+    /** 内置浏览器独立代理配置（默认跟随全局代理，仅作用于内置浏览器会话分区）。 */
+    proxy: BrowserProxySettings
   }
   appearance: {
     theme: 'system' | 'light' | 'dark' // the color mode, which picks a theme's variant
     colorTheme: string // an installed theme's id, or BUILTIN_THEME_ID
     appIcon: AppIcon // the app's icon in the Dock, taskbar, windows and in-app brand marks
+    trayIconStyle: TrayIconStyle | null // null resolves per platform: brand on Windows, auto on macOS/Linux
+    trayIconColor: string // #RRGGBB hex tint used when trayIconStyle is 'color'
     textSize: 'small' | 'default' | 'large' // the composer: 14, 15 or 16 px; thread prose a pixel less
     codeSize: CodeSize // step for code blocks, inline code, the editor and diffs (-1, 0 or +1 px)
     conversationWidth: ConversationWidth // default column width preset for the thread and composer
@@ -341,13 +371,17 @@ export interface SettingsFile {
     discoverable: boolean
     // Whether this desktop computer blocks idle system sleep while remote access is on.
     preventSleep: RemotePreventSleep
-    // 默认关闭：开启后允许已配对设备经独立数据面转发本机回环端口与探测回环监听端口。
+    // 默认开启：允许已配对设备经独立数据面转发本机回环端口与探测回环监听端口。
     allowUserForwards: boolean
+    // 默认关闭：开启后允许已配对设备通过主机转发局域网内其他地址（如内网数据库/开发机）。
+    allowLanForwards: boolean
     // 主机内置流式文件收件箱设置（独立于聊天附件上传大小限制）。
     inbox: RemoteInboxSettings
   }
   // 本机桌面应用控制设置；本机窗口与已配对主人设备均可读写（系统级权限授权仍在本机完成）
   computerUse: ComputerUseSettings
+  // 本机/客户端可自定义快捷键覆写表，仅保存偏离默认值的绑定（整体替换）。
+  shortcuts: { overrides: CustomShortcutOverrides }
   // Kettu's own services: the account, relay, push, sharing to Kettu and problem reports. Off is
   // the self-hosted mode, in which no process of this computer reaches them.
   cloud: { enabled: boolean }
@@ -583,11 +617,121 @@ export type ProxySettings =
       applyToBrowser?: boolean
     }
 
+/** 内置浏览器独立代理模式：跟随全局（默认）、不使用代理（直连）、自定义。 */
+export const BROWSER_PROXY_MODES = ['follow', 'direct', 'custom'] as const
+export type BrowserProxyMode = (typeof BROWSER_PROXY_MODES)[number]
+
+/** 内置浏览器独立代理配置，仅作用于内置浏览器会话分区，不影响智能体、npx 与更新。 */
+export type BrowserProxySettings =
+  | { mode: 'follow' }
+  | { mode: 'direct' }
+  | {
+      mode: 'custom'
+      url: string
+      noProxy: string
+    }
+
+/** 内置浏览器默认代理配置：跟随全局设置（兼容历史行为，无需迁移）。 */
+export const DEFAULT_BROWSER_PROXY: BrowserProxySettings = { mode: 'follow' }
+
+/** 内置浏览器经三态策略合并后的最终代理决策。 */
+export type EffectiveBrowserProxy =
+  | { kind: 'system' }
+  | { kind: 'direct' }
+  | {
+      kind: 'custom'
+      /** 代理来源：浏览器独立自定义，或跟随全局自定义代理。 */
+      source: 'browser' | 'global'
+      url: string
+      noProxy: string
+    }
+
+/** 支持的自定义代理 URL 协议列表（Electron/Chromium 会话可解析的协议）。 */
+export const CUSTOM_PROXY_PROTOCOLS = ['http:', 'https:', 'socks:', 'socks4:', 'socks5:'] as const
+
+/** 包含 SOCKS 语义的代理协议（均不支持在 Chromium/Electron 中使用内联账密认证）。 */
+export const SOCKS_PROXY_PROTOCOLS = [
+  'socks:',
+  'socks4:',
+  'socks4a:',
+  'socks5:',
+  'socks5h:',
+] as const
+
+/** 自定义代理地址校验失败原因：`invalid` 表示 URL 格式无效，`socks-credentials` 表示 SOCKS 地址携带了不受支持的用户名或密码。 */
+export type CustomProxyUrlIssue = 'invalid' | 'socks-credentials'
+
+/**
+ * 校验自定义代理 URL：
+ * - 拦截带用户名或密码的 `socks://` / `socks4://` / `socks4a://` / `socks5://` / `socks5h://` 地址（Electron/Chromium 不支持 SOCKS 账密认证）；
+ * - 其余地址须满足合法的 HTTP/HTTPS/SOCKS URL 格式。
+ */
+export function checkCustomProxyUrl(raw: string): CustomProxyUrlIssue | null {
+  const trimmed = raw.trim()
+  if (!trimmed || /\s/.test(trimmed)) return 'invalid'
+  const parsed = URL.parse(trimmed)
+  if (!parsed || !parsed.hostname) return 'invalid'
+  if (
+    (SOCKS_PROXY_PROTOCOLS as readonly string[]).includes(parsed.protocol) &&
+    (parsed.username !== '' || parsed.password !== '')
+  ) {
+    return 'socks-credentials'
+  }
+  if (!(CUSTOM_PROXY_PROTOCOLS as readonly string[]).includes(parsed.protocol)) {
+    return 'invalid'
+  }
+  return null
+}
+
+/** 判断代理配置是否为带用户名或密码的自定义 SOCKS 代理。 */
+export function hasUnsupportedSocksProxyCredentials(proxy: ProxySettings): boolean {
+  return proxy.mode === 'custom' && checkCustomProxyUrl(proxy.url) === 'socks-credentials'
+}
+
+/** 判断内置浏览器独立代理配置是否为带用户名或密码的自定义 SOCKS 代理。 */
+export function hasUnsupportedSocksBrowserProxyCredentials(
+  browserProxy: BrowserProxySettings | undefined,
+): boolean {
+  return (
+    browserProxy?.mode === 'custom' && checkCustomProxyUrl(browserProxy.url) === 'socks-credentials'
+  )
+}
+
 /** Whether a proxy setting routes Kettu's built-in browser through the custom proxy. */
 export function appliesCustomProxyToBrowser(
   proxy: ProxySettings,
 ): proxy is Extract<ProxySettings, { mode: 'custom' }> & { applyToBrowser: true } {
   return proxy.mode === 'custom' && proxy.applyToBrowser === true
+}
+
+/**
+ * 解析内置浏览器当前实际生效的代理策略：
+ * - `direct`：强制直连，忽略全局代理与操作系统代理；
+ * - `custom`：使用浏览器独立自定义代理及绕过规则；
+ * - `follow`（默认）：沿用既有逻辑，仅当全局为自定义代理且开启 `applyToBrowser` 时走全局代理，否则跟随系统代理。
+ */
+export function resolveEffectiveBrowserProxy(
+  globalProxy: ProxySettings,
+  browserProxy: BrowserProxySettings = DEFAULT_BROWSER_PROXY,
+): EffectiveBrowserProxy {
+  if (browserProxy.mode === 'direct') return { kind: 'direct' }
+  if (browserProxy.mode === 'custom') {
+    return {
+      kind: 'custom',
+      source: 'browser',
+      url: browserProxy.url,
+      noProxy: browserProxy.noProxy,
+    }
+  }
+  if (appliesCustomProxyToBrowser(globalProxy)) {
+    return {
+      kind: 'custom',
+      source: 'global',
+      url: globalProxy.url,
+      noProxy: globalProxy.noProxy,
+    }
+  }
+  return { kind: 'system' }
 }
 
 export const DEFAULT_SETTINGS: SettingsFile = {
@@ -605,6 +749,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     confirmQuitWhileRunning: true,
     openAtLogin: false,
     background: false,
+    trayIcon: true,
     sessionTitles: true,
     promptSuggestions: true,
     continueAfterLimit: true,
@@ -614,6 +759,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     localizeUpstreamTitles: true,
     sessionTitleConstraints: '',
     thinkingTranslationModel: { mode: 'follow' },
+    scratchRoot: null,
   },
   thread: {
     outlineSummaries: true,
@@ -633,18 +779,22 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     isolateTabs: true,
     autoTakeOverOnInteract: false,
     idleDetach: '60s',
+    proxy: { ...DEFAULT_BROWSER_PROXY },
   },
   appearance: {
     theme: 'system',
     colorTheme: BUILTIN_THEME_ID,
     appIcon: 'kettu',
+    trayIconStyle: null,
+    trayIconColor: DEFAULT_TRAY_ICON_COLOR,
     textSize: 'default',
     codeSize: 'default',
     conversationWidth: 'standard',
     codeBlockWrap: false,
     codeBlockExpand: false,
     reduceMotion: 'system',
-    zoom: 1.1,
+    // 默认 100% 原始缩放，重置（Cmd+0 / 设置页重置）也回到 100%；已保存的自定义缩放（含旧版 110%）保持不变。
+    zoom: 1,
     alwaysOnTop: false,
     sidebarHover: true,
     closeSidePanelWithLastTab: false,
@@ -706,10 +856,12 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     ownRelay: null,
     discoverable: true,
     preventSleep: 'off',
-    allowUserForwards: false,
+    allowUserForwards: true,
+    allowLanForwards: false,
     inbox: { ...DEFAULT_REMOTE_INBOX_SETTINGS },
   },
   computerUse: { enabled: false, allowedApps: [], pauseOnUse: true, stopShortcut: '' },
+  shortcuts: { overrides: {} },
   cloud: { enabled: true },
   onboarding: { done: false, step: 'welcome' },
 }
@@ -806,6 +958,7 @@ export interface SettingsPatch {
   privacy?: Partial<SettingsFile['privacy']>
   diagnostics?: Partial<SettingsFile['diagnostics']>
   computerUse?: Partial<SettingsFile['computerUse']> // allowedApps is replaced whole
+  shortcuts?: Partial<SettingsFile['shortcuts']> // overrides is replaced whole
   cloud?: Partial<SettingsFile['cloud']>
   onboarding?: Partial<OnboardingState>
   usage?: Partial<SettingsFile['usage']>
@@ -828,14 +981,24 @@ export interface SettingsPatch {
     discoverable?: boolean
     preventSleep?: RemotePreventSleep
     allowUserForwards?: boolean
+    allowLanForwards?: boolean
     inbox?: Partial<RemoteInboxSettings>
   }
+}
+
+/** Non-secret Bot webhook ingress summary pushed from main/daemon to agent-host. */
+export interface HostWebhookRouteInfo {
+  mode: 'official' | 'own-relay' | 'none'
+  baseUrl: string | null
+  unavailable?: 'own_relay_upgrade_required' | null
 }
 
 /** The part of the settings the agent host receives. */
 export interface HostSettings {
   locale: Locale // the language of the text the host writes for the user
   hostName?: string | null // custom name for this computer (`remote.name`); null falls back to OS hostname
+  /** Resolved Bot webhook ingress summary (official connectors vs self-hosted relay). */
+  webhookRoute?: HostWebhookRouteInfo
   initialSetupDone: boolean // the first start has run, so the host does not offer it again
   agents: SettingsFile['agents']
   addedAgents: AddedAgent[]
@@ -859,6 +1022,8 @@ export interface HostSettings {
   localizeUpstreamTitles?: boolean // localize upstream English session titles for non-English UI
   sessionTitleConstraints?: string // optional custom naming constraints appended to session title prompts
   thinkingTranslationModel?: ThinkingTranslationModel // optional dedicated model override for thinking translations
+  /** 无项目（Scratch）会话自定义默认根目录；缺省或 null 表示使用默认 scratch 目录。 */
+  scratchRoot?: string | null
   defaultAgent: AgentId | null // the agent new sessions start with, which answers artifacts' questions
   computerUse: ComputerUseSettings
   // Kettu's download service may be asked, as for the harness compatibility manifest: off in

@@ -3,7 +3,6 @@ import { BubbleChatIcon, Copy01Icon, StopIcon } from '@hugeicons/core-free-icons
 import { HugeiconsIcon } from '@hugeicons/react'
 import { Trans, useTranslation } from 'react-i18next'
 import type { SessionSummary } from '@shared/agent-host'
-import { grantLevelOfScope } from '@shared/bot-grants'
 import {
   botRequestChatSession,
   isWorkingSessionStatus,
@@ -15,6 +14,7 @@ import { Button } from '@renderer/components/ui/button'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
 import { CopyWorkSessionDialog } from '@renderer/features/bots/copy-work-session-dialog'
 import { openBotChat } from '@renderer/features/bots/open-bot-chat'
+import { botWorkExecutionLevel, findBotWorkRequest } from '@renderer/lib/bot-ui-state'
 import { basename } from '@renderer/lib/format'
 import { errorMessage, host } from '@renderer/lib/host'
 import { useBotsStore } from '@renderer/stores/bots'
@@ -25,8 +25,9 @@ import { shownChoice } from './composer/model-list'
 import { TurnDots } from './turn-dots'
 
 /**
- * Replaces the composer inside a Bot-owned work session: the session is read-only to the user,
- * who can stop it while it runs, message the owning Bot about it, or copy it as their own session.
+ * Replaces the composer inside a Bot-owned work session: the session is watch-only to the user
+ * (separate from the Bot's own execution permission level), who can stop it while it runs,
+ * message the owning Bot about it, or copy it as their own session.
  */
 export function BotWorkBar({
   summary,
@@ -38,13 +39,7 @@ export function BotWorkBar({
   const { t } = useTranslation('bots')
   const botRef = summary.bot
   const knownBot = useBotsStore((s) => (botRef ? s.byId[botRef.botId] : undefined))
-  const request = useBotsStore((s) =>
-    Object.values(s.requestsById).find(
-      (item) =>
-        item.botId === botRef?.botId &&
-        (item.id === botRef?.requestId || item.sessionId === summary.id),
-    ),
-  )
+  const request = useBotsStore((s) => findBotWorkRequest(s.requestsById, summary))
   const [stopping, setStopping] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [copyOpen, setCopyOpen] = useState(false)
@@ -66,11 +61,7 @@ export function BotWorkBar({
   const model = modelValue
     ? (shownChoice(modelOption?.choices ?? [], modelValue)?.name ?? modelValue)
     : t('work.notReported')
-  // The work's recorded grant includes Kettu's scope gate; the Bot's current defaults do not.
-  const level = request
-    ? (request.level ??
-      (request.permissionMode === 'full-access' ? 'full' : grantLevelOfScope(request.scope.level)))
-    : null
+  const level = botWorkExecutionLevel(summary.agentId, request, session?.config)
   const modeOption = session?.config.find((option) => option.category === 'mode')
   const mode =
     typeof modeOption?.value === 'string' && modeOption.value
@@ -98,9 +89,10 @@ export function BotWorkBar({
   const tellBot = () => {
     if (!botId) return
     // The chat that handed this work out hears about it; the main chat when that one is gone.
+    const latestRequest = findBotWorkRequest(useBotsStore.getState().requestsById, summary)
     const chatSessionId = knownBot
-      ? request
-        ? botRequestChatSession(knownBot, request)
+      ? latestRequest
+        ? botRequestChatSession(knownBot, latestRequest)
         : knownBot.mainSessionId
       : null
     const draftKey = chatSessionId ?? botDraftId(botId)
@@ -133,7 +125,7 @@ export function BotWorkBar({
             className="shrink-0 rounded-[5px]"
           />
           <div className="min-w-0 flex-1">
-            <p className="break-words">
+            <p className="break-words" title={t('work.barWatchOnlyHint', { bot: botName })}>
               <Trans
                 t={t}
                 i18nKey={running ? 'work.barRunning' : 'work.barRan'}

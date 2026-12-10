@@ -41,9 +41,16 @@ import {
   useSessionsStore,
 } from '@renderer/stores/sessions'
 import { useGitHubStarStore } from '@renderer/stores/github-star'
+import { useSettingsStore } from '@renderer/stores/settings'
 import { useTasksStore } from '@renderer/stores/tasks'
 import type { SettingsSection } from '@renderer/stores/view'
-import { useHostName, useNamesHosts, useWindowHost } from '@renderer/stores/window-host'
+import {
+  useHostName,
+  useNamesHosts,
+  useShowsHost,
+  useWindowHost,
+  useWindowHosts,
+} from '@renderer/stores/window-host'
 import { useWorkflowsStore, workflowsKey } from '@renderer/stores/workflows'
 import { haystackOf, SEARCH_ACTIONS, type SearchAction, type SearchEntry } from './search-model'
 
@@ -52,6 +59,7 @@ const SECTIONS: readonly SettingsSection[] = [
   'general',
   'conversation',
   'appearance',
+  'shortcuts',
   'notifications',
   'account',
   'sync',
@@ -192,13 +200,11 @@ function useSessionEntries(): SearchEntry[] {
   const byId = useSessionsStore((s) => s.byId)
   const projects = useProjectsStore(useShallow((s) => s.projects))
   const lineOf = useSessionLine()
-  const only = useOnlyHost()
+  const shows = useShowsHost()
 
   return useMemo(() => {
     return Object.values(byId)
-      .filter(
-        (summary) => findable(summary, byId, projects) && onHost(only, hostOfSession(summary)),
-      )
+      .filter((summary) => findable(summary, byId, projects) && shows(hostOfSession(summary)))
       .map((summary): SearchEntry => {
         const { title, project, host, meta } = lineOf(summary)
         const hostId = hostOfSession(summary)
@@ -216,7 +222,7 @@ function useSessionEntries(): SearchEntry[] {
           hostId,
         }
       })
-  }, [byId, projects, lineOf, only])
+  }, [byId, projects, lineOf, shows])
 }
 
 /** The sessions the hosts found by what was said in them, as Search's rows. */
@@ -264,11 +270,12 @@ function useTaskEntries(): SearchEntry[] {
   const hostName = useHostName()
   const namesHosts = useNamesHosts()
   const only = useOnlyHost()
+  const shows = useShowsHost()
   const named = namesHosts && only === undefined
 
   return useMemo(() => {
     return Object.values(summaries)
-      .filter((task) => !task.archivedAt && onHost(only, hosts[task.id] ?? null))
+      .filter((task) => !task.archivedAt && shows(hosts[task.id] ?? null))
       .map((task): SearchEntry => {
         const hostId = hosts[task.id] ?? null
         const project = projectName(task.projectPath)
@@ -297,7 +304,7 @@ function useTaskEntries(): SearchEntry[] {
           hostId,
         }
       })
-  }, [summaries, hosts, only, projectName, named, hostName, t])
+  }, [summaries, hosts, shows, projectName, named, hostName, t])
 }
 
 function useWorkflowEntries(): SearchEntry[] {
@@ -415,7 +422,7 @@ function useProjectEntries(): SearchEntry[] {
   const byId = useSessionsStore((s) => s.byId)
   const others = useOtherHosts()
   const unknown = t('hosts.unknown')
-  const only = useOnlyHost()
+  const shows = useShowsHost()
 
   return useMemo(() => {
     const counts = new Map<string, number>()
@@ -428,7 +435,7 @@ function useProjectEntries(): SearchEntry[] {
     return projects
       .filter(
         (project) =>
-          !project.missing && !isProjectArchived(project) && onHost(only, hostOfPath(project.path)),
+          !project.missing && !isProjectArchived(project) && shows(hostOfPath(project.path)),
       )
       .map((project): SearchEntry => {
         const hostId = hostOfPath(project.path)
@@ -449,7 +456,7 @@ function useProjectEntries(): SearchEntry[] {
           ...(isProjectRepository(project) ? { repo: true } : {}),
         }
       })
-  }, [projects, byId, others, unknown, t, only])
+  }, [projects, byId, others, unknown, t, shows])
 }
 
 /** The one host the window is narrowed to, null being this computer; undefined for every host. */
@@ -458,16 +465,18 @@ function useOnlyHost(): string | null | undefined {
   return host.kind === 'one' ? host.hostId : undefined
 }
 
-function onHost(only: string | null | undefined, hostId: string | null): boolean {
-  return only === undefined || hostId === only
-}
-
 function useActionEntries(): SearchEntry[] {
   const { t } = useTranslation('sidebar')
   const starred = useGitHubStarStore((s) => s.state?.starred ?? false)
+  const overrides = useSettingsStore((s) => s.settings.shortcuts?.overrides)
   return useMemo(() => {
     const english = i18n.getFixedT('en', 'sidebar')
-    const keys = new Map(shortcutList('enter').map((shortcut) => [shortcut.action, shortcut.keys]))
+    const keys = new Map(
+      shortcutList('enter', 'queue', !isWeb, overrides).map((shortcut) => [
+        shortcut.action,
+        shortcut.keys,
+      ]),
+    )
     const listed = (action: SearchAction): boolean =>
       !(isWeb && action === 'openProject') && !(starred && action === 'starKettu')
     return SEARCH_ACTIONS.filter(listed).map((action): SearchEntry => {
@@ -485,20 +494,18 @@ function useActionEntries(): SearchEntry[] {
         shortcut: (shortcut && keys.get(shortcut)) || null,
       }
     })
-  }, [t, starred])
+  }, [overrides, t, starred])
 }
 
-/** The hosts Search reads plugins from: the narrowed host, or every reachable host. */
+/** The hosts Search reads plugins from: the narrowed host, or every reachable shown host. */
 function usePluginHostIds(): (string | null)[] {
   const others = useOtherHosts()
-  const only = useOnlyHost()
-  return useMemo<(string | null)[]>(
-    () =>
-      only === undefined
-        ? [null, ...others.filter((host) => !isAway(host.connection)).map((host) => host.id)]
-        : [only],
-    [only, others],
-  )
+  const hosts = useWindowHosts()
+  return useMemo<(string | null)[]>(() => {
+    if (hosts.length === 1) return hosts
+    const awayIds = new Set(others.filter((host) => isAway(host.connection)).map((host) => host.id))
+    return hosts.filter((hostId) => hostId === null || !awayIds.has(hostId))
+  }, [hosts, others])
 }
 
 /**
