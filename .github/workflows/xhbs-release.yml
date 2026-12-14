@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: main
+          fetch-depth: 0
 
       - uses: pnpm/action-setup@v6
 
@@ -36,9 +36,23 @@ jobs:
           }
           $upstreamVersion = $Matches.upstream
           $version = "$upstreamVersion$($Matches.suffix)"
-          $upstreamTag = git ls-remote --exit-code https://github.com/KettuAI/Kettu.git "refs/tags/v$upstreamVersion"
-          if ($LASTEXITCODE -ne 0 -or -not $upstreamTag) {
-            throw "KettuAI/Kettu has no matching v$upstreamVersion tag"
+          $refs = @(git ls-remote --refs https://github.com/KettuAI/Kettu.git refs/heads/main "refs/tags/v$upstreamVersion")
+          if ($LASTEXITCODE -ne 0 -or -not $refs) {
+            throw 'Could not read KettuAI/Kettu refs'
+          }
+          if (-not ($refs -match '\srefs/tags/')) {
+            # Upstream creates the tag only when the release draft is published.
+            $tip = (($refs -match '\srefs/heads/main$') -split '\s+')[0]
+            $subject = git show -s --format=%s $tip
+            $expected = [regex]::Escape($upstreamVersion)
+            if ($LASTEXITCODE -ne 0 -or $subject -notmatch "^release: promote dev \([0-9a-f]+\) to main for v$expected \(#\d+\)$") {
+              throw "Upstream main does not promote v$upstreamVersion"
+            }
+            git merge-base --is-ancestor $tip HEAD
+            if ($LASTEXITCODE -ne 0) {
+              throw "Release does not include upstream main $tip"
+            }
+            Write-Host "Verified upstream promotion: $subject ($tip)"
           }
           npm pkg set "version=$version"
           if ($LASTEXITCODE -ne 0) {
@@ -75,4 +89,4 @@ jobs:
           --verify-tag
           --repo "$env:GITHUB_REPOSITORY"
           --title "Kettu xhbs v$env:VERSION"
-          --notes "Windows x64 installer for the xhbs fork, built from xhbs main based on KettuAI/Kettu v$env:UPSTREAM_VERSION, release version $env:VERSION."
+          --notes "Windows x64 installer for the xhbs fork, based on KettuAI/Kettu v$env:UPSTREAM_VERSION, release version $env:VERSION."
