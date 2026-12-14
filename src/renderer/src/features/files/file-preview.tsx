@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -17,6 +18,7 @@ import {
   Cancel01Icon,
   CodeIcon,
   Comment01Icon,
+  Download01Icon,
   FileNotFoundIcon,
   FloppyDiskIcon,
   FolderOpenIcon,
@@ -29,8 +31,20 @@ import {
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 import { officeFormatOf } from '@shared/artifact-office-file'
-import { isLargeHtmlPreview } from '@shared/files'
+import {
+  filePreviewHeaderNoteState,
+  isLargeHtmlPreview,
+  isMarkdownPath,
+  isMarkdownRendered,
+} from '@shared/files'
 import type { ChangeStatus } from '@shared/git'
+import { selectMarkdownFileTarget, type ResolvedMarkdownFileLink } from '@shared/markdown-file-link'
+import type { MarkdownModeAnchor } from '@shared/markdown-scroll-anchor'
+import {
+  MIN_TOC_HEADINGS,
+  extractMarkdownHeadings,
+  type MarkdownHeading,
+} from '@shared/markdown-toc'
 import { compareVersions } from '@shared/market-publish'
 import {
   DOCX_TYPE,
@@ -43,6 +57,7 @@ import {
   type MediaGrant,
 } from '@shared/media'
 import { Skeleton } from '@renderer/components/ui/skeleton'
+import { MarkdownTocTrigger } from '@renderer/components/markdown-toc'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -57,7 +72,14 @@ import {
   PaneIcon,
   PanelButton,
 } from '@renderer/features/shell/panel-button'
+import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
 import { useHostsStore } from '@renderer/stores/hosts'
+import {
+  canDownloadFromProject,
+  downloadHostFile,
+  downloadProjectFile,
+  transferHostIdOf,
+} from '@renderer/stores/transfers'
 import { openSettings, openSettingsItem, panelSession } from '@renderer/stores/view'
 import { useWebHostStore } from '@renderer/stores/web-host'
 import { bytes, clock } from '@renderer/lib/format'
@@ -87,8 +109,10 @@ import {
   getBuffer,
   isSvgFile,
   keepEdits,
+  openFile,
   readAgain,
   renewOpenFile,
+  revealFolder,
   saveFile,
   setMarkdownMode,
   showSvgSource,
@@ -170,12 +194,22 @@ export function FilePreview({
   const fileRoot = file.root ?? projectPath
   const relPath = file.relativePath ?? file.path
   const displayPath = displayPathOf(file)
-  const markdown = isMarkdown(relPath) && file.content?.kind === 'text'
+  const markdown = isMarkdownPath(relPath) && file.content?.kind === 'text'
   const canEditMarkdown = file.content?.kind === 'text' && file.content.editable && !file.agent
   const markdownValue: MarkdownMode = file.line !== null ? 'source' : markdownMode
   const source = markdownValue === 'source'
   const office = officeFormatOf(relPath)
   const local = isLocalProject(fileRoot)
+  const remoteDownloadable = canDownloadFromProject(fileRoot)
+  const triggerDownload = (): void => {
+    if (!remoteDownloadable) return
+    if (file.agent) {
+      const hostId = transferHostIdOf(fileRoot)
+      if (hostId) void downloadHostFile(hostId, relPath)
+      return
+    }
+    void downloadProjectFile(fileRoot, relPath)
+  }
   const sessionId = panelSession(panel)
   const composerTarget = useComposerTarget(panel)
   const floatingChat = usePreviewFloatingChat()
@@ -306,6 +340,50 @@ export function FilePreview({
     if (limitReached) toast(t('floatingChat.contextLimit'))
     setCodeToolbar(null)
   }
+  const [pendingModeAnchor, setPendingModeAnchor] = useState<{
+    viewKey: string
+    mode: MarkdownMode
+    anchor: MarkdownModeAnchor
+  } | null>(null)
+  const modeAnchorCaptureRef = useRef<(() => MarkdownModeAnchor | null) | null>(null)
+  const registerModeAnchorCapture = useCallback(
+    (capture: (() => MarkdownModeAnchor | null) | null) => {
+      modeAnchorCaptureRef.current = capture
+    },
+    [],
+  )
+  const consumeModeAnchor = useCallback(() => {
+    setPendingModeAnchor(null)
+  }, [])
+  const activeViewKey = `${projectPath}\0${panel}\0${file.path}`
+  const tocPanelId = useId()
+  const markdownPreviewText =
+    markdown && rendered(file, source) && file.content?.kind === 'text'
+      ? (editedText(projectPath, file) ?? file.content.text)
+      : null
+  const tocHeadings = useMemo(
+    () => (markdownPreviewText !== null ? extractMarkdownHeadings(markdownPreviewText) : []),
+    [markdownPreviewText],
+  )
+  const hasMarkdownToc = tocHeadings.length >= MIN_TOC_HEADINGS
+  const [tocOpenFor, setTocOpenFor] = useState<string | null>(null)
+  const tocOpen = hasMarkdownToc && tocOpenFor === activeViewKey
+  const setTocOpen = useCallback(
+    (open: boolean) => setTocOpenFor(open ? activeViewKey : null),
+    [activeViewKey],
+  )
+  const previewInitialAnchor =
+    pendingModeAnchor &&
+    pendingModeAnchor.viewKey === activeViewKey &&
+    pendingModeAnchor.mode === 'visual'
+      ? pendingModeAnchor.anchor
+      : null
+  const editInitialAnchor =
+    pendingModeAnchor &&
+    pendingModeAnchor.viewKey === activeViewKey &&
+    pendingModeAnchor.mode === 'source'
+      ? pendingModeAnchor.anchor
+      : null
   const largeHtmlKey = `${projectPath}\0${file.path}`
   const [dismissedLargeHtml, setDismissedLargeHtml] = useState<ReadonlySet<string>>(() => new Set())
   const showLargeHtmlBanner =
@@ -401,6 +479,12 @@ export function FilePreview({
         : selected[0] === selected[1]
           ? t('preview.quoteLine', { line: selected[0] })
           : t('preview.quoteLines', { start: selected[0], end: selected[1] })
+  const headerNote = filePreviewHeaderNoteState({
+    rendered: rendered(file, source),
+    isAgentFile: Boolean(file.agent),
+    contentKind: file.content?.kind,
+    selected,
+  })
   return (
     <div
       ref={root}
@@ -454,6 +538,10 @@ export function FilePreview({
                 value={markdownValue}
                 editable={canEditMarkdown}
                 onChange={(next) => {
+                  const captured = modeAnchorCaptureRef.current?.() ?? null
+                  setPendingModeAnchor(
+                    captured ? { viewKey: activeViewKey, mode: next, anchor: captured } : null,
+                  )
                   if (markdownValue === 'visual' && canEditMarkdown) {
                     void autoSaveFile(projectPath, file.path)
                   }
@@ -480,8 +568,14 @@ export function FilePreview({
                 <PaneIcon icon={GitCompareIcon} />
               </PanelButton>
             )}
-            {selected !== null && !file.agent && file.content?.kind === 'text' && (
-              <PanelButton label={t('preview.addNote')} onClick={openSelectionReview}>
+            {headerNote.mounted && (
+              <PanelButton
+                label={
+                  headerNote.unavailable ? t('preview.addNoteSelectHint') : t('preview.addNote')
+                }
+                unavailable={headerNote.unavailable}
+                onClick={openSelectionReview}
+              >
                 <PaneIcon icon={Comment01Icon} />
               </PanelButton>
             )}
@@ -496,6 +590,11 @@ export function FilePreview({
                 onClick={() => openOutside(openInEditor, fileRoot, relPath)}
               >
                 <PaneIcon icon={CodeIcon} />
+              </PanelButton>
+            )}
+            {remoteDownloadable && (
+              <PanelButton label={t('transfer.download')} onClick={triggerDownload}>
+                <PaneIcon icon={Download01Icon} />
               </PanelButton>
             )}
             <DropdownMenu>
@@ -518,6 +617,12 @@ export function FilePreview({
                 <TooltipContent>{t('panel.more')}</TooltipContent>
               </Tooltip>
               <DropdownMenuContent align="end" className="w-56">
+                {remoteDownloadable && (
+                  <DropdownMenuItem onClick={triggerDownload}>
+                    <PaneIcon icon={Download01Icon} size={16} />
+                    {t('transfer.download')}
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuItem onClick={() => copyPaths(fileRoot, [relPath], false)}>
                   <PaneIcon icon={Link01Icon} size={16} />
                   {t('tree.copyPath')}
@@ -541,6 +646,15 @@ export function FilePreview({
           </>
         }
       >
+        {hasMarkdownToc && (
+          <MarkdownTocTrigger
+            open={tocOpen}
+            count={tocHeadings.length}
+            variant="bar"
+            controlsId={tocPanelId}
+            onToggle={() => setTocOpen(!tocOpen)}
+          />
+        )}
         <PathCopy path={displayPath} />
         {change && <ChangeBadge status={change} />}
       </PaneContext>
@@ -563,6 +677,20 @@ export function FilePreview({
           draftRange={activeDraftPop?.range ?? null}
           onGutterSelect={file.agent ? undefined : openGutterPop}
           onEditorBlur={() => void autoSaveFile(projectPath, file.path)}
+          previewInitialAnchor={previewInitialAnchor}
+          editInitialAnchor={editInitialAnchor}
+          onConsumeModeAnchor={consumeModeAnchor}
+          registerModeAnchorCapture={registerModeAnchorCapture}
+          markdownToc={
+            hasMarkdownToc
+              ? {
+                  headings: tocHeadings,
+                  open: tocOpen,
+                  panelId: tocPanelId,
+                  onOpenChange: setTocOpen,
+                }
+              : undefined
+          }
         />
         {activeCodeToolbar && (
           <PreviewSelectionToolbar
@@ -606,8 +734,6 @@ function displayPathOf(file: OpenFile): string {
     ? `${nameOf(file.root.replace(/\\/g, '/').replace(/\/+$/, ''))}/${relPath}`
     : relPath
 }
-
-const isMarkdown = (path: string) => /\.(md|markdown|mdx)$/i.test(path)
 
 /**
  * The passage selected in the file as it shows: in the editor, by its main selection, or in the
@@ -724,7 +850,7 @@ function useSelectedLines(
 
 /** Markdown shows rendered unless the source was chosen or a reference asks for a line. */
 const rendered = (file: OpenFile, source: boolean) =>
-  isMarkdown(file.relativePath ?? file.path) && !source && file.line === null
+  isMarkdownRendered(file.relativePath ?? file.path, source, file.line)
 
 /** The text with its unsaved edits, when it has any. */
 function editedText(projectPath: string, file: OpenFile): string | null {
@@ -878,6 +1004,11 @@ function Body({
   draftRange,
   onGutterSelect,
   onEditorBlur,
+  previewInitialAnchor,
+  editInitialAnchor,
+  onConsumeModeAnchor,
+  registerModeAnchorCapture,
+  markdownToc,
 }: {
   projectPath: string
   panel: string
@@ -889,6 +1020,16 @@ function Body({
   draftRange: [number, number] | null
   onGutterSelect?: (range: [number, number], at: AnchorBox) => void
   onEditorBlur: () => void
+  previewInitialAnchor?: MarkdownModeAnchor | null
+  editInitialAnchor?: MarkdownModeAnchor | null
+  onConsumeModeAnchor?: () => void
+  registerModeAnchorCapture?: (capture: (() => MarkdownModeAnchor | null) | null) => void
+  markdownToc?: {
+    headings: readonly MarkdownHeading[]
+    open: boolean
+    panelId: string
+    onOpenChange: (open: boolean) => void
+  }
 }) {
   const { t } = useTranslation('files')
   const source = markdownMode === 'source'
@@ -896,6 +1037,15 @@ function Body({
   const fileRoot = file.root ?? projectPath
   const relPath = file.relativePath ?? file.path
   const local = isLocalProject(fileRoot)
+  const downloadable = canDownloadFromProject(fileRoot)
+  const onDownload = () => {
+    if (file.agent) {
+      const hostId = transferHostIdOf(fileRoot)
+      if (hostId) void downloadHostFile(hostId, relPath)
+    } else {
+      void downloadProjectFile(fileRoot, relPath)
+    }
+  }
   if (error && !content) {
     return (
       <Notice title={t('preview.openFailed')} description={error}>
@@ -923,6 +1073,11 @@ function Body({
             onClick={() => openOutside(openInEditor, fileRoot, relPath)}
           >
             {t('panel.openInEditor')}
+          </button>
+        )}
+        {downloadable && (
+          <button type="button" className="kp-btn" onClick={onDownload}>
+            {t('transfer.download')}
           </button>
         )}
       </Notice>
@@ -963,6 +1118,10 @@ function Body({
         text={editedText(projectPath, file) ?? content.text}
         editable={markdownMode === 'visual' && content.editable && !file.agent}
         onChange={(text) => updateMarkdownText(projectPath, file.path, text)}
+        initialAnchor={previewInitialAnchor}
+        onConsumeInitialAnchor={onConsumeModeAnchor}
+        registerAnchorCapture={registerModeAnchorCapture}
+        markdownToc={markdownToc}
       />
     )
   }
@@ -978,6 +1137,9 @@ function Body({
         draftRange={draftRange}
         onGutterSelect={onGutterSelect}
         onEditorBlur={onEditorBlur}
+        initialAnchor={editInitialAnchor}
+        onConsumeInitialAnchor={onConsumeModeAnchor}
+        registerAnchorCapture={registerModeAnchorCapture}
       />
     </Suspense>
   )
@@ -1051,6 +1213,22 @@ function BinaryFile({
           {t('preview.showIn', { name: fileManagerName() })}
         </button>
       )}
+      {canDownloadFromProject(projectPath) && (
+        <button
+          type="button"
+          className="kp-btn"
+          onClick={() => {
+            if (file.agent) {
+              const hostId = transferHostIdOf(projectPath)
+              if (hostId) void downloadHostFile(hostId, relPath)
+            } else {
+              void downloadProjectFile(projectPath, relPath)
+            }
+          }}
+        >
+          {t('transfer.download')}
+        </button>
+      )}
     </Notice>
   )
 }
@@ -1070,6 +1248,10 @@ function FileReader({
   text,
   editable,
   onChange,
+  initialAnchor,
+  onConsumeInitialAnchor,
+  registerAnchorCapture,
+  markdownToc,
 }: {
   projectPath: string
   panel: string
@@ -1077,6 +1259,15 @@ function FileReader({
   text: string
   editable: boolean
   onChange: (text: string) => void
+  initialAnchor?: MarkdownModeAnchor | null
+  onConsumeInitialAnchor?: () => void
+  registerAnchorCapture?: (capture: (() => MarkdownModeAnchor | null) | null) => void
+  markdownToc?: {
+    headings: readonly MarkdownHeading[]
+    open: boolean
+    panelId: string
+    onOpenChange: (open: boolean) => void
+  }
 }) {
   const fileRoot = file.root ?? projectPath
   const relPath = file.relativePath ?? file.path
@@ -1086,6 +1277,34 @@ function FileReader({
     [file.agent, fileRoot, relPath],
   )
   const send = usePassageSend(projectPath, panel, file)
+  const handleOpenFileLink = useCallback(
+    (resolved: ResolvedMarkdownFileLink) => {
+      const state = useFilesStore.getState()
+      const projectFiles = state.byProject[fileRoot]
+      const openPaths = new Set(
+        (state.open[projectPath] ?? [])
+          .filter((item) => (item.root ?? projectPath) === fileRoot && !item.agent)
+          .map((item) => item.relativePath ?? item.path),
+      )
+      const target = selectMarkdownFileTarget(resolved, {
+        known: projectFiles?.known,
+        knownFolders: projectFiles?.knownFolders,
+        ignored: projectFiles?.ignored,
+        ignoredFolders: projectFiles?.ignoredFolders,
+        openPaths,
+      })
+      if (target.kind === 'folder') {
+        revealFolder(projectPath, target.path, { fromPanel: true, root: file.root })
+        return
+      }
+      openFile(projectPath, target.path, target.line, {
+        fromPanel: true,
+        root: file.root,
+        preview: false,
+      })
+    },
+    [file.root, fileRoot, projectPath],
+  )
   return (
     <Suspense fallback={<Lines />}>
       <MarkdownReader
@@ -1095,6 +1314,14 @@ function FileReader({
         onChange={onChange}
         preview={preview}
         sessionId={send.sessionId}
+        onOpenFile={handleOpenFileLink}
+        initialAnchor={initialAnchor}
+        onConsumeInitialAnchor={onConsumeInitialAnchor}
+        registerAnchorCapture={registerAnchorCapture}
+        tocHeadings={markdownToc?.headings}
+        tocOpen={markdownToc?.open}
+        tocPanelId={markdownToc?.panelId}
+        onTocOpenChange={markdownToc?.onOpenChange}
         {...send.actions}
       />
     </Suspense>
@@ -1235,6 +1462,15 @@ function FileDocument({
         text={text}
       >
         <span className="mt-3 flex flex-wrap justify-center gap-1.5">
+          {canDownloadFromProject(projectPath) && (
+            <button
+              type="button"
+              className="kp-btn"
+              onClick={() => void downloadProjectFile(projectPath, path)}
+            >
+              {t('transfer.download')}
+            </button>
+          )}
           <PlayElsewhere url={grant.url} projectPath={projectPath} onError={setError} />
         </span>
         {error && <span className="text-xs text-danger">{error}</span>}
@@ -1366,6 +1602,15 @@ function FileMedia({
         text={failure?.message ?? bytes(grant.size)}
       >
         <span className="mt-3 flex flex-wrap justify-center gap-1.5">
+          {canDownloadFromProject(projectPath) && (
+            <button
+              type="button"
+              className="kp-btn"
+              onClick={() => void downloadProjectFile(projectPath, path)}
+            >
+              {t('transfer.download')}
+            </button>
+          )}
           <PlayElsewhere url={grant.url} projectPath={projectPath} onError={setError} />
         </span>
         {error && <span className="text-xs text-danger">{error}</span>}
@@ -1390,7 +1635,6 @@ function FileMedia({
         <audio
           src={grant.url}
           controls
-          controlsList="nodownload"
           preload="metadata"
           aria-label={name}
           onLoadedMetadata={(event) => setSeconds(event.currentTarget.duration)}
@@ -1408,7 +1652,6 @@ function FileMedia({
           <video
             src={grant.url}
             controls
-            controlsList="nodownload"
             preload="metadata"
             aria-label={name}
             onLoadedMetadata={(event) => {
@@ -1473,11 +1716,17 @@ function PictureStage({
 
   useEffect(() => {
     if (!element) return
+    const syncStage = () => setStage({ width: element.clientWidth, height: element.clientHeight })
+    const resizeDefer = createShellResizeDeferrer(element, syncStage)
     const observer = new ResizeObserver(([entry]) => {
+      if (resizeDefer.defer()) return
       if (entry) setStage({ width: entry.contentRect.width, height: entry.contentRect.height })
     })
     observer.observe(element)
-    return () => observer.disconnect()
+    return () => {
+      resizeDefer.dispose()
+      observer.disconnect()
+    }
   }, [element])
 
   useEffect(() => {
