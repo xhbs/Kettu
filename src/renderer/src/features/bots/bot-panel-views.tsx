@@ -67,6 +67,12 @@ import {
 import type { MemoryEntry } from '@shared/memory'
 import { emitAppEvent } from '@renderer/app/events'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger,
+} from '@renderer/components/ui/context-menu'
 import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
 import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
@@ -85,11 +91,11 @@ import { playerFailure } from '@renderer/features/session/media/failure'
 import { playOneAtATime } from '@renderer/features/session/media/playback'
 import { imageSurface } from '@renderer/features/session/media/surface'
 import { TurnDots } from '@renderer/features/session/turn-dots'
-import { Glyph } from '@renderer/features/shell/glyph'
+import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
 import { bytes, clockTime, fullTime, monthDay } from '@renderer/lib/format'
 import { errorMessage, hostAt } from '@renderer/lib/host'
 import { memoryErrorText } from '@renderer/lib/memory-errors'
-import { isMac, isWeb } from '@renderer/lib/platform'
+import { fileManagerName, isMac, isWeb } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { agentName } from '@renderer/stores/agents'
@@ -536,6 +542,24 @@ function previewHeaderIcon(name: string, media: MediaGrant | null) {
   return File01Icon
 }
 
+function useWorkspaceReveal(botId: string) {
+  const { t } = useTranslation('bots')
+  const home = useBotsStore((s) => s.homes?.[botId] ?? null)
+  const revealWorkspace = useBotsStore((s) => s.revealWorkspace)
+  const canReveal = !isWeb && home === null
+
+  const reveal = (path?: string) => {
+    if (!canReveal) return
+    revealWorkspace(botId, path)
+      .then((res) => {
+        if (!res.ok) toast(t('space.revealFailed'), undefined, { tone: 'warning' })
+      })
+      .catch((error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' }))
+  }
+
+  return { home, canReveal, reveal }
+}
+
 /** Files section body inside the Bot column: root grouped view and in-panel subfolder browsing. */
 export function BotSpaceSection({
   bot,
@@ -550,7 +574,8 @@ export function BotSpaceSection({
   onOpenFolder: (folderPath: string | null) => void
   onSelectFile: (entry: BotWorkspaceEntry) => void
 }) {
-  const { t } = useTranslation('bots')
+  const { t } = useTranslation(['bots', 'session'])
+  const { canReveal, reveal } = useWorkspaceReveal(bot.id)
   const list = useSpaceStore((s) => s.lists[bot.id])
   const listWorkspace = useBotsStore((s) => s.listWorkspace)
   const activeCount = bot.activeCount
@@ -608,7 +633,7 @@ export function BotSpaceSection({
       entry.kind === 'folder'
         ? t('space.items', { count: entry.itemCount ?? 0 })
         : bytes(entry.size)
-    return (
+    const row = (
       <button
         key={entry.path}
         type="button"
@@ -637,6 +662,18 @@ export function BotSpaceSection({
           </span>
         )}
       </button>
+    )
+    if (!canReveal) return row
+    return (
+      <ContextMenu key={entry.path}>
+        <ContextMenuTrigger render={row} />
+        <ContextMenuContent>
+          <ContextMenuItem onClick={() => reveal(entry.path)}>
+            <MenuGlyph icon={FolderOpenIcon} />
+            {t('session:workspace.openIn.fileManagerAction', { name: fileManagerName() })}
+          </ContextMenuItem>
+        </ContextMenuContent>
+      </ContextMenu>
     )
   }
 
@@ -977,12 +1014,10 @@ export function BotSpacePreview({
   onBack: () => void
 }) {
   const { t } = useTranslation('bots')
-  const home = useBotsStore((s) => s.homes?.[bot.id] ?? null)
-  const revealWorkspace = useBotsStore((s) => s.revealWorkspace)
+  const { home, canReveal, reveal } = useWorkspaceReveal(bot.id)
   const readWorkspaceFile = useBotsStore((s) => s.readWorkspaceFile)
   const listSpace = useBotsStore((s) => s.listSpace)
   const spaceList = useSpaceStore((s) => s.lists[bot.id])
-  const canReveal = !isWeb && home === null
   const now = useNow()
   const [reloadSeq, setReloadSeq] = useState(0)
   const [preview, setPreview] = useState<{
@@ -1039,15 +1074,6 @@ export function BotSpacePreview({
       stale = true
     }
   }, [bot.id, entry.name, entry.path, home, readWorkspaceFile, reloadSeq])
-
-  const reveal = (path?: string) => {
-    if (!canReveal) return
-    revealWorkspace(bot.id, path)
-      .then((res) => {
-        if (!res.ok) toast(t('space.revealFailed'), undefined, { tone: 'warning' })
-      })
-      .catch((error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' }))
-  }
 
   const copyContent = async (text: string) => {
     try {
@@ -1558,21 +1584,10 @@ export function BotSpaceFooter({
   currentFolder?: string | null
 }) {
   const { t } = useTranslation('bots')
-  const home = useBotsStore((s) => s.homes?.[botId] ?? null)
+  const { canReveal, reveal } = useWorkspaceReveal(botId)
   const list = useSpaceStore((s) => s.lists[botId])
-  const revealWorkspace = useBotsStore((s) => s.revealWorkspace)
-  const canReveal = !isWeb && home === null
   const totalCount =
     (list?.notes.length ?? 0) + (list?.inbox.length ?? 0) + (list?.temp.length ?? 0)
-
-  const reveal = () => {
-    if (!canReveal) return
-    revealWorkspace(botId, currentFolder ?? undefined)
-      .then((res) => {
-        if (!res.ok) toast(t('space.revealFailed'), undefined, { tone: 'warning' })
-      })
-      .catch((error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' }))
-  }
 
   return (
     <div className="kbp-foot-v">
@@ -1580,7 +1595,11 @@ export function BotSpaceFooter({
         {list ? t('space.footSummary', { count: totalCount, size: bytes(list.totalBytes) }) : ''}
       </span>
       {canReveal && (
-        <button type="button" className="kbp-foot-v__link" onClick={reveal}>
+        <button
+          type="button"
+          className="kbp-foot-v__link"
+          onClick={() => reveal(currentFolder ?? undefined)}
+        >
           <Glyph icon={FolderOpenIcon} size={13} />
           <span>{isMac ? t('space.openFinder') : t('space.openFolder')}</span>
         </button>
