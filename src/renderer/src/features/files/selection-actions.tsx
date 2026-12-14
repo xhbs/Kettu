@@ -13,6 +13,7 @@ export default function SelectionActions({
   onSelect,
   onComment,
   onAsk,
+  className = 'absolute inset-0',
   children,
 }: {
   /** The file as a quote names it. */
@@ -20,7 +21,8 @@ export default function SelectionActions({
   agent: PassageAgent | null
   canComment: boolean
   queued: boolean
-  onSelect: (passage: FilePassage | null) => void
+  onSelect?: (passage: FilePassage | null) => void
+  className?: string
   onComment: (passage: FilePassage, note: string) => Promise<void>
   onAsk: (passage: FilePassage) => void
   /** The stage, which fills the box. */
@@ -33,7 +35,7 @@ export default function SelectionActions({
     width: number
   } | null>(null)
   // While a comment is written its words keep their place, though the focus took the selection.
-  const writing = useRef(false)
+  const [writing, setWriting] = useState(false)
   const onSelectRef = useRef(onSelect)
   useEffect(() => {
     onSelectRef.current = onSelect
@@ -41,20 +43,19 @@ export default function SelectionActions({
 
   useEffect(() => {
     const root = box.current
-    if (!root) return
+    if (!root || writing) return
     let frame = 0
     const read = () => {
-      if (writing.current) return
       const selection = window.getSelection()
       const range = selection?.rangeCount ? selection.getRangeAt(0) : null
       const inside = !!range && !range.collapsed && within(root, range.commonAncestorContainer)
       const text = inside ? (selection?.toString() ?? '').trim() : ''
       if (!range || text === '') {
-        onSelectRef.current(null)
+        onSelectRef.current?.(null)
         return setSelected(null)
       }
       const passage: FilePassage = { lines: null, text }
-      onSelectRef.current(passage)
+      onSelectRef.current?.(passage)
       const rect = range.getBoundingClientRect()
       const origin = root.getBoundingClientRect()
       setSelected({
@@ -78,7 +79,7 @@ export default function SelectionActions({
       if (window.getSelection()?.isCollapsed) later()
     }
     const scrolled = () => {
-      if (!writing.current) setSelected(null)
+      setSelected(null)
     }
     root.addEventListener('mouseup', later)
     root.addEventListener('keyup', later)
@@ -91,12 +92,12 @@ export default function SelectionActions({
       root.removeEventListener('scroll', scrolled, true)
       document.removeEventListener('selectionchange', changed)
     }
-  }, [])
+  }, [writing])
 
   return (
-    <div ref={box} className="absolute inset-0">
+    <div ref={box} className={className}>
       {children}
-      {selected && (canComment || agent) && (
+      {selected && (writing || canComment || agent) && (
         <PassageActions
           key={selected.passage.text}
           path={path}
@@ -112,9 +113,9 @@ export default function SelectionActions({
             setSelected(null)
             onAsk(passage)
           }}
-          onWriting={() => (writing.current = true)}
+          onWriting={() => setWriting(true)}
           onClose={() => {
-            writing.current = false
+            setWriting(false)
             setSelected(null)
           }}
         />

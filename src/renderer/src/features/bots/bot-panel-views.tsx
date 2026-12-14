@@ -43,6 +43,7 @@ import {
   botRequestChatSession,
   botSpaceBreadcrumbs,
   botSpaceFolderParent,
+  type BotChat,
   type BotMemoryProposal,
   type BotSpacePart,
   type BotView,
@@ -64,12 +65,21 @@ import {
   type MediaGrant,
 } from '@shared/media'
 import type { MemoryEntry } from '@shared/memory'
+import { emitAppEvent } from '@renderer/app/events'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
 import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import type { DocumentFailure } from '@renderer/features/files/document-failure'
+import {
+  sendFileSelectionNote,
+  useNoteSendAvailability,
+} from '@renderer/features/files/file-note-send'
 import type { Picture } from '@renderer/features/files/file-preview'
+import { fileNoteMessage, fileQuote } from '@renderer/features/files/file-quote'
+import SelectionActions from '@renderer/features/files/selection-actions'
+import { botDraftId, readDraft, writeDraft } from '@renderer/features/session/composer/drafts'
+import { appendComposerText } from '@renderer/features/session/composer/use-prompt-box'
 import { Markdown } from '@renderer/features/session/markdown'
 import { playerFailure } from '@renderer/features/session/media/failure'
 import { playOneAtATime } from '@renderer/features/session/media/playback'
@@ -84,12 +94,13 @@ import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { agentName } from '@renderer/stores/agents'
 import { openBotMemoryDoc } from '@renderer/stores/bot-panel'
-import { requestsOfBot, useBotsStore } from '@renderer/stores/bots'
+import { botEmptyStartKey, requestsOfBot, useBotsStore } from '@renderer/stores/bots'
 import { useMemoryChanges } from '@renderer/stores/memory'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { openViewer } from '@renderer/stores/viewer'
 import { openSettings } from '@renderer/stores/view'
 import { useWebHostStore } from '@renderer/stores/web-host'
+import { buildBotFirstPromptContent } from './bot-first-prompt'
 import { refreshBotMemory, useBotMemoryStore } from './bot-memory-store'
 import { refreshSpace, useSpaceStore } from './bot-space-store'
 
@@ -827,6 +838,81 @@ export function BotSpaceSection({
   )
 }
 
+function BotFileSelection({
+  bot,
+  chat,
+  path,
+  onQuoted,
+  children,
+  className,
+}: {
+  bot: BotView
+  chat: BotChat | null
+  path: string
+  onQuoted?: () => void
+  children: ReactNode
+  className?: string
+}) {
+  const { t } = useTranslation('files')
+  const sessionId = chat?.sessionId ?? null
+  const availability = useNoteSendAvailability(sessionId)
+  const pending = useBotsStore((s) =>
+    Boolean(chat && (s.pendingChat[chat.id] || (chat.kind === 'main' && s.pendingMain[bot.id]))),
+  )
+  const home = useBotsStore((s) => s.homes?.[bot.id] ?? null)
+  const enabled = chat && !pending && (!sessionId || availability.canSend)
+  return (
+    <SelectionActions
+      key={`${bot.id}:${chat?.id}:${sessionId}:${path}`}
+      className={className}
+      path={path}
+      agent={
+        enabled
+          ? {
+              name: bot.name,
+              mark: <AgentMark agent={bot.agentId} size={14} hostId={home} />,
+            }
+          : null
+      }
+      canComment={Boolean(enabled)}
+      queued={availability.mode === 'queue'}
+      onComment={async (passage, note) => {
+        if (!chat || !enabled) throw new Error(t('note.disabled.noSession'))
+        if (!sessionId) {
+          const { emptyStart, sendChat } = useBotsStore.getState()
+          const start = emptyStart[botEmptyStartKey(bot.id, chat.id)]
+          const { text, content } = buildBotFirstPromptContent({
+            prompt: fileNoteMessage(path, passage, note),
+            held: [],
+            artifacts: [],
+            mentions: [],
+          })
+          await sendChat(bot.id, chat.id, text, { content, start })
+          return
+        }
+        const result = await sendFileSelectionNote({
+          sessionId,
+          path,
+          passage,
+          note,
+          optimistic: availability.mode === 'send',
+        })
+        if (result.outcome === 'queued') toast(t('note.queuedToast'))
+      }}
+      onAsk={(passage) => {
+        if (!chat || !enabled) return
+        const draft =
+          sessionId ?? botDraftId(chat.kind === 'main' ? bot.id : botEmptyStartKey(bot.id, chat.id))
+        writeDraft(draft, appendComposerText(readDraft(draft), `${fileQuote(path, passage)}\n\n`))
+        onQuoted?.()
+        emitAppEvent({ kind: 'draft-written', draft, focus: true })
+      }}
+    >
+      {children}
+    </SelectionActions>
+  )
+}
+
 function SpaceDocumentPreview({
   botId,
   path,
@@ -859,31 +945,33 @@ function SpaceDocumentPreview({
     onFailed,
   }
   return (
-    <div className="kbs-preview__doc-stage">
-      <Suspense
-        fallback={
-          <div className="kbs-preview__state">
-            <TurnDots phase="working" />
-          </div>
-        }
-      >
-        {kind === 'pdf' && <PdfStage {...stage} path={path} onPicture={onPicture} />}
-        {kind === 'word' && <WordStage {...stage} path={path} onPicture={onPicture} />}
-        {kind === 'sheet' && <SheetStage {...stage} />}
-        {kind === 'slides' && <PptxStage {...stage} />}
-      </Suspense>
-    </div>
+    <Suspense
+      fallback={
+        <div className="kbs-preview__state">
+          <TurnDots phase="working" />
+        </div>
+      }
+    >
+      {kind === 'pdf' && <PdfStage {...stage} path={path} onPicture={onPicture} />}
+      {kind === 'word' && <WordStage {...stage} path={path} onPicture={onPicture} />}
+      {kind === 'sheet' && <SheetStage {...stage} />}
+      {kind === 'slides' && <PptxStage {...stage} />}
+    </Suspense>
   )
 }
 
 /** In-place file preview inside the Bot column, with a 52px back header clearing the corner tools. */
 export function BotSpacePreview({
   bot,
+  chat,
+  onQuoted,
   entry,
   currentFolder,
   onBack,
 }: {
   bot: BotView
+  chat: BotChat | null
+  onQuoted?: () => void
   entry: BotWorkspaceEntry
   currentFolder: string | null
   onBack: () => void
@@ -1105,6 +1193,7 @@ export function BotSpacePreview({
   }
 
   const isMarkdown = MARKDOWN.test(entry.name)
+  const selection = { bot, chat, path: entry.path, onQuoted }
   const canCopy = !!data && !data.binary && data.content.length > 0
   const docKind = media?.kind === 'document' ? spaceDocumentKind(media.mimeType) : null
   const mediaTooLarge =
@@ -1409,15 +1498,17 @@ export function BotSpacePreview({
                   />
                 </div>
               ) : docKind ? (
-                <SpaceDocumentPreview
-                  key={mediaKey}
-                  botId={bot.id}
-                  path={entry.path}
-                  name={entry.name}
-                  grant={media}
-                  onPages={setDocPages}
-                  onFailed={handleDocumentFailed}
-                />
+                <BotFileSelection {...selection} className="kbs-preview__doc-stage">
+                  <SpaceDocumentPreview
+                    key={mediaKey}
+                    botId={bot.id}
+                    path={entry.path}
+                    name={entry.name}
+                    grant={media}
+                    onPages={setDocPages}
+                    onFailed={handleDocumentFailed}
+                  />
+                </BotFileSelection>
               ) : (
                 <div className="kbs-preview__state">
                   <Glyph icon={previewHeaderIcon(entry.name, media)} size={20} />
@@ -1435,17 +1526,21 @@ export function BotSpacePreview({
               <div className="kbs-preview__state">
                 <span>{t('space.previewEmpty')}</span>
               </div>
-            ) : isMarkdown ? (
-              <div className="kbs-preview__md" data-selectable="">
-                <Markdown
-                  markdown={data.content}
-                  className="text-[13px] leading-[1.7] [&>:first-child]:mt-0 [&>:last-child]:mb-0"
-                />
-              </div>
             ) : (
-              <pre className="kbs-preview__code" data-selectable="">
-                <code>{data.content}</code>
-              </pre>
+              <BotFileSelection {...selection} className="relative min-w-0 shrink-0">
+                {isMarkdown ? (
+                  <div className="kbs-preview__md" data-selectable="">
+                    <Markdown
+                      markdown={data.content}
+                      className="text-[13px] leading-[1.7] [&>:first-child]:mt-0 [&>:last-child]:mb-0"
+                    />
+                  </div>
+                ) : (
+                  <pre className="kbs-preview__code" data-selectable="">
+                    <code>{data.content}</code>
+                  </pre>
+                )}
+              </BotFileSelection>
             )}
           </>
         )}

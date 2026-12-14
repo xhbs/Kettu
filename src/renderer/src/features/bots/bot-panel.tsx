@@ -195,6 +195,7 @@ function firstRoleSentence(role: string | null | undefined): string {
  */
 export function BotProfileColumn({
   bot,
+  previewChat,
   hostName,
   offlineHost,
   floating,
@@ -202,6 +203,7 @@ export function BotProfileColumn({
   onClose,
 }: {
   bot: BotView
+  previewChat: BotChat | null
   hostName: string
   offlineHost: string | null
   floating: boolean
@@ -556,6 +558,8 @@ export function BotProfileColumn({
         <div className="kbp-body">
           <BotSpacePreview
             bot={bot}
+            chat={previewChat}
+            onQuoted={floating ? onClose : undefined}
             entry={previewFile}
             currentFolder={spaceFolder}
             onBack={() => setPreviewFile(null)}

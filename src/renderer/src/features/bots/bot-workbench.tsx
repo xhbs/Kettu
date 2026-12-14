@@ -685,6 +685,7 @@ export default function BotWorkbench({ botId }: { botId: string }) {
       <BotLockedComposer placeholder={t('state.pausedComposer', { name: bot.name })} />
     ) : undefined
 
+  const previewChat = offline || bot.paused || (chatSessionId && !chatSummary) ? null : chat
   let content: ReactNode
   if (memoryDoc) {
     const docKey =
@@ -853,6 +854,7 @@ export default function BotWorkbench({ botId }: { botId: string }) {
                 />
                 <BotProfileColumn
                   bot={bot}
+                  previewChat={previewChat}
                   hostName={hostName}
                   offlineHost={offline ? hostName : null}
                   floating={false}
@@ -882,6 +884,7 @@ export default function BotWorkbench({ botId }: { botId: string }) {
             >
               <BotProfileColumn
                 bot={bot}
+                previewChat={previewChat}
                 hostName={hostName}
                 offlineHost={offline ? hostName : null}
                 floating
