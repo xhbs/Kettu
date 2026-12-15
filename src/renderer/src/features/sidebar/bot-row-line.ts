@@ -1,6 +1,7 @@
 // 计算侧边栏 Bot 卡片的展示内容：实时状态行、空闲摘要（最新回复/职责）、活跃时间、未读对话与模型短名。
 
 import type { SessionSummary } from '@shared/agent-host'
+import { decodeProviderModelChoice } from '@shared/agent-providers'
 import { botDeliveryWaits } from '@shared/bot-delivery'
 import type { BotLiveSidebarState } from '@shared/bot-sidebar-state'
 import {
@@ -13,9 +14,14 @@ import {
   type BotView,
 } from '@shared/bots'
 import type { Platform } from '@shared/platform'
+import type { ModelProvider } from '@shared/providers'
 import { isMultiVendorAgent, type AgentId, type ConfigOption } from '@shared/thread'
 import { botTaskLists } from '@renderer/features/bots/bot-tasks'
-import { splitChoiceName, splitQualifier } from '@renderer/features/session/composer/model-list'
+import {
+  resolveProviderModelName,
+  splitChoiceName,
+  splitQualifier,
+} from '@renderer/features/session/composer/model-list'
 import { folderStatusCounts } from './folder-status'
 import type { RowStatus } from './row-status'
 
@@ -137,9 +143,6 @@ export function botRowLine(
       title: waiting?.waitingTitle ?? waiting?.title ?? live?.waitingWorkflowTitle ?? null,
     }
   }
-  // A failure only needs attention here while it is visible in the Tasks view.
-  const failed = newest(botTaskLists(requests, now).notDone.filter((r) => r.status === 'failed'))
-  if (failed) return { kind: 'failed', title: failed.title }
 
   const working = activeRows.filter((r) => r.status === 'running' || r.status === 'received')
   if (bot.paused) return { kind: 'paused', finishing: working.length }
@@ -165,6 +168,10 @@ export function botRowLine(
 
   const waitingHost = newest(activeRows.filter((r) => r.status === 'waiting_host'))
   if (waitingHost) return { kind: 'waiting-host', host: hostOf(waitingHost) }
+
+  // A failure only needs attention here while it is visible in the Tasks view.
+  const failed = newest(botTaskLists(requests, now).notDone.filter((r) => r.status === 'failed'))
+  if (failed) return { kind: 'failed', title: failed.title }
 
   const timedOut = newest(activeRows.filter((r) => r.status === 'approval_timeout'))
   if (timedOut) return { kind: 'needs', title: timedOut.waitingTitle ?? timedOut.title }
@@ -313,9 +320,17 @@ export function formatBotModelShort(
   model: string | null,
   agentDisplayName: string,
   choices: NonNullable<ConfigOption['choices']> = [],
+  providers: readonly ModelProvider[] = [],
 ): string {
   const raw = model?.trim()
   if (!raw) return agentDisplayName
+  const decoded = decodeProviderModelChoice(raw)
+  if (decoded) {
+    const provider = providers.find((p) => p.id === decoded.providerId)
+    const entry = provider?.models.find((m) => m.id === decoded.modelId)
+    const resolved = resolveProviderModelName(decoded.modelId, entry?.name)
+    return splitQualifier(resolved)[0].trim() || resolved || agentDisplayName
+  }
   const matched = choices.find((c) => c.value === raw || c.modelId === raw)
   const withoutProvider = matched
     ? splitQualifier(splitChoiceName(matched)[1])[0].trim()

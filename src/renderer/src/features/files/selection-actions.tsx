@@ -2,6 +2,7 @@
 // file's reading view, laid over the stage. The pages scroll under it, so a scroll drops them.
 
 import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { firstLineSelectionRect } from '@shared/selection-anchor'
 import type { FilePassage } from './file-quote'
 import { PassageActions, type PassageAgent, type PassageAt } from './passage-actions'
 
@@ -57,6 +58,7 @@ export default function SelectionActions({
       const passage: FilePassage = { lines: null, text }
       onSelectRef.current?.(passage)
       const rect = range.getBoundingClientRect()
+      const firstLine = firstLineSelectionRect(range.getClientRects(), rect) ?? rect
       const origin = root.getBoundingClientRect()
       setSelected({
         passage,
@@ -66,6 +68,11 @@ export default function SelectionActions({
           y: rect.top - origin.top,
           width: rect.width,
           height: rect.height,
+          bar: {
+            x: firstLine.left - origin.left,
+            y: firstLine.top - origin.top,
+            width: firstLine.width,
+          },
           range: range.cloneRange(),
         },
       })
