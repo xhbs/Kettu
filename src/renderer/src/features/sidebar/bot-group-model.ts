@@ -2,6 +2,7 @@
 
 import type { TFunction } from 'i18next'
 import { isActivelyRunning, type SessionSummary } from '@shared/agent-host'
+import { shouldShowBotsSectionRunningBadge } from '@shared/bot-sidebar-state'
 import {
   botChannelConnection,
   botChatOfSession,
@@ -15,7 +16,6 @@ import {
   isBotBoundToChannel,
   type BotChannelGraceMap,
 } from '@renderer/stores/bots'
-import { botsGroupKey } from '@renderer/stores/view'
 
 export interface BotSidebarSubtitle {
   text: string
@@ -151,43 +151,7 @@ export function botSidebarSubtitle(
   }
 }
 
-/** 多机「全部电脑」视图下某台主机顶部 Bot 分区的展示状态。 */
-export interface HostBotsSectionState {
-  /** 是否显示该主机的 Bot 分区（至少存在 1 个 Bot 时显示）。 */
-  visible: boolean
-  /** 该主机上的 Bot 总数。 */
-  count: number
-  /** 复用的按主机隔离折叠持久化键。 */
-  foldKey: string
-  /** 当前分组标题是否展开。 */
-  open: boolean
-  /** 分组标题文本（如中文 `Bot (2)`、英文 `Bots (2)`）。 */
-  title: string
-  /** 是否展示下方 Bot 卡片列表及分隔间距。 */
-  showList: boolean
-}
-
-/**
- * 解析多机「全部电脑」视图下指定主机顶部 Bot 分区的显示状态：
- * 无 Bot 时不渲染；有 Bot 时渲染「Bot (N)」可折叠标题，收起后仅保留单行释放项目与会话空间。
- */
-export function resolveHostBotsSection(params: {
-  hostId: string | null
-  botCount: number
-  open: boolean
-  formatTitle: (count: number) => string
-}): HostBotsSectionState {
-  const count = Math.max(0, params.botCount)
-  const visible = count > 0
-  return {
-    visible,
-    count,
-    foldKey: botsGroupKey(params.hostId),
-    open: params.open,
-    title: visible ? params.formatTitle(count) : '',
-    showList: visible && params.open,
-  }
-}
+export { shouldShowBotsSectionRunningBadge }
 
 /** 单个主机下 Bot 分区的实时运行统计结果。 */
 export interface HostBotsRunningSummary {
@@ -210,13 +174,17 @@ function isSessionActivelyExecuting(summary: SessionSummary): boolean {
  * 收集单个 Bot 当前真正运行中的去重键集合（覆盖 `bot_work`、未归档开放 `bot_main`、
  * 绑定该 Bot 的运行中 `routine` 会话以及尚未产出会话摘要的 `running`/`received` 请求）。
  */
+const EMPTY_BOT_SESSIONS: readonly SessionSummary[] = []
+
 function collectBotRunningKeys(
   bot: BotView,
   sessionsById: Record<string, SessionSummary>,
   requests: readonly BotRequest[],
+  botSessions?: readonly SessionSummary[],
 ): Set<string> {
   const keys = new Set<string>()
-  for (const summary of Object.values(sessionsById)) {
+  const candidates = botSessions ?? Object.values(sessionsById)
+  for (const summary of candidates) {
     if (summary.bot?.botId !== bot.id) continue
     if (!isSessionActivelyExecuting(summary)) continue
     if (summary.origin === 'bot_main') {
@@ -264,6 +232,7 @@ export function countHostRunningBots(params: {
   sessionsById: Record<string, SessionSummary>
   requestsById: Record<string, BotRequest>
   away?: boolean
+  activeBotSessionsByBot?: ReadonlyMap<string, readonly SessionSummary[]>
 }): HostBotsRunningSummary {
   if (params.away || params.bots.length === 0) {
     return { runningSessions: 0, runningBots: 0 }
@@ -272,7 +241,10 @@ export function countHostRunningBots(params: {
   const uniqueKeys = new Set<string>()
   let runningBots = 0
   for (const bot of params.bots) {
-    const keys = collectBotRunningKeys(bot, params.sessionsById, allRequests)
+    const botSessions = params.activeBotSessionsByBot
+      ? (params.activeBotSessionsByBot.get(bot.id) ?? EMPTY_BOT_SESSIONS)
+      : undefined
+    const keys = collectBotRunningKeys(bot, params.sessionsById, allRequests, botSessions)
     if (keys.size > 0) {
       runningBots++
       for (const key of keys) uniqueKeys.add(key)

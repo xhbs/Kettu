@@ -28,8 +28,9 @@ import {
 } from '@hugeicons/core-free-icons'
 import { Trans, useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
-import { isBotWorkSession } from '@shared/bots'
+import { useSessionBotWorkReadOnly } from '@renderer/stores/bots'
 import type { SurfaceControl } from '@shared/control'
+import { terminalTabTooltip } from '@shared/terminal-tab-tooltip'
 import type { AgentId } from '@shared/thread'
 import { emitAppEvent, onAppEvent } from '@renderer/app/events'
 import { tabSensors } from '@renderer/components/tab-sensors'
@@ -86,7 +87,12 @@ import {
   useTerminalsStore,
   type TerminalState,
 } from '@renderer/stores/terminals'
-import { closeBottomTerminal, newSessionPanelPath, panelSession } from '@renderer/stores/view'
+import {
+  closeBottomTerminal,
+  newSessionPanelPath,
+  panelBrowserSession,
+  panelSession,
+} from '@renderer/stores/view'
 import { TabMark } from '@renderer/features/shell/tab-mark'
 import { useTabRowFit } from '@renderer/features/shell/tab-row-fit'
 import { requestCloseAllTerminals } from './close-all-terminals-model'
@@ -228,11 +234,12 @@ export function TerminalBottomDock({
       </div>
       <div
         ref={dockRef}
+        data-kettu-region="bottom-dock"
         data-bottom-terminal={panel}
         className={cn('kp-pane kp-bottom-dock', SHEET)}
         style={{ height }}
       >
-        <LinkSessionContext value={panelSession(panel)}>
+        <LinkSessionContext value={panelBrowserSession(panel)}>
           <TerminalBottomHeader
             panel={panel}
             projectPath={projectPath}
@@ -287,13 +294,14 @@ function useTerminalTabItems(panel: string, projectPath: string): TerminalTabIte
       return {
         id: terminal.id,
         name,
-        title: [
-          terminal.name ? automatic : name,
-          control ? note(control, owner ?? agent(sessionAgent)) : (owner ?? shared),
-          dot?.label,
-        ]
-          .filter(Boolean)
-          .join(' · '),
+        title: terminalTabTooltip({
+          name: terminal.name,
+          automatic,
+          controlNote: control ? note(control, owner ?? agent(sessionAgent)) : null,
+          owner,
+          shared,
+          dotLabel: dot?.label,
+        }),
         selected,
         control,
         dot,
@@ -320,9 +328,7 @@ function TerminalBottomHeader({
   const { t } = useTranslation(['terminal', 'shell', 'browser', 'common'])
   const toggleTerminalShortcut = useFormattedShortcut('toggleTerminal')
   const sessionId = panelSession(panel)
-  const readOnly = useSessionsStore((s) =>
-    isBotWorkSession(sessionId ? s.byId[sessionId] : undefined),
-  )
+  const readOnly = useSessionBotWorkReadOnly(sessionId)
   const items = useTerminalTabItems(panel, projectPath)
   const split = useTerminalsStore((s) => !!s.split[panel])
   const [closing, setClosing] = useState<TerminalTabItem[]>([])
@@ -432,6 +438,7 @@ function TerminalBottomHeader({
           <div
             ref={stripRef}
             role="tablist"
+            data-kettu-slot="tabs"
             aria-label={t('terminal:panel.tabs')}
             className="kp-stabs"
             data-tight={tight || undefined}
@@ -603,6 +610,7 @@ function BottomTerminalTab({
     >
       <ContextMenuTrigger
         ref={ref}
+        data-kettu-slot="tab"
         className="kp-stab"
         data-kind="terminal"
         data-selected={item.selected || undefined}
@@ -639,6 +647,8 @@ function BottomTerminalTab({
             <span
               role="img"
               aria-label={item.dot.label}
+              data-kettu-slot="status-dot"
+              data-status={item.dot.tone === 'live' ? 'live' : 'active'}
               className="kp-stab__dot"
               data-tone={item.dot.tone}
             />

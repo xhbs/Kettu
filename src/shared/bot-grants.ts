@@ -16,7 +16,7 @@ import {
   type BotSshGrantLevel,
   type BotTemporaryGrant,
 } from './bots'
-import type { ModeRank } from './permission-modes'
+import type { ModeRank, WorkflowPermissionMode } from './permission-modes'
 import type { Platform } from './platform'
 import type { PermissionScope } from './routines'
 
@@ -41,8 +41,36 @@ export function minGrantLevel(
   return low
 }
 
+/** The highest of the given levels; null and undefined are skipped. */
+export function maxGrantLevel(
+  first: BotGrantLevel,
+  ...rest: (BotGrantLevel | null | undefined)[]
+): BotGrantLevel {
+  let high = first
+  for (const level of rest) {
+    if (level && RANK[level] > RANK[high]) high = level
+  }
+  return high
+}
+
 function maxLevel(a: BotGrantLevel | null, b: BotGrantLevel): BotGrantLevel {
   return a === null || RANK[b] > RANK[a] ? b : a
+}
+
+/** Maps a 4-tier workflow permission mode to the corresponding Bot grant level. */
+export function grantLevelOfWorkflowPermission(mode: WorkflowPermissionMode): BotGrantLevel {
+  if (mode === 'full-access') return 'full'
+  if (mode === 'auto') return 'commands'
+  if (mode === 'accept-edits') return 'write'
+  return 'read'
+}
+
+/** Maps a Bot grant level to the corresponding 4-tier workflow permission mode. */
+export function workflowPermissionOfGrantLevel(level: BotGrantLevel): WorkflowPermissionMode {
+  if (level === 'full') return 'full-access'
+  if (level === 'commands') return 'auto'
+  if (level === 'write') return 'accept-edits'
+  return 'ask'
 }
 
 /** A Routines-style scope level for a non-full level. */
@@ -72,13 +100,18 @@ export function botWorktreeForLevel(
   return level !== 'read'
 }
 
+function placePathKey(grant: Extract<BotGrant, { kind: 'project' | 'folder' }>): string {
+  const host = grant.hostId ?? ''
+  // Remote platforms are not known here; a case-sensitive key keeps distinct paths apart.
+  return `${host}:${normalizeBotProjectPath(grant.path, 'linux')}`
+}
+
 function grantKey(grant: BotGrant): string {
   if (grant.kind === 'ssh') return `ssh:${grant.serverId}`
   if (grant.kind === 'mcp_tool') return `mcp_tool:${grant.server}\0${grant.tool}`
   const host = grant.hostId ?? ''
   if (grant.kind === 'computer') return `computer:${host}`
-  // Remote platforms are not known here; a case-sensitive key keeps distinct paths apart.
-  return `${grant.kind}:${host}:${normalizeBotProjectPath(grant.path, 'linux')}`
+  return `${grant.kind}:${placePathKey(grant)}`
 }
 
 /** Drops malformed grants, trims text and keeps one grant per resource (the last one wins). */
@@ -115,6 +148,26 @@ export function normalizeBotGrants(grants: readonly unknown[]): BotGrant[] {
           ...(raw.name?.trim() ? { name: raw.name.trim() } : {}),
           level: raw.level,
         }
+      }
+    }
+    if (grant.kind === 'project') {
+      // Drop any same-path folder grant so project and folder entries never coexist for one path.
+      const folderKey = `folder:${placePathKey(grant)}`
+      const existingFolder = byKey.get(folderKey)
+      if (existingFolder?.kind === 'folder') {
+        byKey.delete(folderKey)
+        if (RANK[existingFolder.level] > RANK[grant.level]) {
+          grant = { ...grant, level: existingFolder.level }
+        }
+      }
+    } else if (grant.kind === 'folder') {
+      const projectKey = `project:${placePathKey(grant)}`
+      const existingProject = byKey.get(projectKey)
+      if (existingProject?.kind === 'project') {
+        if (RANK[grant.level] > RANK[existingProject.level]) {
+          byKey.set(projectKey, { ...existingProject, level: grant.level })
+        }
+        continue
       }
     }
     const key = grantKey(grant)

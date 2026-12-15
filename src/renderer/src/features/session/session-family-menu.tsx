@@ -1,7 +1,9 @@
 import { useEffect, useId, useMemo, useState } from 'react'
+import { GlideList } from '@renderer/components/glide-list'
 import {
   Alert02Icon,
   ArrowDown01Icon,
+  ArrowLeft01Icon,
   ArrowRight01Icon,
   Cancel01Icon,
   InformationCircleIcon,
@@ -15,7 +17,8 @@ import type { SessionSummary } from '@shared/agent-host'
 import type { SessionUsage } from '@shared/thread'
 import { backTo } from '@renderer/app/history'
 import { Icon } from '@renderer/components/affect/app-shell'
-import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { AgentDotWrap, AgentMark } from '@renderer/components/agents/agent-mark'
+import { useAgentDot } from '@renderer/components/agents/use-agent-dot'
 import { Button } from '@renderer/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
 import { Spinner } from '@renderer/components/ui/spinner'
@@ -60,37 +63,6 @@ import {
 /** Max visual nesting depth for indentation inside the family list. */
 const MAX_INDENT_DEPTH = 3
 
-/** Small live indicator shown on the header trigger button when any member needs attention or runs. */
-function TriggerActivityDot({ activity }: { activity: FamilyActivity }) {
-  if (activity.waitingCount > 0) {
-    return (
-      <span
-        aria-hidden
-        className="size-1.5 shrink-0 rounded-full bg-attention-dot shadow-[0_0_0_2px_var(--attention-halo)]"
-      />
-    )
-  }
-  if (activity.errorCount > 0) {
-    return <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-danger" />
-  }
-  if (activity.runningCount > 0 || activity.startingCount > 0) {
-    return (
-      <span aria-hidden className="grid shrink-0 place-items-center">
-        <TurnDots phase="working" />
-      </span>
-    )
-  }
-  if (activity.backgroundCount > 0) {
-    return (
-      <span aria-hidden className="grid shrink-0 place-items-center">
-        <BackgroundDots />
-      </span>
-    )
-  }
-  return null
-}
-
-/** Formats the concise label shown on the parent header chip trigger. */
 function parentChipText(t: TFunction<'session'>, summary: FamilyTriggerSummary): string {
   switch (summary.tone) {
     case 'waiting':
@@ -111,9 +83,9 @@ function parentChipText(t: TFunction<'session'>, summary: FamilyTriggerSummary):
 /**
  * Header entry for a session family:
  * - `crumb` (when viewing a child/sub-session): replaces the parent crumb at the start of the top
- *   bar, keeping the parent icon and title with a compact count and chevron, followed by `/`.
- * - `chip` (when viewing the root/parent session with children): shows a restrained chip after the
- *   More menu so users can open the exact same navigation and family usage rollup popover.
+ *   bar, keeping the parent icon and title with a chevron, followed by `/`; a back arrow when narrow.
+ * - `chip` (when viewing the root/parent session with children): the sub-sessions' icon and count at
+ *   the right of the bar, which open the same navigation and family usage rollup popover.
  */
 export function SessionFamilyMenu({
   family,
@@ -126,6 +98,8 @@ export function SessionFamilyMenu({
   const [open, setOpen] = useState(false)
 
   const parent = family.parent
+  const parentHostId = parent ? hostOfSession(parent) : null
+  const parentDot = useAgentDot(parent?.origin === 'subagent' ? parent.agentId : null, parentHostId)
   const parentTitle = parent ? sessionTitle(parent) : ''
   const triggerSummary = useMemo(() => summarizeFamilyTrigger(family), [family])
   const chipText = parentChipText(t, triggerSummary)
@@ -150,23 +124,25 @@ export function SessionFamilyMenu({
         data-testid="session-family-trigger"
         className="ks-crumb ks-family-trigger h-6.5 min-w-24 shrink-1000 justify-start gap-1.5 pr-1.5 pl-1.5 font-normal"
       >
-        {parent.origin === 'subagent' ? (
-          <Glyph icon={SUBAGENT_ICON} size={14} className="shrink-0" />
-        ) : (
-          <AgentMark
-            agent={parent.agentId}
-            size={14}
-            hostId={hostOfSession(parent)}
-            className="shrink-0"
-          />
-        )}
-        <span className="ks-crumb__label min-w-0 max-w-28 truncate">{parentTitle}</span>
-        <span className="ks-crumb__label inline-flex shrink-0 items-center gap-1.5">
-          <TriggerActivityDot activity={family.activity} />
-          <span aria-hidden className="ks-family-trigger__count tabular">
-            {family.members.length}
-          </span>
+        {/* A narrow bar keeps only a way back; the parent's mark and title come back with room. */}
+        <span aria-hidden className="ks-crumb__back">
+          <Glyph icon={ArrowLeft01Icon} size={14} />
         </span>
+        <span className="ks-crumb__mark">
+          {parent.origin === 'subagent' ? (
+            <AgentDotWrap color={parentDot} size={14}>
+              <Glyph icon={SUBAGENT_ICON} size={14} className="shrink-0" />
+            </AgentDotWrap>
+          ) : (
+            <AgentMark
+              agent={parent.agentId}
+              size={14}
+              hostId={parentHostId}
+              className="shrink-0"
+            />
+          )}
+        </span>
+        <span className="ks-crumb__label min-w-0 max-w-40 truncate">{parentTitle}</span>
         <span aria-hidden className="ks-crumb__label inline-flex shrink-0 items-center">
           <Glyph icon={ArrowDown01Icon} size={12} className="shrink-0" />
         </span>
@@ -181,28 +157,34 @@ export function SessionFamilyMenu({
           'ks-chip ks-family-chip',
           triggerSummary.tone === 'waiting' && 'ks-family-chip--waiting',
           triggerSummary.tone === 'error' && 'ks-family-chip--error',
-          triggerSummary.tone === 'subagents' && 'ks-family-chip--quiet',
         )}
       >
-        {hasActiveChipTone ? (
-          <TriggerActivityDot activity={triggerSummary.childActivity} />
-        ) : (
-          <span aria-hidden className="ks-chip__compact-icon">
-            <Icon icon={SUBAGENT_ICON} size={13} />
-          </span>
-        )}
-        <span className="ks-chip__text ks-chip__full">{chipText}</span>
-        <span aria-hidden className="ks-chip__num ks-chip__short tabular">
-          {triggerSummary.primaryCount}
+        <span aria-hidden className="ks-chip__icon">
+          <Icon icon={SUBAGENT_ICON} size={14} />
+          {hasActiveChipTone && (
+            <span
+              data-kettu-slot="status-dot"
+              data-status={triggerSummary.tone}
+              className="ks-chip__dot"
+              data-tone={triggerSummary.tone}
+            />
+          )}
         </span>
-        {triggerSummary.showSubduedTotal && (
-          <span aria-hidden className="ks-family-chip__total ks-chip__full tabular">
+        {/* Only what asks for the user is written out; otherwise the dot says it beside the count. */}
+        {triggerSummary.tone === 'waiting' || triggerSummary.tone === 'error' ? (
+          <>
+            <span className="ks-chip__text">{chipText}</span>
+            {triggerSummary.showSubduedTotal && (
+              <span aria-hidden className="ks-chip__dim tabular">
+                {t('sessionFamily.memberCount', { count: triggerSummary.totalCount })}
+              </span>
+            )}
+          </>
+        ) : (
+          <span aria-hidden className="ks-chip__num tabular">
             {triggerSummary.totalCount}
           </span>
         )}
-        <span aria-hidden className="ks-chip__chev">
-          <Icon icon={ArrowDown01Icon} size={12} />
-        </span>
       </button>
     )
 
@@ -211,7 +193,7 @@ export function SessionFamilyMenu({
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger render={trigger} />
         <PopoverContent
-          align="start"
+          align={variant === 'chip' ? 'end' : 'start'}
           sideOffset={8}
           className="ks-family-pop w-[368px] max-w-[min(400px,calc(100vw-24px))] gap-0 overflow-hidden p-0"
         >
@@ -404,7 +386,11 @@ export function SessionFamilyPopoverContent({
           </div>
         )}
       </div>
-      <div className="ks-family__list" data-testid="session-family-list">
+      <GlideList
+        rows=".ks-family__row, .ks-family__finished-toggle, .ks-family__show-more"
+        className="ks-family__list"
+        data-testid="session-family-list"
+      >
         <div
           className="ks-family__group"
           role="list"
@@ -520,7 +506,7 @@ export function SessionFamilyPopoverContent({
             )}
           </div>
         )}
-      </div>
+      </GlideList>
       {estimatedNotes.estimated && (
         <div className="ks-family__foot" role="note" data-testid="family-estimated-cost-foot">
           <p className="ks-family__foot-note" data-testid="family-estimated-cost-note">
@@ -662,6 +648,8 @@ function FamilyMemberRow({
   const { summary, depth, isRoot, isCurrent, status } = member
   const title = sessionTitle(summary)
   const isSubagent = summary.origin === 'subagent'
+  const memberHostId = hostOfSession(summary)
+  const memberDot = useAgentDot(isSubagent ? summary.agentId : null, memberHostId)
   const finishedSubagent = isFinishedSubagent(member)
   const statusText = finishedSubagent
     ? t('sessionFamily.status.done')
@@ -700,9 +688,11 @@ function FamilyMemberRow({
       >
         <span className="ks-family__icon">
           {isSubagent ? (
-            <Icon icon={SUBAGENT_ICON} size={14} />
+            <AgentDotWrap color={memberDot} size={14}>
+              <Icon icon={SUBAGENT_ICON} size={14} />
+            </AgentDotWrap>
           ) : (
-            <AgentMark agent={summary.agentId} size={14} hostId={hostOfSession(summary)} />
+            <AgentMark agent={summary.agentId} size={14} hostId={memberHostId} />
           )}
         </span>
         <span className="ks-family__main">
@@ -715,7 +705,6 @@ function FamilyMemberRow({
             )}
             {isCurrent && (
               <span className="ks-family__badge ks-family__badge--current">
-                <Icon icon={Tick02Icon} size={10} />
                 {t('sessionFamily.currentBadge')}
               </span>
             )}

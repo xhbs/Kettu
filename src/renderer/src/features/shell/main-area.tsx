@@ -47,6 +47,9 @@ const ArtifactViewer = lazy(() => import('@renderer/features/artifacts/artifact-
 const MarketplacePage = lazy(() => import('@renderer/features/marketplace/marketplace-page'))
 const TaskPage = lazy(() => import('@renderer/features/tasks/task-page'))
 const WorkflowEditorPage = lazy(() => import('@renderer/features/workflows/workflow-editor'))
+const RemoteDesktopViewer = lazy(
+  () => import('@renderer/features/remote-desktop/remote-desktop-viewer'),
+)
 
 function mainResetKey(main: MainView): string {
   switch (main.kind) {
@@ -70,6 +73,8 @@ function mainResetKey(main: MainView): string {
       return `task:${main.taskId}:${main.flow ? '1' : '0'}`
     case 'workflow-editor':
       return `workflow:${main.hostId ?? ''}:${main.workflowId ?? 'new'}`
+    case 'remote-desktop':
+      return `remote-desktop:${main.hostId ?? 'self'}`
     default:
       return main.kind
   }
@@ -360,6 +365,19 @@ function MainAreaContent() {
       </Suspense>
     )
   }
+  if (main.kind === 'remote-desktop') {
+    return (
+      <PageSheet>
+        <Suspense fallback={null}>
+          <RemoteDesktopViewer
+            key={main.hostId ?? 'self'}
+            hostId={main.hostId}
+            hostName={main.hostName}
+          />
+        </Suspense>
+      </PageSheet>
+    )
+  }
   if (main.kind === 'task') {
     const page = (
       <Suspense fallback={<PageSheet>{null}</PageSheet>}>
@@ -386,21 +404,13 @@ function MainAreaContent() {
 
   // The side panel follows the focused pane, except in split view where an already-open side panel
   // stays open when focus moves to a pane without one. The area stays around the split even when
-  // New session has No project, so the panes do not mount again as focus moves.
+  // New session has No project or no added projects, so the side panel remains available and panes
+  // do not remount as focus moves.
   const panel = resolvedPanel.panel
   const focusedPanel = panelOf(focused, selected, projects)
-  const fallbackPath = selected || activeProjects(projects)[0]?.path || null
-  // A session's panel is its working folder's: its worktree's when it has one.
-  const panelPath = panelFolder || paneProjectPath(panelView, selected, projects) || fallbackPath
-  const focusedPanelPath =
-    focusedFolder || paneProjectPath(focused, selected, projects) || fallbackPath
-  if (!panelPath) {
-    return (
-      <PageSheet>
-        <SplitView />
-      </PageSheet>
-    )
-  }
+  // A session's panel is its working folder's: its worktree's when it has one; null when New session has no project.
+  const panelPath = panelFolder || paneProjectPath(panelView, selected, projects)
+  const focusedPanelPath = focusedFolder || paneProjectPath(focused, selected, projects)
   return (
     <SidePanelArea
       projectPath={panelPath}
@@ -415,5 +425,9 @@ function MainAreaContent() {
 
 /** A page alone on the main area's sheet; SidePanelArea lays out the sheets beside its pane. */
 function PageSheet({ children }: { children: ReactNode }) {
-  return <div className={cn('h-full', SHEET)}>{children}</div>
+  return (
+    <div data-kettu-region="sheet" className={cn('h-full', SHEET)}>
+      {children}
+    </div>
+  )
 }

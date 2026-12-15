@@ -317,15 +317,18 @@ export async function handleHostBridgeCall(params: {
           )) as SessionSummary
           return { ok: true, data: created }
         } catch (error) {
-          // 兼容尚未支持 from / remoteStartedBy 字段的旧版目标主机。
+          // 兼容尚未支持 from / remoteStartedBy / permissionMode 字段的旧版目标主机。
           if (
             isPortError(error) &&
             error.code === 'invalid_params' &&
-            (call.params.from !== undefined || call.params.remoteStartedBy !== undefined)
+            (call.params.from !== undefined ||
+              call.params.remoteStartedBy !== undefined ||
+              call.params.permissionMode !== undefined)
           ) {
             const legacyParams = { ...call.params }
             delete legacyParams.from
             delete legacyParams.remoteStartedBy
+            delete legacyParams.permissionMode
             const created = (await callHost(
               call.hostId,
               'sessions.create',
@@ -344,9 +347,18 @@ export async function handleHostBridgeCall(params: {
               sessionId: call.sessionId,
               text: call.text,
               from: call.from,
+              ...(call.now ? { now: true } : {}),
             })) as RemoteToolDelivery
             return { ok: true, data: delivery }
           } catch (error) {
+            if (isPortError(error) && error.code === 'invalid_params' && call.now) {
+              const delivery = (await callHost(call.hostId, 'sessions.botSend', {
+                sessionId: call.sessionId,
+                text: call.text,
+                from: call.from,
+              })) as RemoteToolDelivery
+              return { ok: true, data: delivery }
+            }
             if (!isUnsupportedMethodError(error)) throw error
             return {
               ok: false,
@@ -506,6 +518,13 @@ export async function handleHostBridgeCall(params: {
             title: call.title,
           })
         }
+        return { ok: true, data: null }
+      }
+      case 'set_session_visibility': {
+        await callHost(call.hostId, 'sessions.setBotWorkVisibility', {
+          sessionId: call.sessionId,
+          visibility: call.visibility,
+        })
         return { ok: true, data: null }
       }
       case 'mark_session_read': {

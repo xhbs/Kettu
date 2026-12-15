@@ -12,6 +12,7 @@ import {
   type LastTurn,
   type PinnedSessionSortMode,
   type PlanLimit,
+  type SessionPinScope,
   type SessionSortMode,
   type VersionMoveReason,
 } from '@shared/agent-host'
@@ -22,7 +23,7 @@ import {
   type WorktreeRepositoryRecord,
 } from '@shared/git'
 import { parseBotDelivery, type BotDelivery } from '@shared/bot-delivery'
-import { isBotRequestSourceKind, type BotSessionRef } from '@shared/bots'
+import { isBotRequestSourceKind, isBotWorkVisibility, type BotSessionRef } from '@shared/bots'
 import type { RemoteStarterRef } from '@shared/host-dispatch'
 import {
   isTaskPermissionPolicy,
@@ -36,6 +37,11 @@ import type {
   AgentProviderTerminalConfig,
 } from '@shared/agent-providers'
 import { isProviderProtocol } from '@shared/providers'
+import {
+  parseProjectGroups,
+  sanitizeProjectGroupId,
+  type ProjectGroup,
+} from '@shared/project-groups'
 import { parseProjectIcon, type ProjectIcon } from '@shared/project-icon'
 import { parseProjectScripts, type ProjectScript } from '@shared/project-scripts'
 import type { SessionTaskRef } from '@shared/workflow'
@@ -430,6 +436,8 @@ export interface ProjectRecord {
   pinnedAt?: number
   archivedAt?: number // when the user archived it; hidden from the sidebar while set
   order?: number // its place once the user moved a project on this host; earlier ones come first
+  /** Optional sidebar project group ID on this host (omitted when ungrouped). */
+  groupId?: string
   sessionSort?: SessionSortMode
   sessionOrder?: string[]
   worktree?: Partial<ProjectWorktreeSettings> // only what differs from the defaults
@@ -457,6 +465,7 @@ export interface WorktreeRecord {
 export interface ProjectsFile {
   version: 1
   projects: ProjectRecord[]
+  projectGroups?: ProjectGroup[]
   noProjectPinnedAt?: number // when the user pinned the No project group
   noProjectSessionSort?: SessionSortMode
   noProjectSessionOrder?: string[]
@@ -529,7 +538,8 @@ export interface SessionRecord {
   explicitOfficial?: true
   /** Last known config option values (mode, model, effort, etc.), kept across wakes without a stored thread. */
   config?: Record<string, string | boolean>
-  pinnedAt?: number // when the user pinned it, which orders the Pinned group
+  pinnedAt?: number // when the user pinned it, which orders pinned sessions
+  pinScope?: SessionPinScope // 'project' keeps it at top of its project; omitted means global Pinned group
   archivedAt?: number // when the user archived it; off the sidebar while set
   /** Archived alone: the sub-sessions it left in the list, which restoring it puts back under it. */
   leftSubSessions?: string[]
@@ -559,8 +569,14 @@ export interface SessionRecord {
    */
   systemPromptSentTo?: string
   /**
-   * 按底层 acpSessionId 冻结的静态系统提示词前缀快照，防止空闲释放重连或宿主重启后
-   * 因动态 memory / botContext 变动改写 system prompt 前缀而击穿提示词缓存。
+   * Compact pointer to an externalized, content-addressed static prompt prefix payload keyed by
+   * `acpSessionId`, keeping prompt caches intact across idle releases and restarts without
+   * bloating `sessions.json`.
+   */
+  promptPrefixRef?: PromptPrefixRef
+  /**
+   * Legacy inline prompt prefix snapshot kept only for backward-compatible migration when loading
+   * older `sessions.json` files; migrated to `promptPrefixRef` or dropped on startup.
    */
   promptPrefixSnapshot?: PromptPrefixSnapshot
   /**
@@ -640,12 +656,24 @@ export interface RewoundRecord {
   lastTurn?: LastTurn
 }
 
-/** 按底层 acpSessionId 冻结的静态提示词前缀快照（仅新建、renew 或 compaction 后刷新）。 */
-export interface PromptPrefixSnapshot {
-  acpSessionId: string
+export const PROMPT_PREFIX_HASH_RE = /^[0-9a-f]{64}$/
+
+/** Content-addressed static prompt prefix payload stored outside `sessions.json`. */
+export interface PromptPrefixPayload {
   memory: { text: string } | null
   botContext: string | null
   systemPromptAppend?: string | null
+}
+
+/** Compact reference stored in `sessions.json` pointing to a deduplicated prefix payload on disk. */
+export interface PromptPrefixRef {
+  acpSessionId: string
+  hash: string
+}
+
+/** Legacy inline prompt prefix snapshot (migrated to `PromptPrefixRef` at load time). */
+export interface PromptPrefixSnapshot extends PromptPrefixPayload {
+  acpSessionId: string
 }
 
 /** The values of the last request a session made outside Kettu, as its agent recorded them. */
@@ -1044,6 +1072,8 @@ const isNullable =
 
 export function parseProjectsFile(data: Record<string, unknown>): ProjectsFile | string {
   if (!Array.isArray(data.projects)) return 'projects is not a list'
+  const projectGroups = parseProjectGroups(data.projectGroups)
+  const validGroupIds = new Set(projectGroups.map((group) => group.id))
   const projects: ProjectRecord[] = []
   for (const [index, item] of data.projects.entries()) {
     if (
@@ -1086,6 +1116,7 @@ export function parseProjectsFile(data: Record<string, unknown>): ProjectsFile |
     const icon = parseProjectIcon(item.icon)
     const scripts = parseProjectScripts(item.scripts)
     const sessionOrder = parseSessionOrder(item.sessionOrder)
+    const groupId = sanitizeProjectGroupId(item.groupId, validGroupIds)
     projects.push({
       path: item.path,
       name: item.name,
@@ -1102,6 +1133,7 @@ export function parseProjectsFile(data: Record<string, unknown>): ProjectsFile |
       ...(Number.isSafeInteger(item.order) && (item.order as number) >= 0
         ? { order: item.order as number }
         : {}),
+      ...(groupId ? { groupId } : {}),
       ...(isSessionSortMode(item.sessionSort) && item.sessionSort !== 'activity'
         ? { sessionSort: item.sessionSort }
         : {}),
@@ -1115,6 +1147,7 @@ export function parseProjectsFile(data: Record<string, unknown>): ProjectsFile |
   return {
     version: 1,
     projects,
+    ...(projectGroups.length > 0 ? { projectGroups } : {}),
     ...(isTime(data.noProjectPinnedAt) ? { noProjectPinnedAt: data.noProjectPinnedAt } : {}),
     ...(isSessionSortMode(data.noProjectSessionSort) && data.noProjectSessionSort !== 'activity'
       ? { noProjectSessionSort: data.noProjectSessionSort }
@@ -1359,6 +1392,7 @@ function botRefOf(value: unknown): { bot?: BotSessionRef } {
       ...(isString(value.botName) ? { botName: value.botName } : {}),
       ...(isString(value.botHandle) ? { botHandle: value.botHandle } : {}),
       ...(isBotRequestSourceKind(value.sourceKind) ? { sourceKind: value.sourceKind } : {}),
+      ...(isBotWorkVisibility(value.visibility) ? { visibility: value.visibility } : {}),
     },
   }
 }
@@ -1398,34 +1432,60 @@ function configValuesOf(value: unknown): { config?: Record<string, string | bool
   return Object.keys(config).length > 0 ? { config } : {}
 }
 
-function promptPrefixSnapshotOf(value: unknown): {
-  promptPrefixSnapshot?: PromptPrefixSnapshot
-} {
-  if (!isRecord(value) || !isString(value.acpSessionId) || value.acpSessionId === '') return {}
+export function isPromptPrefixHash(value: unknown): value is string {
+  return isString(value) && PROMPT_PREFIX_HASH_RE.test(value)
+}
+
+export function parsePromptPrefixPayload(value: unknown): PromptPrefixPayload | null {
+  if (!isRecord(value)) return null
   let memory: { text: string } | null
   if (value.memory === null) {
     memory = null
   } else if (isRecord(value.memory) && isString(value.memory.text)) {
     memory = { text: value.memory.text }
   } else {
-    return {}
+    return null
   }
   let botContext: string | null
   if (value.botContext === null || isString(value.botContext)) {
     botContext = value.botContext
   } else {
-    return {}
+    return null
   }
   const hasAppend = 'systemPromptAppend' in value && value.systemPromptAppend !== undefined
   if (hasAppend && value.systemPromptAppend !== null && !isString(value.systemPromptAppend)) {
-    return {}
+    return null
   }
+  return {
+    memory,
+    botContext,
+    ...(hasAppend ? { systemPromptAppend: value.systemPromptAppend as string | null } : {}),
+  }
+}
+
+function promptPrefixRefOf(value: unknown): {
+  promptPrefixRef?: PromptPrefixRef
+} {
+  if (!isRecord(value) || !isString(value.acpSessionId) || value.acpSessionId === '') return {}
+  if (!isPromptPrefixHash(value.hash)) return {}
+  return {
+    promptPrefixRef: {
+      acpSessionId: value.acpSessionId,
+      hash: value.hash,
+    },
+  }
+}
+
+function promptPrefixSnapshotOf(value: unknown): {
+  promptPrefixSnapshot?: PromptPrefixSnapshot
+} {
+  if (!isRecord(value) || !isString(value.acpSessionId) || value.acpSessionId === '') return {}
+  const payload = parsePromptPrefixPayload(value)
+  if (!payload) return {}
   return {
     promptPrefixSnapshot: {
       acpSessionId: value.acpSessionId,
-      memory,
-      botContext,
-      ...(hasAppend ? { systemPromptAppend: value.systemPromptAppend as string | null } : {}),
+      ...payload,
     },
   }
 }
@@ -1528,7 +1588,7 @@ const OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/
 function projectWorktreeOf(value: unknown): { worktree?: Partial<ProjectWorktreeSettings> } {
   if (!isRecord(value)) return {}
   const worktree: Partial<ProjectWorktreeSettings> = {}
-  const { branchTemplate, copy, setup, waitForSetup, repositories } = value
+  const { branchTemplate, copy, setup, waitForSetup, repositories, defaultWorkspace } = value
   if (isString(branchTemplate) && branchTemplate.length <= MAX_BRANCH_TEMPLATE) {
     worktree.branchTemplate = branchTemplate
   }
@@ -1552,6 +1612,9 @@ function projectWorktreeOf(value: unknown): { worktree?: Partial<ProjectWorktree
         ),
       ),
     ].slice(0, MAX_WORKTREE_REPOSITORIES)
+  }
+  if (defaultWorkspace === 'local' || defaultWorkspace === 'worktree') {
+    worktree.defaultWorkspace = defaultWorkspace
   }
   return Object.keys(worktree).length > 0 ? { worktree } : {}
 }
@@ -1730,6 +1793,12 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...(item.explicitOfficial === true ? { explicitOfficial: true as const } : {}),
       ...configValuesOf(item.config),
       ...(isTime(item.pinnedAt) ? { pinnedAt: item.pinnedAt } : {}),
+      ...(isTime(item.pinnedAt) &&
+      item.pinScope === 'project' &&
+      item.scratch !== true &&
+      item.origin === 'user'
+        ? { pinScope: 'project' as const }
+        : {}),
       ...(isTime(item.archivedAt) ? { archivedAt: item.archivedAt } : {}),
       ...leftSubSessionsOf(item.leftSubSessions),
       ...(isString(item.startedBy) ? { startedBy: item.startedBy } : {}),
@@ -1749,6 +1818,7 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...(isString(item.systemPromptSentTo) && item.systemPromptSentTo !== ''
         ? { systemPromptSentTo: item.systemPromptSentTo }
         : {}),
+      ...promptPrefixRefOf(item.promptPrefixRef),
       ...promptPrefixSnapshotOf(item.promptPrefixSnapshot),
       ...(item.suggestRoute === 'marker' ||
       item.suggestRoute === 'tool' ||
@@ -1953,6 +2023,7 @@ function initOf(value: unknown): RememberedInit | null {
       image: prompt.image,
       audio: prompt.audio,
       embeddedContext: prompt.embeddedContext,
+      ...(typeof prompt.embeddedMedia === 'boolean' ? { embeddedMedia: prompt.embeddedMedia } : {}),
     }
   }
   return { version: value.version, capabilities }
@@ -2397,7 +2468,6 @@ function parseAgentProvidersConfig(value: unknown): AgentProvidersConfig | null 
   const seen = new Set<string>()
   for (const item of value.bindings) {
     if (!isRecord(item) || !isString(item.providerId) || item.providerId === '') continue
-    if (!isString(item.mainModel)) continue
     if (seen.has(item.providerId)) continue
     seen.add(item.providerId)
     let terminal: AgentProviderTerminalConfig | undefined
@@ -2412,7 +2482,7 @@ function parseAgentProvidersConfig(value: unknown): AgentProvidersConfig | null 
     }
     bindings.push({
       providerId: item.providerId,
-      mainModel: item.mainModel,
+      ...(isString(item.mainModel) && item.mainModel !== '' ? { mainModel: item.mainModel } : {}),
       ...(isString(item.fastModel) && item.fastModel !== '' ? { fastModel: item.fastModel } : {}),
       ...(isString(item.subagentModel) && item.subagentModel !== ''
         ? { subagentModel: item.subagentModel }
@@ -2423,6 +2493,7 @@ function parseAgentProvidersConfig(value: unknown): AgentProvidersConfig | null 
         ? { contextWindow: item.contextWindow }
         : {}),
       ...(terminal ? { terminal } : {}),
+      ...(typeof item.convert === 'boolean' ? { convert: item.convert } : {}),
     })
   }
   let defaultSelection: AgentDefaultProviderChoice | null | undefined

@@ -5,6 +5,7 @@ import type { AppCommand, KettuApi, QuitRequest } from '@shared/ipc'
 import { isLocale, type Locale } from '@shared/locale'
 import { TERMINAL_METHODS, type TerminalEvent, type TerminalsApi } from '@shared/terminal-host'
 import { DEVICE_METHODS, type DeviceEvent } from '@shared/device-host'
+import { REMOTE_DESKTOP_METHODS, type RemoteDesktopEvent } from '@shared/remote-desktop'
 import { hostRequestLimit } from '@shared/host-request-limits'
 import { filePaths } from './attachments'
 import { HostsClient } from './hosts-client'
@@ -57,6 +58,13 @@ const devices = new PortClient<DeviceEvent>({
   lazy: true,
 })
 
+const remoteDesktop = new PortClient<RemoteDesktopEvent>({
+  label: 'remote desktop',
+  methods: REMOTE_DESKTOP_METHODS,
+  transport: hostTransport('remote-desktop'),
+  lazy: true,
+})
+
 // Without a listener, main falls back to a native dialog instead of waiting forever.
 const quitListeners = new Set<(request: QuitRequest) => void>()
 ipcRenderer.on('app:confirm-quit', (_, request: QuitRequest) => {
@@ -96,7 +104,9 @@ ipcRenderer.on('window:focus', (_, focused: boolean) => {
 })
 
 const onSettingsChanged = subscribe('settings:changed')
+const onGlobalShortcutStatusChanged = subscribe('shortcuts:global-status-changed')
 const onThemesChanged = subscribe('themes:changed')
+const onPowerChanged = subscribe('power:changed')
 
 function systemLocale(): Locale {
   const prefix = '--kettu-system-locale='
@@ -200,6 +210,7 @@ const api: KettuApi = {
     setPageVisibility: (hidden) => send('app:page-visibility', Boolean(hidden)),
     syncColorMode: (mode) => send('window:color-mode', mode),
     closeWindow: () => send('app:close-window'),
+    reloadWindow: () => send('app:reload-window'),
     quitByShortcut: () => send('app:quit-shortcut'),
     onShortcut,
   },
@@ -365,6 +376,7 @@ const api: KettuApi = {
     importServers: (candidates, options) => invoke('ssh-vault:import-servers', candidates, options),
     queryAudit: (query) => invoke('ssh-vault:query-audit', query),
     exportAudit: () => invoke('ssh-vault:export-audit'),
+    openConfig: (serverId) => invoke('ssh-vault:open-config', serverId),
     onChanged: onSshVaultChanged,
   },
   settings: {
@@ -379,16 +391,36 @@ const api: KettuApi = {
       invoke('settings:set-agent-shared-config', agentId, sharedConfig),
     removeAgent: (agentId, trash) => invoke('settings:remove-agent', agentId, trash),
   },
+  shortcuts: {
+    globalStatus: () => invoke('shortcuts:global-status'),
+    retryGlobal: () => invoke('shortcuts:retry-global'),
+    onGlobalStatusChanged: onGlobalShortcutStatusChanged,
+  },
   themes: {
     get: () => invoke('themes:get'),
     install: () => invoke('themes:install'),
+    installFolder: () => invoke('themes:install-folder'),
     replace: (token) => invoke('themes:replace', token),
     remove: (id) => invoke('themes:remove', id),
     export: (text) => invoke('themes:export', text),
     reveal: (id) => invoke('themes:reveal', id),
-    catalog: (refresh) => invoke('themes:catalog', refresh),
-    installCatalog: (id) => invoke('themes:install-catalog', id),
+    installMarketplace: (listingId, options) =>
+      invoke('themes:install-marketplace', listingId, options ?? {}),
+    readCss: (id) => invoke('themes:read-css', id),
+    readTweakCss: (id) => invoke('themes:read-tweak-css', id),
+    readCodeTheme: (id, asset) => invoke('themes:read-code-theme', id, asset),
+    setTweak: (id, input) => invoke('themes:set-tweak', id, input),
+    clearTweak: (id) => invoke('themes:clear-tweak', id),
+    pickTweakAsset: (id, category) => invoke('themes:pick-tweak-asset', id, category),
+    removeTweakAsset: (id, asset) => invoke('themes:remove-tweak-asset', id, asset),
+    exportPackage: (options) => invoke('themes:export-package', options),
+    enterSafeMode: () => invoke('themes:enter-safe-mode'),
+    exitSafeMode: (keepBuiltin) => invoke('themes:exit-safe-mode', keepBuiltin),
     onChanged: onThemesChanged,
+  },
+  power: {
+    get: () => invoke('power:get'),
+    onChanged: onPowerChanged,
   },
   avatars: {
     load: (url) => invoke('avatars:load', url),
@@ -407,6 +439,7 @@ const api: KettuApi = {
     exportConversation: (title, markdown) => invoke('dialog:export-conversation', title, markdown),
     exportUsage: (name, format, content) => invoke('dialog:export-usage', name, format, content),
     exportBot: (name, zip) => invoke('dialog:export-bot', name, zip),
+    saveBotFile: (botId, path) => invoke('dialog:save-bot-file', botId, path),
   },
   debug: {
     get: () => invoke('debug:get'),
@@ -430,6 +463,10 @@ const api: KettuApi = {
   diagnostics: {
     clearVerbose: () => invoke('diagnostics:clear-verbose'),
     recordActions: (actions) => send('diagnostics:actions', actions),
+  },
+  storage: {
+    scan: () => invoke('storage:scan'),
+    clean: (categories) => invoke('storage:clean', categories),
   },
   shell: {
     showDataFolder: () => invoke('shell:show-data-folder'),
@@ -462,6 +499,9 @@ const api: KettuApi = {
     uninstall: (id) => invoke('native-plugins:uninstall', id),
     setEnabled: (id, enabled) => invoke('native-plugins:set-enabled', id, enabled),
     restart: (id) => invoke('native-plugins:restart', id),
+    checkUpdates: (id) => invoke('native-plugins:check-updates', id ?? null),
+    update: (id) => invoke('native-plugins:update', id),
+    rollback: (id) => invoke('native-plugins:rollback', id),
     onChanged: onNativePluginsChanged,
   },
   computer: {
@@ -505,6 +545,7 @@ const api: KettuApi = {
     takeOver: (id) => invoke('browser:take-over', id),
     handBack: (id) => invoke('browser:hand-back', id),
     releaseTakeover: (id) => invoke('browser:release-takeover', id),
+    transfer: (from, to, projectPath = null) => invoke('browser:transfer', from, to, projectPath),
     answerAsk: (id, outcome) => invoke('browser:answer-ask', id, outcome),
     answerOrigin: (id, requestId, decision) =>
       invoke('browser:answer-origin', id, requestId, decision),
@@ -577,6 +618,8 @@ const api: KettuApi = {
     dismiss: () => invoke('update:dismiss'),
     releaseNotes: (version, options) => invoke('update:release-notes', version, options),
     releaseNotesRange: (version, options) => invoke('update:release-notes-range', version, options),
+    releaseNotesHighlight: (version, options) =>
+      invoke('update:release-notes-highlight', version, options),
     onChanged: onUpdateChanged,
   },
   agents: {
@@ -598,6 +641,7 @@ const api: KettuApi = {
     refreshBalance: (providerId) => requestHost('providers.refreshBalance', { providerId }),
     syncModels: (providerId) => requestHost('providers.syncModels', { providerId }),
     applyModelSync: (input) => requestHost('providers.applyModelSync', input),
+    refreshModels: (input) => requestHost('providers.refreshModels', input),
     discover: (input) => requestHost('providers.discover', input),
     import: (input) => requestHost('providers.import', input),
     onChanged: (listener) =>
@@ -638,6 +682,11 @@ const api: KettuApi = {
     onOpened: onDeviceOpened,
     saveCapture: (device, kind, data) => invoke('devices:save-capture', device, kind, data),
   } as KettuApi['devices'],
+  remoteDesktop: {
+    request: (method, params) => remoteDesktop.request(method, params),
+    onEvent: (listener) => remoteDesktop.onEvent(listener),
+    onConnection: (listener) => remoteDesktop.onConnection(listener),
+  } as KettuApi['remoteDesktop'],
 }
 
 contextBridge.exposeInMainWorld('kettu', api)

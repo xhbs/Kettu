@@ -1,5 +1,4 @@
 import {
-  Fragment,
   memo,
   startTransition,
   useCallback,
@@ -23,16 +22,16 @@ import {
   useMessageScrollerScrollable,
   MessageScrollerViewport,
 } from '@renderer/components/ui/message-scroller'
+import { ThemeRegionBackground } from '@renderer/components/theme-region-background'
 import { Button } from '@renderer/components/ui/button'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { BotLastSyncLine } from '@renderer/features/bots/bot-last-sync-line'
 import { GroupChatIntro } from '@renderer/features/bots/group-chat-intro'
-import { findSwarmReceiptAnchor } from '@renderer/features/swarm/swarm-model'
-import { SwarmReceiptCard } from '@renderer/features/swarm/swarm-receipt-card'
+import { SwarmThreadApprovals } from '@renderer/features/swarm/swarm-thread-approval'
 import { cn } from '@renderer/lib/utils'
 import { DEFAULT_SETTINGS } from '@shared/settings'
+import { useFindStore } from '@renderer/stores/find'
 import { REVEAL_TTL_MS, useRevealStore } from '@renderer/stores/reveal'
-import { useSessionsStore } from '@renderer/stores/sessions'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { loadOlder, loadThrough, useThreadsStore } from '@renderer/stores/threads'
 import { useViewStore } from '@renderer/stores/view'
@@ -45,6 +44,7 @@ import { TurnStepsGroup } from './entries/turn-steps-group'
 import { resetTurnStepsExpanded } from './entries/turn-steps-model'
 import { FindInSession } from './find/find-in-session'
 import { JumpToLatest } from './jump-to-latest'
+import { LimitReachedNotice } from './limit-reached-notice'
 import { MessageOutline } from './outline/message-outline'
 import { RevealTarget } from './outline/reveal-target'
 import { hoverReply } from './reply-hover'
@@ -193,6 +193,7 @@ interface ThreadItemProps {
   virtualizedHeight: number | null
   isTail: boolean
   isLatestRun: boolean
+  isReturnTarget: boolean
 }
 
 function sameThreadItem(a: ThreadItemProps, b: ThreadItemProps): boolean {
@@ -207,6 +208,7 @@ function sameThreadItem(a: ThreadItemProps, b: ThreadItemProps): boolean {
     a.virtualizedHeight === b.virtualizedHeight &&
     a.isTail === b.isTail &&
     a.isLatestRun === b.isLatestRun &&
+    a.isReturnTarget === b.isReturnTarget &&
     sameItem(a.item, b.item)
   )
 }
@@ -223,6 +225,7 @@ const ThreadItem = memo(function ThreadItem({
   virtualizedHeight,
   isTail,
   isLatestRun,
+  isReturnTarget,
 }: ThreadItemProps) {
   if (gapPlaceholder) {
     return (
@@ -246,14 +249,16 @@ const ThreadItem = memo(function ThreadItem({
     <MessageScrollerItem
       messageId={item.key}
       data-reply-key={replyKey ?? undefined}
+      data-return-item={isReturnTarget ? '' : undefined}
       style={estimateStyleFor(estimate)}
       className={cn(
         // content-visibility's paint containment clips at the item's edge, but fold
         // lines and tool rows reach 6 px past the column and their focus ring 4 px more.
         '[overflow-clip-margin:10px]',
-        // An open Popover marks its enclosing item with `data-popover-open` so menus escape
-        // paint containment without per-item `:has(.ui-as-popover)` subtree invalidation.
+        // An open Popover or sticky expanded block marks its enclosing item so paint containment
+        // lifts without per-item `:has(...)` subtree invalidation.
         'data-[popover-open]:[content-visibility:visible]',
+        'data-[sticky-open]:[content-visibility:visible]',
         spacingClass,
         // A reply's action tooltips float outside its row, which paint containment
         // would clip; they show only while it is pointed at or focused.
@@ -538,7 +543,7 @@ function OlderLoading({ sessionId }: { sessionId: string }) {
       aria-hidden
       className="ks-older-loading pointer-events-none absolute inset-x-0 top-3 z-10 flex animate-in justify-center animation-duration-(--duration-base) animation-delay-(--duration-base) fade-in [animation-fill-mode:both]"
     >
-      <Spinner className="size-4 text-muted-foreground" />
+      <Spinner className="ks-older-loading__spinner size-4 text-muted-foreground" />
     </div>
   )
 }
@@ -600,6 +605,7 @@ export const Thread = memo(function Thread({
   agentName,
   working,
   commenting,
+  locked = false,
 }: {
   sessionId: string
   projectPath: string
@@ -608,6 +614,8 @@ export const Thread = memo(function Thread({
   working: boolean
   /** The session has a composer, which takes comments on passages. */
   commenting: boolean
+  /** The enclosing page locks messaging (such as a paused Bot). */
+  locked?: boolean
 }) {
   const { t } = useTranslation('session')
   const autoCollapseAfterTurn = useSettingsStore(
@@ -795,6 +803,7 @@ export const Thread = memo(function Thread({
   const viewport = useRef<HTMLDivElement | null>(null)
   const content = useRef<HTMLDivElement | null>(null)
   const selected = useSelectedText(viewport)
+  const findActive = useFindStore((s) => Boolean(s.shown[sessionId]))
   // 仅订阅分屏总数（标量），分屏拖拽或焦点切换不会触发重渲染；多屏时自动收紧离屏挂载阈值。
   const paneCount = useViewStore((s) => allPanes(s.layout).length)
   const windowConfig = windowConfigForPanes(paneCount, isWebClient())
@@ -1162,16 +1171,6 @@ export const Thread = memo(function Thread({
 
   // Read, not watched: an estimate matters only until its item first lays out.
   const byId = useThreadsStore.getState().replicas[sessionId]?.state?.byId
-  const swarmSnapshot = useThreadsStore((s) => s.replicas[sessionId]?.state?.session.swarm ?? null)
-  const isSubagent = useSessionsStore((s) => s.byId[sessionId]?.origin === 'subagent')
-  const showSwarmReceipt = !isSubagent && swarmSnapshot !== null
-  const swarmReceiptItemIndex = useMemo(() => {
-    if (!showSwarmReceipt || !byId) return -1
-    const anchorEntryId = findSwarmReceiptAnchor(order, byId)
-    if (!anchorEntryId) return -1
-    return findItemForEntry(items, anchorEntryId)
-  }, [showSwarmReceipt, byId, order, items])
-  const swarmReceiptInline = showSwarmReceipt && swarmReceiptItemIndex >= shownFrom
   const renderedCount = items.length - shownFrom
   const canVirtualize = windowState !== null && renderedCount > windowConfig.windowThreshold
   const tailCutoff = items.length - windowConfig.pinTail
@@ -1185,7 +1184,11 @@ export const Thread = memo(function Thread({
       scrollEdgeThreshold={STICK_TO_BOTTOM_THRESHOLD}
     >
       <ScrollOnSend sent={sent} onSend={resumeFollowBottom} />
-      <MessageScroller className="ks-thread min-h-0 flex-1 scroll-fade-y-overlay">
+      <MessageScroller
+        data-kettu-region="thread"
+        className="ks-thread min-h-0 flex-1 scroll-fade-y-overlay"
+      >
+        <ThemeRegionBackground region="thread" />
         <MessageScrollerViewport
           ref={viewport}
           onScroll={onViewportScroll}
@@ -1202,6 +1205,7 @@ export const Thread = memo(function Thread({
           <div className="ks-thread__slot min-h-full w-full">
             <MessageScrollerContent
               ref={content}
+              data-find-active={findActive ? '' : undefined}
               className="ks-thread__column relative mx-auto w-full gap-0 px-8 pt-8 pb-14"
               onPointerOver={onContentPointerOver}
               onPointerLeave={onContentPointerLeave}
@@ -1226,34 +1230,27 @@ export const Thread = memo(function Thread({
                 const isTail =
                   index === items.length - 1 || (statusLast && index === items.length - 2)
                 const isLatestRun = statusLast && index === items.length - 2
+                const isReturnTarget = returnTo !== null && returnAt === index
                 return (
-                  <Fragment key={item.key}>
-                    <ThreadItem
-                      item={item}
-                      sessionId={sessionId}
-                      projectPath={projectPath}
-                      agentName={agentName}
-                      spacingClass={spacingClass}
-                      replyKey={replies[index] ?? null}
-                      estimate={estimate}
-                      gapPlaceholder={gapPlaceholder}
-                      virtualizedHeight={virtualizedHeight}
-                      isTail={isTail}
-                      isLatestRun={isLatestRun}
-                    />
-                    {swarmReceiptInline && index === swarmReceiptItemIndex && swarmSnapshot && (
-                      <div className="pt-3.5">
-                        <SwarmReceiptCard sessionId={sessionId} snapshot={swarmSnapshot} />
-                      </div>
-                    )}
-                  </Fragment>
+                  <ThreadItem
+                    key={item.key}
+                    item={item}
+                    sessionId={sessionId}
+                    projectPath={projectPath}
+                    agentName={agentName}
+                    spacingClass={spacingClass}
+                    replyKey={replies[index] ?? null}
+                    estimate={estimate}
+                    gapPlaceholder={gapPlaceholder}
+                    virtualizedHeight={virtualizedHeight}
+                    isTail={isTail}
+                    isLatestRun={isLatestRun}
+                    isReturnTarget={isReturnTarget}
+                  />
                 )
               })}
-              {showSwarmReceipt && !swarmReceiptInline && swarmSnapshot && (
-                <div className="pt-3.5">
-                  <SwarmReceiptCard sessionId={sessionId} snapshot={swarmSnapshot} />
-                </div>
-              )}
+              <SwarmThreadApprovals sessionId={sessionId} />
+              <LimitReachedNotice sessionId={sessionId} agentName={agentName} locked={locked} />
               <BotLastSyncLine sessionId={sessionId} />
               <ReplyMarks
                 sessionId={sessionId}

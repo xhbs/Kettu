@@ -38,7 +38,9 @@ import {
   limitsForModel,
   modelOptionForValue,
   resetTimeText,
+  shownPercent,
   windowParts,
+  type LimitView,
 } from '@shared/plan-limits'
 import type { AgentId, ConfigOption } from '@shared/thread'
 import { HostError } from '../errors'
@@ -146,6 +148,8 @@ export interface RoutinesDeps {
   /** The scheduler's clock and timer; the system's by default, or a test's. */
   clock?: RoutineClock
   timings?: Partial<RoutineTimings>
+  /** Plan limit percentage display mode; defaults to `'used'` when omitted. */
+  limitView?: () => LimitView
 }
 
 /** A run in flight: its record, the clock of its time limit, and how it is being stopped. */
@@ -628,6 +632,7 @@ export class RoutinesManager {
       this.deps.log('warn', `Could not stop the run's turn: ${messageOf(error)}`)
       this.finish(live, 'cancelled', {})
     })
+    this.finishIfSessionIdle(live, sessionId, 'cancelled')
   }
 
   async runsOf(routineId: string, before?: number): Promise<RunPage> {
@@ -758,11 +763,13 @@ export class RoutinesManager {
     }
   }
 
-  /** One notification per pause: the agent, the window, its use and when it resets. */
+  /** One notification per pause: the agent, the window, its usage or remaining share, and when it resets. */
   private announce({ agentId, limit }: LimitPause): void {
+    const view = this.deps.limitView?.() ?? 'used'
+    const used = Math.min(100, Math.max(0, Math.round(limit.usedPercent ?? 0)))
     const params = {
       limit: windowName(limit),
-      percent: Math.round(limit.usedPercent ?? 0),
+      percent: shownPercent(used, view),
       time: limit.resetsAt === null ? '' : resetTime(limit.resetsAt, this.now()),
     }
     const reached = limit.state === 'reached'
@@ -770,10 +777,10 @@ export class RoutinesManager {
       limit.resetsAt === null
         ? reached
           ? t('routines.pausedReachedNoReset', params)
-          : t('routines.pausedUsedNoReset', params)
+          : t(view === 'left' ? 'routines.pausedLeftNoReset' : 'routines.pausedUsedNoReset', params)
         : reached
           ? t('routines.pausedReached', params)
-          : t('routines.pausedUsed', params)
+          : t(view === 'left' ? 'routines.pausedLeft' : 'routines.pausedUsed', params)
     const title = t('routines.pausedTitle', { agent: this.deps.agents.name(agentId) })
     this.deps.events.paused(agentId, title, body)
   }
@@ -1384,6 +1391,30 @@ export class RoutinesManager {
       this.deps.log('warn', `Could not stop the run at its time limit: ${messageOf(error)}`)
       this.finish(live, 'timed_out', {})
     })
+    this.finishIfSessionIdle(live, sessionId, 'timed_out')
+  }
+
+  /**
+   * Settles a timed-out or cancelled run immediately when `sessions.cancel()` returned without an
+   * active turn (so `turnEnded` will never arrive to close the run).
+   */
+  private finishIfSessionIdle(
+    live: LiveRun,
+    sessionId: string,
+    status: 'timed_out' | 'cancelled',
+  ): void {
+    if (this.runs.get(live.run.id) !== live) return
+    const exists = this.deps.sessions.has(sessionId)
+    const summary = exists ? this.deps.sessions.summary(sessionId) : null
+    const idleOrGone =
+      !exists ||
+      (summary !== null &&
+        summary.status !== 'running' &&
+        summary.status !== 'starting' &&
+        summary.status !== 'awaiting_permission')
+    if (idleOrGone) {
+      this.finish(live, status, {})
+    }
   }
 
   private liveOfSession(sessionId: string): LiveRun | null {

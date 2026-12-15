@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { BubbleChatIcon, Copy01Icon, StopIcon } from '@hugeicons/core-free-icons'
+import { BubbleChatIcon, Copy01Icon, FolderOpenIcon, StopIcon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { Trans, useTranslation } from 'react-i18next'
 import type { SessionSummary } from '@shared/agent-host'
@@ -11,13 +11,17 @@ import {
 import type { SessionView } from '@shared/thread'
 import { emitAppEvent } from '@renderer/app/events'
 import { Button } from '@renderer/components/ui/button'
+import { toast } from '@renderer/components/ui/toast'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
 import { CopyWorkSessionDialog } from '@renderer/features/bots/copy-work-session-dialog'
 import { openBotChat } from '@renderer/features/bots/open-bot-chat'
 import { botWorkExecutionLevel, findBotWorkRequest } from '@renderer/lib/bot-ui-state'
 import { basename } from '@renderer/lib/format'
 import { errorMessage, host } from '@renderer/lib/host'
+import { cn } from '@renderer/lib/utils'
 import { useBotsStore } from '@renderer/stores/bots'
+import { findProjectForSession, useProjectsStore } from '@renderer/stores/projects'
 import { sessionTitle } from '@renderer/stores/sessions'
 import { addDraftQuote, quoteToken } from './composer/draft-quotes'
 import { botDraftId, flushDraft, readDraft, writeDraft } from './composer/drafts'
@@ -40,7 +44,11 @@ export function BotWorkBar({
   const botRef = summary.bot
   const knownBot = useBotsStore((s) => (botRef ? s.byId[botRef.botId] : undefined))
   const request = useBotsStore((s) => findBotWorkRequest(s.requestsById, summary))
+  const canShowInProject = useProjectsStore((s) =>
+    Boolean(!summary.scratch && findProjectForSession(s.projects, summary)),
+  )
   const [stopping, setStopping] = useState(false)
+  const [promoting, setPromoting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [copyOpen, setCopyOpen] = useState(false)
 
@@ -61,17 +69,19 @@ export function BotWorkBar({
   const model = modelValue
     ? (shownChoice(modelOption?.choices ?? [], modelValue)?.name ?? modelValue)
     : t('work.notReported')
-  const level = botWorkExecutionLevel(summary.agentId, request, session?.config)
   const modeOption = session?.config.find((option) => option.category === 'mode')
   const mode =
     typeof modeOption?.value === 'string' && modeOption.value
       ? (modeOption.choices?.find((choice) => choice.value === modeOption.value)?.name ??
         modeOption.value)
       : null
-  // Full grants have no scope gate, so the session may still run in a narrower native mode.
+  const executionLevel =
+    !request?.level && request?.permissionMode === 'full-access'
+      ? 'full'
+      : botWorkExecutionLevel(summary.agentId, request, session?.config)
   const permission =
-    level && (level !== 'full' || !mode)
-      ? t(`grants.levels.${level}`)
+    executionLevel && (executionLevel !== 'full' || !mode)
+      ? t(`grants.levels.${executionLevel}`)
       : (mode ?? t('work.notReported'))
 
   const stop = async () => {
@@ -83,6 +93,22 @@ export function BotWorkBar({
       setError(errorMessage(e))
     } finally {
       setStopping(false)
+    }
+  }
+
+  const showInProject = async () => {
+    setPromoting(true)
+    setError(null)
+    try {
+      await host('sessions.setBotWorkVisibility', {
+        sessionId: summary.id,
+        visibility: 'project',
+      })
+      toast(t('work.movedToProject'))
+    } catch (e) {
+      setError(errorMessage(e))
+    } finally {
+      setPromoting(false)
     }
   }
 
@@ -116,84 +142,116 @@ export function BotWorkBar({
         className="ks-bar flex-wrap rounded-[11px] border border-(--border-subtle) shadow-none"
         data-running={running ? '' : undefined}
       >
-        <div className="flex min-w-0 flex-[1_1_18rem] items-start gap-2.5">
-          <BotAvatar
-            avatar={avatar}
-            name={botName}
-            botId={botId ?? undefined}
-            size={20}
-            className="shrink-0 rounded-[5px]"
+        <BotAvatar
+          avatar={avatar}
+          name={botName}
+          botId={botId ?? undefined}
+          size={20}
+          className="shrink-0 rounded-[5px]"
+        />
+        <p className="min-w-0 flex-1 truncate" title={t('work.barWatchOnlyHint', { bot: botName })}>
+          <Trans
+            t={t}
+            i18nKey={running ? 'work.barRunning' : 'work.barRan'}
+            values={{ bot: botName }}
+            components={{
+              b: <b />,
+              span: <span className="text-tertiary" />,
+            }}
           />
-          <div className="min-w-0 flex-1">
-            <p className="break-words" title={t('work.barWatchOnlyHint', { bot: botName })}>
-              <Trans
-                t={t}
-                i18nKey={running ? 'work.barRunning' : 'work.barRan'}
-                values={{ bot: botName }}
-                components={{
-                  b: <b />,
-                  span: <span className="text-tertiary" />,
-                }}
-              />
-            </p>
-            <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-secondary">
-              <span className="min-w-0 break-all" title={modelValue ?? undefined}>
-                {t('work.model', { model })}
-              </span>
-              <span
-                className="break-words"
-                title={mode ? t('work.agentMode', { mode }) : undefined}
-              >
-                {t('work.executionPermission', { permission })}
-              </span>
-            </div>
-          </div>
-        </div>
-        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-          {running && (
-            <Button
-              variant="destructive-tint"
-              className="ks-btn ks-btn--stop"
-              disabled={stopping}
-              onClick={() => void stop()}
-            >
-              {stopping ? (
-                <TurnDots phase="working" className="size-3.5" />
-              ) : (
-                <HugeiconsIcon
-                  icon={StopIcon}
-                  strokeWidth={1.9}
-                  aria-hidden
-                  data-icon="inline-start"
-                  className="size-3.5"
+        </p>
+        <span className="min-w-0 break-all text-xs text-secondary" title={modelValue ?? undefined}>
+          {t('work.model', { model })}
+        </span>
+        {executionLevel ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <span
+                  className={cn(
+                    'inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap',
+                    executionLevel === 'full'
+                      ? 'border-(--tone-red-edge) bg-(--danger-tint) text-danger'
+                      : 'border-(--border-subtle) bg-(--bg-subtle) text-secondary',
+                  )}
+                  data-level={executionLevel}
                 />
-              )}
-              {t('work.stop')}
-            </Button>
-          )}
-          {botId && (
-            <Button variant="outline" className="ks-btn" onClick={tellBot}>
+              }
+            >
+              {t(running ? 'work.barLevel' : 'work.barLevelPast', {
+                level: permission,
+              })}
+            </TooltipTrigger>
+            <TooltipContent side="top" className="max-w-xs">
+              {t('work.barWatchOnlyHint', { bot: botName })}
+              {mode && <div>{t('work.agentMode', { mode })}</div>}
+            </TooltipContent>
+          </Tooltip>
+        ) : (
+          <span className="text-xs text-secondary">
+            {t('work.executionPermission', { permission })}
+          </span>
+        )}
+        {running && (
+          <Button
+            variant="destructive-tint"
+            className="ks-btn ks-btn--stop"
+            disabled={stopping}
+            onClick={() => void stop()}
+          >
+            {stopping ? (
+              <TurnDots phase="working" className="size-3.5" />
+            ) : (
               <HugeiconsIcon
-                icon={BubbleChatIcon}
+                icon={StopIcon}
                 strokeWidth={1.9}
                 aria-hidden
                 data-icon="inline-start"
                 className="size-3.5"
               />
-              {t('work.tellBot', { bot: botName })}
-            </Button>
-          )}
-          <Button variant="outline" className="ks-btn" onClick={() => setCopyOpen(true)}>
+            )}
+            {t('work.stop')}
+          </Button>
+        )}
+        {canShowInProject && (
+          <Button
+            variant="outline"
+            className="ks-btn"
+            disabled={promoting}
+            onClick={() => void showInProject()}
+          >
             <HugeiconsIcon
-              icon={Copy01Icon}
+              icon={FolderOpenIcon}
               strokeWidth={1.9}
               aria-hidden
               data-icon="inline-start"
               className="size-3.5"
             />
-            {t('work.copyAsMySession')}
+            {t('work.showInProject')}
           </Button>
-        </div>
+        )}
+        {botId && (
+          <Button variant="outline" className="ks-btn" onClick={tellBot}>
+            <HugeiconsIcon
+              icon={BubbleChatIcon}
+              strokeWidth={1.9}
+              aria-hidden
+              data-icon="inline-start"
+              className="size-3.5"
+            />
+            {t('work.tellBot', { bot: botName })}
+          </Button>
+        )}
+        <Button variant="outline" className="ks-btn" onClick={() => setCopyOpen(true)}>
+          <HugeiconsIcon
+            icon={Copy01Icon}
+            strokeWidth={1.9}
+            aria-hidden
+            data-icon="inline-start"
+            className="size-3.5"
+          />
+          {t('work.copyAsMySession')}
+        </Button>
       </div>
       {error && (
         <p role="alert" className="animate-in truncate px-2 pt-1 text-xs text-danger fade-in">

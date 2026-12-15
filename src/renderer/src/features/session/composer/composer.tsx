@@ -3,11 +3,12 @@ import { Cancel01Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { AnimatePresence } from 'motion/react'
 import { useTranslation } from 'react-i18next'
+import { useShallow } from 'zustand/react/shallow'
 import { harnessOf, isFullAccessMode } from '@shared/agents'
 import {
-  checkHarnessProviderCompatibility,
   isProviderUnreachable,
-  supportsModelProviders,
+  resolveProviderRoute,
+  routeUpstreamProtocol,
   type PendingProviderSwitch,
   type ProviderDownNoticeState,
 } from '@shared/agent-providers'
@@ -21,18 +22,20 @@ import {
 } from '@shared/bots'
 import { formatBotHandoffResources, stripLeadingBotMention } from '@shared/mention-menu'
 import { botModeAllowedByCeiling } from '@shared/permission-modes'
+import { isGeminiUntrustedFolderError } from '@shared/project-config-consent'
 import { cacheExpiry, knownExpiry, shouldShowCacheDropNotice } from '@shared/prompt-cache'
 import { DEFAULT_SETTINGS } from '@shared/settings'
+import type { SwarmMemberInfo } from '@shared/swarm'
 import {
   QUEUED_COMMENTS_TEXT,
   type AgentId,
-  type ConfigOption,
   type QueuedPrompt,
   type SessionProviderView,
   type SessionView,
   type UserContent,
 } from '@shared/thread'
 import { ChatComposer } from '@renderer/components/affect/chat-composer'
+import { ThemeRegionBackground } from '@renderer/components/theme-region-background'
 import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { useCachePhase } from '@renderer/features/prompt-cache/cache-phase'
@@ -54,30 +57,33 @@ import {
   updatePendingSwitch,
   useAgentSwitchStore,
 } from '@renderer/stores/agent-switch'
-import { agentsOn, useAgentsStore, usePlanReadings } from '@renderer/stores/agents'
+import { agentsOn, usableAgents, useAgentsStore, usePlanReadings } from '@renderer/stores/agents'
 import { useHostsStore } from '@renderer/stores/hosts'
 import { useProjectsStore } from '@renderer/stores/projects'
 import { hostOfSession, sessionTitle, useSessionsStore } from '@renderer/stores/sessions'
 import { taskFrom, useTasksStore } from '@renderer/stores/tasks'
 import { useSuggestionsStore } from '@renderer/stores/workflow-suggestions'
 import { AgentMarkHost } from '@renderer/components/agents/agent-mark-host'
-import { AgentMenu } from '@renderer/features/session/new-session/agent-menu'
+import {
+  AgentModelPicker,
+  type ProviderModelSelection,
+  type UnifiedModelPick,
+} from '@renderer/features/agents/agent-model-picker'
 import { readFirstOptions } from '@renderer/features/session/new-session/prepared'
-import { startConfig } from '@renderer/features/session/new-session/start-options'
+import { menuAgents, startConfig } from '@renderer/features/session/new-session/start-options'
 import { runningWorkOf, workItems, type WorkItem } from '@renderer/features/sidebar/running-work'
 import { setPaneSelection, useArtifactsStore } from '@renderer/stores/artifacts'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { showSending, suppressSuggestion, useThreadsStore } from '@renderer/stores/threads'
-import {
-  artifactShown,
-  isBotBoardPanel,
-  openBotManage,
-  toggleSidePane,
-  useViewStore,
-} from '@renderer/stores/view'
-import { isSwarmBoardCommand } from '@renderer/features/swarm/swarm-model'
+import { artifactShown, isBotBoardPanel, openBotManage, useViewStore } from '@renderer/stores/view'
+import { isSwarmBoardCommand, resolveSwarmModelLabel } from '@renderer/features/swarm/swarm-model'
+import { SwarmWorkerModelControl } from '@renderer/features/swarm/swarm-worker-bar'
 import { useSwarmContext } from '@renderer/features/swarm/use-swarm'
-import { askSide, openSideChat, sideQuestionOf } from '@renderer/stores/side-chat'
+import { Glyph } from '@renderer/features/shell/glyph'
+import { useSessionView } from '../use-thread'
+import { WORKTREE_ICON } from '../worktree/worktree-icon'
+import { WorktreeTrayTag } from '../worktree/worktree-tag'
+import { askSide, openSideChat, sideOverride, sideQuestionOf } from '@renderer/stores/side-chat'
 import {
   commentsOf,
   keepComments,
@@ -91,6 +97,12 @@ import { TrayStyles } from './affect-styles'
 import { formatAttachedArtifactsPrompt } from './artifact-attachments'
 import { attachmentContent, attachmentsBlock, type AttachmentsBlock } from './attachments'
 import { formatBrowserAnnotationsPrompt } from './browser-annotations'
+import {
+  cancelTurnWithRestore,
+  markComposerSendQueued,
+  trackComposerSend,
+  untrackComposerSend,
+} from './cancel-restore'
 import { mentionResolver, NO_SURFACES, pluginRefs, surfaceRefs } from './chips'
 import { composerRunState } from './composer-state'
 import { CrossHostDelegateDialog } from './cross-host-delegate-dialog'
@@ -111,7 +123,13 @@ import { HistoryHeader } from './history-header'
 import { RewoundHeader } from './rewound-header'
 import { dialStops, type SelectOption } from './levels'
 import { shownChoice } from './model-list'
-import { ModelMenu, type ProviderModelSelection } from './model-menu'
+import {
+  buildRunningPendingProviderNotice,
+  decideProviderSelection,
+  resolveEffectiveProvider,
+  runningHandoffToastKeys,
+  type ProviderHandoffReason,
+} from '@shared/provider-switch-policy'
 import { nextChoice } from './modes'
 import { HeldStrip } from './held-strip'
 import { OutOfCreditStrip } from './out-of-credit-strip'
@@ -119,17 +137,18 @@ import { useAddMenu } from './add-menu'
 import { COMPOSER_EDITOR_SIZE } from './box-height'
 import { builtinCommands } from './builtin-commands'
 import { PromptBox } from './prompt-box'
-import { PromptStashControls } from './prompt-stash'
 import { usePromptStash } from './use-prompt-stash'
 import {
   CACHE_NOTICE_MIN_TOKENS,
   CacheDropNotice,
   CacheNotice,
+  GeminiFolderTrustNotice,
   ProviderDownNotice,
   ProviderSwitchNotice,
 } from './cache-notice'
 import { QueueButton, SendButton, StopButton } from './send-button'
 import { SessionPlace } from './session-place'
+import { useTrayFold } from './tray-fold'
 import { SwitchConfirm } from './switch-confirm'
 import { SwitchStrip } from './switch-strip'
 import { WorkflowEditStrip } from './workflow-edit-strip'
@@ -149,10 +168,6 @@ import { usePhoneWindow } from '@renderer/features/shell/narrow'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
 import { botByHandle, useBotsStore } from '@renderer/stores/bots'
 
-const valuesOf = (config: readonly ConfigOption[]): Record<string, string | boolean> =>
-  Object.fromEntries(config.map((o) => [o.id, o.value]))
-
-/** How soon a session's composers ask its host again to attach it as the user types. */
 const ATTACH_AGAIN_MS = 60_000
 const attachAsked = new Map<string, number>()
 
@@ -179,19 +194,40 @@ export function Composer({
   session,
   agentName: ownName,
   mustSwitch = false,
+  swarmWorker,
   top,
 }: {
   session: SessionView
   agentName: string
   mustSwitch?: boolean
+  /** Active Swarm worker metadata when composing direct messages to a Swarm sub-session. */
+  swarmWorker?: SwarmMemberInfo
   /** Rows in the tray above the input: the queue and who is operating. */
   top?: ReactNode
 }) {
   const { t, i18n } = useTranslation('composer')
   const { t: tSession } = useTranslation('session')
   const { t: tBots } = useTranslation('bots')
+  const trayRef = useTrayFold()
   const sessionId = session.id
   const isBotMain = session.origin === 'bot_main'
+  const isSwarmWorker = Boolean(swarmWorker)
+  const coordinatorConfig = useSessionView(swarmWorker?.coordinatorSessionId ?? '')?.config
+  const workerModel = useMemo(
+    () =>
+      swarmWorker
+        ? resolveSwarmModelLabel(coordinatorConfig, swarmWorker.model ?? session.subagent?.model)
+        : null,
+    [swarmWorker, coordinatorConfig, session.subagent?.model],
+  )
+  const workerModelLabel = workerModel
+    ? workerModel.detail
+      ? `${workerModel.name} · ${workerModel.detail}`
+      : workerModel.name
+    : null
+  const agentWorktree = useSessionsStore((s) =>
+    isSwarmWorker ? (s.byId[sessionId]?.agentWorktree ?? null) : null,
+  )
   const botsById = useBotsStore((s) => s.byId)
   // A task this conversation started still runs; what is said here goes to this agent alone.
   const taskRunning = useTasksStore((s) => taskFrom(s.summaries, sessionId)?.status === 'running')
@@ -223,17 +259,29 @@ export function Composer({
         : null,
     [pending, pendingEntry],
   )
-  const [choosingAgent, setChoosingAgent] = useState(false)
   const root = useRef<HTMLDivElement>(null)
-  // Switch agent opens the agent menu in the model menu's place. Closed back into the model menu,
-  // whose button went away with it, that button takes the focus, unless the user moved it away.
-  const closeAgentMenu = (reason?: string) => {
-    setChoosingAgent(false)
-    if (reason === 'outside-press' || reason === 'focus-out') return
-    requestAnimationFrame(() =>
-      root.current?.querySelector<HTMLElement>('.ui-mdpc__trigger')?.focus(),
-    )
-  }
+  const railAgents = useAgentsStore(
+    useShallow((s) => {
+      const { order, byId } = agentsOn(s, hostId)
+      const listed = menuAgents(usableAgents(order, byId), true)
+      const extra: typeof listed = []
+      if (!mustSwitch) {
+        const own = byId[session.agentId]
+        if (own && !listed.some((a) => a.id === own.id)) extra.push(own)
+      }
+      if (pending) {
+        const target = byId[pending.agentId]
+        if (
+          target &&
+          !listed.some((a) => a.id === target.id) &&
+          !extra.some((a) => a.id === target.id)
+        ) {
+          extra.push(target)
+        }
+      }
+      return extra.length > 0 ? [...extra, ...listed] : listed
+    }),
+  )
   const pendingAgent = pending?.agentId ?? null
   const pendingKnown = !!pendingEntry && !pendingEntry.provisional
   useEffect(() => {
@@ -251,49 +299,64 @@ export function Composer({
   )
   const readings = usePlanReadings()
   const limits = limitAgent ? newestLimits(readings, limitAgent) : undefined
-  const steering = !!agent?.capabilities.steering
+  const steering = isSwarmWorker
+    ? !!agent?.capabilities.steering && session.turnStartedAt !== null
+    : !!agent?.capabilities.steering
   const steerDefault = steering && runningSend === 'steer'
   // A phone has no keys to name.
   const phone = usePhoneWindow()
   const [modelMenuOpen, setModelMenuOpen] = useState(false)
   // The models the agent offers may have changed since the session started.
   useEffect(() => {
-    if (!modelMenuOpen) return
+    if (!modelMenuOpen || isSwarmWorker) return
     host('sessions.refreshModels', { sessionId }).catch((error: unknown) =>
       console.warn(`Could not read the agent's models again: ${errorMessage(error)}`),
     )
-  }, [modelMenuOpen, sessionId])
+  }, [modelMenuOpen, isSwarmWorker, sessionId])
   const [configError, setConfigError] = useState<string | null>(null)
-  const { providers: hostProviders, config: agentProviderConfig } = useAgentProviderConfig(
-    hostId,
-    session.agentId,
-  )
+  const [geminiTrustPrompt, setGeminiTrustPrompt] = useState<{
+    optionId: string
+    value: string | boolean
+  } | null>(null)
+  const [trustingGeminiFolder, setTrustingGeminiFolder] = useState(false)
+  const { providers: hostProviders } = useAgentProviderConfig(hostId, session.agentId)
   const hasTurns = useThreadsStore((s) => (s.replicas[sessionId]?.state?.order.length ?? 0) > 0)
   const [providerSessionKey, setProviderSessionKey] = useState(sessionId)
   const [providerSwitch, setProviderSwitch] = useState<PendingProviderSwitch | null>(null)
+  const [optimisticProvider, setOptimisticProvider] = useState<
+    SessionProviderView | null | undefined
+  >(undefined)
+  const [dismissedPendingNoticeKey, setDismissedPendingNoticeKey] = useState<string | null>(null)
   const [providerDown, setProviderDown] = useState<ProviderDownNoticeState | null>(null)
   const [downDismissedKey, setDownDismissedKey] = useState<string | null>(null)
   const [retryingDown, setRetryingDown] = useState(false)
+  const providerReqSeq = useRef(0)
+  useEffect(() => {
+    // 切换会话时递增请求序号，使旧会话在途的服务商切换回包自然失效。
+    providerReqSeq.current += 1
+  }, [sessionId])
   if (providerSessionKey !== sessionId) {
     setProviderSessionKey(sessionId)
     setProviderSwitch(null)
+    setOptimisticProvider(undefined)
+    setDismissedPendingNoticeKey(null)
     setProviderDown(null)
     setDownDismissedKey(null)
+    setConfigError(null)
+    setGeminiTrustPrompt(null)
+    setTrustingGeminiFolder(false)
   }
-  const hasBoundProviders =
-    supportsModelProviders(harnessOf(session.agentId)) &&
-    agentProviderConfig.bindings.some((b) => hostProviders.some((p) => p.id === b.providerId))
   const providerNameOf = (providerId: string): string =>
     hostProviders.find((p) => p.id === providerId)?.name ?? providerId
-  const effectiveProvider: SessionProviderView | null = providerSwitch
-    ? providerSwitch.target.kind === 'provider'
-      ? {
-          providerId: providerSwitch.target.providerId,
-          protocol: providerSwitch.target.protocol,
-          model: providerSwitch.targetModel,
-        }
-      : null
-    : (session.provider ?? null)
+  const providerModelNameOf = (providerId: string, modelId: string): string =>
+    hostProviders.find((p) => p.id === providerId)?.models.find((m) => m.id === modelId)?.name ??
+    modelId
+  const effectiveProvider: SessionProviderView | null = resolveEffectiveProvider({
+    optimistic: optimisticProvider,
+    pendingProvider: session.pendingProvider,
+    localSwitch: providerSwitch,
+    sessionProvider: session.provider,
+  })
   const outOfCredit = useOutOfCredit(sessionId)
   const rejected = useThreadsStore((s) => endedOnRejection(s.replicas[sessionId]?.state))
   const asked = useThreadsStore((s) => awaitsAnswer(s.replicas[sessionId]?.state))
@@ -315,6 +378,7 @@ export function Composer({
     activeRunning,
     awaiting,
     idle,
+    canSwitchAgent,
     escapeCancels,
     showStopWhenEmpty,
   } = composerRunState({
@@ -322,6 +386,10 @@ export function Composer({
     waitingBackground: session.waitingBackground,
     heldOutside,
   })
+  const workerCanCancel =
+    !isSwarmWorker || Boolean(session.subagent?.canCancel || session.turnStartedAt !== null)
+  const effectiveEscapeCancels = escapeCancels && workerCanCancel
+  const effectiveShowStopWhenEmpty = showStopWhenEmpty && workerCanCancel
   const folder = useSessionFolder(sessionId) ?? session.projectPath
   const isScratch = useSessionsStore((s) => !!s.byId[sessionId]?.scratch)
   const box = usePromptBox({
@@ -413,7 +481,14 @@ export function Composer({
   const can = (holds: boolean, blocked: AttachmentsBlock | null) => ({
     canDelegateSend:
       activeDelegate !== null && !starting && !heldOutside && !delegating && holds && !blocked,
-    canSend: idle && holds && !blocked && (!mustSwitch || pending !== null),
+    // 在 auth_required / failed 停滞态下仍禁止直接向失效智能体发送消息，但已暂存换智能体或跨服务商交接时放行发送。
+    canSend:
+      (idle
+        ? !mustSwitch || pending !== null
+        : canSwitchAgent &&
+          (pending !== null || (!mustSwitch && providerSwitch?.mode === 'handoff'))) &&
+      holds &&
+      !blocked,
     // During an active turn the primary shortcut queues or steers by setting; while idle-waiting
     // on background work, follow-ups go straight into the session via `sessions.queue`.
     canQueue:
@@ -432,7 +507,7 @@ export function Composer({
   const blockedBy = useBoxText(box, (text) => attachmentsBlock(attachments, text)?.message ?? null)
   const blocked = blockedBy === null ? null : attachmentsBlock(attachments, box.source.text)
   const leadingBotHandle = useBoxText(box, (text) =>
-    isBotMain ? null : (parseLeadingBotMention(text)?.handle ?? null),
+    isBotMain || isSwarmWorker ? null : (parseLeadingBotMention(text)?.handle ?? null),
   )
   const mentionedBot = useMemo(
     () => (!activeDelegate && leadingBotHandle ? botByHandle(botsById, leadingBotHandle) : null),
@@ -447,6 +522,7 @@ export function Composer({
     if (
       began &&
       status === 'closed' &&
+      !isSwarmWorker &&
       !heldOutside &&
       !pending &&
       !mustSwitch &&
@@ -454,7 +530,16 @@ export function Composer({
     ) {
       attachWhileTyping(sessionId)
     }
-  }, [holdsMessage, status, heldOutside, pending, mustSwitch, activeDelegate, sessionId])
+  }, [
+    holdsMessage,
+    status,
+    isSwarmWorker,
+    heldOutside,
+    pending,
+    mustSwitch,
+    activeDelegate,
+    sessionId,
+  ])
   // The message as a key comes, from the editor itself, which a render may not have caught up with.
   const live = () => {
     const text = box.editor.current?.text() ?? box.source.text
@@ -474,21 +559,23 @@ export function Composer({
   const secondaryKey = sendKey === 'enter' ? 'Mod+Enter' : 'Mod+Shift+Enter'
   const queueKey = steerDefault ? secondaryKey : primaryKey
   const steerKey = steerDefault ? primaryKey : secondaryKey
-  // `/btw` and Swarm side panels only exist where SidePanelArea is mounted (not Bot chats).
+  // `/btw` side chat only exists where SidePanelArea is mounted (not Bot chats), while Swarm
+  // mounts in both SidePanelArea and BotWorkbench's Swarm drawer.
   const sidePanelAvailable = useViewStore(
     (s) => !isBotMain && s.main.kind !== 'bot' && !isBotBoardPanel(s, sessionId),
   )
+  const swarmPaneAvailable = sidePanelAvailable || isBotMain
   const sideOn = sidePanelAvailable && session.sideChat !== undefined
   const swarm = useSwarmContext(sessionId)
   const isSwarmBoardDraft = useBoxText(box, isSwarmBoardCommand)
   const builtin = useMemo(
-    () => builtinCommands(sideOn, t, { hasSwarm: sidePanelAvailable && swarm.hasSwarm }),
-    [sideOn, t, sidePanelAvailable, swarm.hasSwarm],
+    () => builtinCommands(sideOn, t, { hasSwarm: swarmPaneAvailable && swarm.hasSwarm }),
+    [sideOn, t, swarmPaneAvailable, swarm.hasSwarm],
   )
   const commands = useSlashCommands(hostId, builtin, session.commands)
-  // 本地拦截精确输入的 `/swarm board`：直接打开右侧 Swarm 面板并清空输入框，绝不调用 sessions.send 发给模型。
+  // Intercept `/swarm board` locally to open the Swarm pane without sending it to the model.
   const openSwarmBoardLocally = (): boolean => {
-    if (!sidePanelAvailable) return false
+    if (!swarmPaneAvailable) return false
     const raw = box.editor.current?.text() ?? box.source.text
     if (!isSwarmBoardCommand(raw)) return false
     if (!swarm.hasSwarm) {
@@ -496,7 +583,7 @@ export function Composer({
       return true
     }
     box.take()
-    toggleSidePane(sessionId, 'swarm', true)
+    swarm.openSwarmPane()
     toast(t('slash.swarmBoardOpened'), undefined, { tone: 'info' })
     return true
   }
@@ -512,7 +599,21 @@ export function Composer({
     const taken = box.take()
     openSideChat(sessionId)
     if (question !== '') {
-      askSide(sessionId, question, null).catch((reason: unknown) => box.restore(taken)(reason))
+      const override = sideOverride(sessionId)
+      const askOverrides = {
+        ...(override.model ? { model: override.model } : {}),
+        ...(override.effort ? { effort: override.effort } : {}),
+        ...(override.fast !== null ? { fast: override.fast } : {}),
+      }
+      askSide(
+        sessionId,
+        question,
+        null,
+        override.agentId ?? undefined,
+        undefined,
+        undefined,
+        Object.keys(askOverrides).length > 0 ? askOverrides : undefined,
+      ).catch((reason: unknown) => box.restore(taken)(reason))
     }
     return true
   }
@@ -554,10 +655,6 @@ export function Composer({
     const turn = s.byId[sessionId]?.lastTurn
     return turn?.reason === 'limit' ? turn.continuesAt : undefined
   })
-  const switches = config.filter((o) => o.type === 'boolean')
-  const modelSelects = config.filter(
-    (o): o is SelectOption => o.category === 'model_config' && isSelect(o),
-  )
   const others = config.filter(
     (o): o is SelectOption =>
       isSelect(o) && o !== mode && o !== model && o !== effort && o.category !== 'model_config',
@@ -565,19 +662,60 @@ export function Composer({
   const leftOthers = others.filter((o) => o.category === 'other')
   const rightOthers = others.filter((o) => o.category !== 'other')
 
+  const setLiveOption: Select = (optionId, value) => {
+    setConfigError(null)
+    setGeminiTrustPrompt(null)
+    return host('sessions.setConfigOption', { sessionId, optionId, value }).then(
+      () => true,
+      (e: unknown) => {
+        const message = errorMessage(e)
+        if (harnessOf(session.agentId) === 'gemini' && isGeminiUntrustedFolderError(message)) {
+          setGeminiTrustPrompt({ optionId, value })
+          return false
+        }
+        setConfigError(message)
+        return false
+      },
+    )
+  }
+
+  const handleTrustGeminiFolder = async (): Promise<void> => {
+    const prompt = geminiTrustPrompt
+    if (!prompt || trustingGeminiFolder) return
+    setTrustingGeminiFolder(true)
+    setConfigError(null)
+    const targetModeName =
+      mode?.choices.find((choice) => choice.value === String(prompt.value))?.name ??
+      String(prompt.value)
+    try {
+      const result = await host('sessions.trustGeminiFolder', {
+        sessionId,
+        optionId: prompt.optionId,
+        value: prompt.value,
+      })
+      setGeminiTrustPrompt(null)
+      if (result.pending) {
+        toast(t('geminiTrust.trustedPending'))
+      } else if (result.modeApplied) {
+        toast(t('geminiTrust.trustedSwitched', { mode: targetModeName }))
+      } else {
+        toast(t('geminiTrust.trusted'))
+      }
+    } catch (e: unknown) {
+      setGeminiTrustPrompt(null)
+      setConfigError(errorMessage(e))
+    } finally {
+      setTrustingGeminiFolder(false)
+    }
+  }
+
   const set: Select = (optionId, value) => {
     setConfigError(null)
     if (pending) {
       updatePendingSwitch(sessionId, { values: { ...pending.values, [optionId]: value } })
       return Promise.resolve(true)
     }
-    return host('sessions.setConfigOption', { sessionId, optionId, value }).then(
-      () => true,
-      (e: unknown) => {
-        setConfigError(errorMessage(e))
-        return false
-      },
-    )
+    return setLiveOption(optionId, value)
   }
   const ownBot = isBotMain && session.bot ? botsById[session.bot.botId] : undefined
   const botName = isBotMain ? (ownBot?.name ?? session.bot?.botName ?? '') : ''
@@ -662,7 +800,7 @@ export function Composer({
   // carrying any workspace file/folder references, browser annotations, and artifacts attached to
   // the same message.
   const handoffToBot = (): boolean => {
-    if (isBotMain) return false
+    if (isBotMain || isSwarmWorker) return false
     const raw = box.editor.current?.text() ?? box.source.text
     const parsed = parseLeadingBotMention(serializeComposerQuotes(raw, draftQuotes(sessionId)))
     if (!parsed) return false
@@ -704,6 +842,21 @@ export function Composer({
     return true
   }
 
+  const turnBusy = activeRunning || waitingBackground
+  const hasPendingModelSwitch = Boolean(
+    model?.pending || session.pendingProvider || optimisticProvider !== undefined,
+  )
+  const effectiveSteerDefault = steerDefault && !hasPendingModelSwitch
+
+  const showBlockedHandoffToast = (reason: ProviderHandoffReason, targetLabel: string): void => {
+    const keys = runningHandoffToastKeys(reason)
+    toast(t(keys.titleKey), undefined, {
+      tone: 'warning',
+      description: t(keys.bodyKey, { target: targetLabel }),
+      duration: 6000,
+    })
+  }
+
   // Both go through the host's queue, which sends at once when the session is free; a message
   // with a selected delegation recipient spawns a child session directly; a message that hands the
   // session to another agent goes as that agent's first turn.
@@ -716,9 +869,21 @@ export function Composer({
     if (askBeside()) return
     if (handoffToBot()) return
     if (pending && now.canSend) handOver()
-    else if (providerSwitch?.mode === 'handoff' && now.canSend) providerHandoffNow()
-    else if (now.canSend || now.canQueue) {
-      queue(now.canQueue && !waitingBackground && steerDefault, now.canSend || waitingBackground)
+    else if (providerSwitch?.mode === 'handoff') {
+      if (now.canSend) {
+        providerHandoffNow()
+      } else {
+        // 空闲态暂存的交接若在发送瞬间遇到会话进入运行中，明确提示拦截而非静默排进旧会话。
+        const targetLabel = providerSwitch.targetModel
+          ? `${providerSwitch.targetProviderName} · ${providerSwitch.targetModel}`
+          : providerSwitch.targetProviderName
+        showBlockedHandoffToast(providerSwitch.reason ?? 'official-boundary', targetLabel)
+      }
+    } else if (now.canSend || now.canQueue) {
+      queue(
+        now.canQueue && !waitingBackground && effectiveSteerDefault,
+        now.canSend || waitingBackground,
+      )
     }
   }
   const blockedEnter = useBlockedEnter({
@@ -794,6 +959,7 @@ export function Composer({
     const now = useAgentSwitchStore.getState().pending[sessionId]
     if (!now) return
     const { taken, sent, content, commentIds } = takeContent()
+    const trackedId = trackComposerSend(sessionId, { taken, content, hostId })
     useSuggestionsStore.getState().stopEditing(sessionId)
     const releaseSuggestion = suppressSuggestion(sessionId)
     const options = Object.keys(now.values).length > 0 ? { options: now.values } : {}
@@ -814,6 +980,7 @@ export function Composer({
         removeComments(sessionId, commentIds)
       })
       .catch((reason: unknown) => {
+        untrackComposerSend(sessionId, trackedId)
         releaseSuggestion(true)
         if (sent) setPaneSelection(sent)
         captureProviderDownError(reason)
@@ -842,6 +1009,7 @@ export function Composer({
   const providerHandoffNow = () => {
     if (!providerSwitch || providerSwitch.mode !== 'handoff') return
     const { taken, sent, content, commentIds } = takeContent()
+    const trackedId = trackComposerSend(sessionId, { taken, content, hostId })
     useSuggestionsStore.getState().stopEditing(sessionId)
     const releaseSuggestion = suppressSuggestion(sessionId)
     const language = i18n.language || undefined
@@ -872,6 +1040,7 @@ export function Composer({
         removeComments(sessionId, commentIds)
       })
       .catch((reason: unknown) => {
+        untrackComposerSend(sessionId, trackedId)
         releaseSuggestion(true)
         if (sent) setPaneSelection(sent)
         captureProviderDownError(reason)
@@ -888,10 +1057,10 @@ export function Composer({
       (() => {
         if (!currentView) return 'anthropic' as const
         const rec = hostProviders.find((p) => p.id === currentView.providerId)
-        const compat = rec
-          ? checkHarnessProviderCompatibility(harnessOf(session.agentId), rec.endpoints)
+        const protocol = rec
+          ? routeUpstreamProtocol(resolveProviderRoute(harnessOf(session.agentId), rec))
           : null
-        return compat && compat.compatible ? compat.protocol : ('anthropic' as const)
+        return protocol ?? ('anthropic' as const)
       })()
     const previousTarget = currentView
       ? ({
@@ -923,9 +1092,54 @@ export function Composer({
         ? agent.account.label
         : t('providers.officialGroup')
     const targetProviderName = selection.provider ? selection.provider.name : officialLabel
+    const targetLabel = selection.modelName
+      ? `${targetProviderName} · ${selection.modelName}`
+      : targetProviderName
 
-    if (selection.mode.kind === 'in-place') {
+    const decision = decideProviderSelection({
+      turnBusy,
+      sessionProvider: currentView,
+      nextProvider: nextView,
+      mode: selection.mode,
+    })
+
+    if (decision.action === 'block-handoff') {
+      showBlockedHandoffToast(decision.reason, targetLabel)
+      return
+    }
+
+    if (decision.action === 'cancel-pending' || decision.action === 'queue-provider') {
+      const reqSeq = ++providerReqSeq.current
+      const sameProtocol = decision.action === 'queue-provider' ? decision.sameProtocol : false
       setProviderSwitch(null)
+      setDismissedPendingNoticeKey(null)
+      setOptimisticProvider(nextView)
+      void host('sessions.setProvider', {
+        sessionId,
+        provider: nextView,
+        sameProtocol,
+      })
+        .then(() => {
+          if (nextView === null && model && selection.modelId) {
+            return set(model.id, selection.modelId)
+          }
+          return true
+        })
+        .catch((e: unknown) => {
+          const msg = errorMessage(e)
+          setConfigError(msg)
+          toast(msg, undefined, { tone: 'warning', duration: 6000 })
+        })
+        .finally(() => {
+          if (providerReqSeq.current === reqSeq) setOptimisticProvider(undefined)
+        })
+      return
+    }
+
+    if (decision.action === 'apply-in-place') {
+      const reqSeq = ++providerReqSeq.current
+      setProviderSwitch(null)
+      setOptimisticProvider(nextView)
       void host('sessions.setProvider', {
         sessionId,
         provider: nextView,
@@ -938,10 +1152,14 @@ export function Composer({
           return true
         })
         .catch((e: unknown) => setConfigError(errorMessage(e)))
+        .finally(() => {
+          if (providerReqSeq.current === reqSeq) setOptimisticProvider(undefined)
+        })
       return
     }
 
-    if (selection.mode.kind === 'same-protocol') {
+    if (decision.action === 'apply-same-protocol') {
+      const reqSeq = ++providerReqSeq.current
       const nextNotice: PendingProviderSwitch = {
         target,
         targetProviderName,
@@ -951,14 +1169,25 @@ export function Composer({
         previousModelValue,
       }
       setProviderSwitch(nextNotice)
+      setOptimisticProvider(nextView)
       void host('sessions.setProvider', {
         sessionId,
         provider: nextView,
         sameProtocol: true,
-      }).catch((e: unknown) => {
-        setProviderSwitch(null)
-        setConfigError(errorMessage(e))
       })
+        .then(() => {
+          if (nextView === null && model && selection.modelId) {
+            return set(model.id, selection.modelId)
+          }
+          return true
+        })
+        .catch((e: unknown) => {
+          if (providerReqSeq.current === reqSeq) setProviderSwitch(null)
+          setConfigError(errorMessage(e))
+        })
+        .finally(() => {
+          if (providerReqSeq.current === reqSeq) setOptimisticProvider(undefined)
+        })
       return
     }
 
@@ -967,13 +1196,36 @@ export function Composer({
       targetProviderName,
       targetModel: nextView ? nextView.model : selection.modelName,
       mode: 'handoff',
-      reason: selection.mode.reason,
+      reason: decision.reason,
       previousTarget,
       previousModelValue,
     })
   }
 
   const handleUndoProviderSwitch = (): void => {
+    if (session.pendingProvider) {
+      const reqSeq = ++providerReqSeq.current
+      const prevView = session.provider ?? null
+      setProviderSwitch(null)
+      setDismissedPendingNoticeKey(null)
+      setOptimisticProvider(prevView)
+      void host('sessions.setProvider', {
+        sessionId,
+        provider: prevView,
+        sameProtocol: false,
+      })
+        .then(() => {
+          if (prevView === null && model?.pending) {
+            return set(model.id, String(model.value))
+          }
+          return true
+        })
+        .catch((e: unknown) => setConfigError(errorMessage(e)))
+        .finally(() => {
+          if (providerReqSeq.current === reqSeq) setOptimisticProvider(undefined)
+        })
+      return
+    }
     const current = providerSwitch
     if (!current) return
     setProviderSwitch(null)
@@ -1025,21 +1277,84 @@ export function Composer({
       })
   }
 
-  // Picking a model of another agent makes it the pending one; the session's own agent undoes it.
-  const chooseAgent = (agentId: AgentId, modelValue: string | null) => {
-    setChoosingAgent(false)
+  // Picking a model of another agent queues a pending agent switch; picking the session's own agent undoes it.
+  const handlePickModel = ({
+    agentId: targetAgentId,
+    modelValue,
+    modelOptionId,
+    pendingOptions,
+  }: UnifiedModelPick) => {
     setDraftDelegateTarget(sessionId, null)
-    if (agentId === session.agentId && !mustSwitch) {
+    if (targetAgentId === session.agentId && !mustSwitch) {
       setPendingSwitch(sessionId, null)
+      for (const [optId, optVal] of Object.entries(pendingOptions)) {
+        const cur = session.config.find((o) => o.id === optId)
+        if (!cur || cur.value !== optVal) void setLiveOption(optId, optVal)
+      }
       const own = session.config.find((o) => o.category === 'model')
-      if (own && modelValue !== null && modelValue !== own.value) void set(own.id, modelValue)
+      if (own && modelValue !== null && modelValue !== own.value) {
+        void setLiveOption(own.id, modelValue)
+      }
       return
     }
-    const entry = optionsOn(useAgentOptionsStore.getState(), hostId)[agentId]
-    const modelId = entry?.config.find((o) => o.category === 'model')?.id
+    setProviderSwitch(null)
+    const entry = optionsOn(useAgentOptionsStore.getState(), hostId)[targetAgentId]
+    const modelId = modelOptionId ?? entry?.config.find((o) => o.category === 'model')?.id
+    const values: Record<string, string | boolean> = {
+      ...pendingOptions,
+      ...(modelId && modelValue !== null ? { [modelId]: modelValue } : {}),
+    }
     setPendingSwitch(sessionId, {
-      agentId,
-      values: modelId && modelValue !== null ? { [modelId]: modelValue } : {},
+      agentId: targetAgentId,
+      values,
+      summarize: pending?.summarize ?? false,
+    })
+  }
+
+  const handleUnifiedProvider = (
+    targetAgentId: AgentId,
+    selection: ProviderModelSelection,
+    pendingOptions: Record<string, string | boolean>,
+  ): void => {
+    setDraftDelegateTarget(sessionId, null)
+    if (targetAgentId === session.agentId && !mustSwitch) {
+      if (pending) {
+        setPendingSwitch(sessionId, null)
+        for (const [optId, optVal] of Object.entries(pendingOptions)) {
+          const cur = session.config.find((o) => o.id === optId)
+          if (!cur || cur.value !== optVal) void setLiveOption(optId, optVal)
+        }
+      }
+      handleSelectProvider(selection)
+      return
+    }
+    setProviderSwitch(null)
+    const nextView: SessionProviderView | null =
+      selection.provider && selection.protocol
+        ? {
+            providerId: selection.provider.id,
+            protocol: selection.protocol,
+            model: selection.modelId,
+          }
+        : null
+    const entry = optionsOn(useAgentOptionsStore.getState(), hostId)[targetAgentId]
+    const modelId = entry?.config.find((o) => o.category === 'model')?.id
+    if (pending && pending.agentId === targetAgentId) {
+      updatePendingSwitch(sessionId, {
+        provider: nextView,
+        ...(nextView === null && modelId
+          ? { values: { ...pending.values, [modelId]: selection.modelId } }
+          : {}),
+      })
+      return
+    }
+    setPendingSwitch(sessionId, {
+      agentId: targetAgentId,
+      values: {
+        ...pendingOptions,
+        ...(nextView === null && modelId ? { [modelId]: selection.modelId } : {}),
+      },
+      provider: nextView,
       summarize: pending?.summarize ?? false,
     })
   }
@@ -1047,6 +1362,12 @@ export function Composer({
   /** With `shown`, the session is free, so the message shows in the thread as it goes. */
   const queue = (steer: boolean, shown = false) => {
     const { taken, sent, content, commentIds, summary } = takeContent()
+    const trackedId = trackComposerSend(sessionId, {
+      taken,
+      content,
+      hostId,
+      queuedItemId: shown ? null : 'pending',
+    })
     useSuggestionsStore.getState().stopEditing(sessionId)
     const unshow = shown ? showSending(sessionId, content) : null
     const releaseSuggestion = shown ? null : suppressSuggestion(sessionId)
@@ -1058,20 +1379,23 @@ export function Composer({
       ...(language ? { language } : {}),
     })
       .then(({ itemId }) => {
+        markComposerSendQueued(sessionId, trackedId, itemId ?? null)
         removeComments(sessionId, commentIds)
         releaseSuggestion?.(false)
-        if (providerSwitch?.mode === 'same-protocol') setProviderSwitch(null)
+        // 仅在消息立即发送而非排队等待时清掉空闲同协议提示，避免运行中排队发送冲掉预约展示。
+        if (!itemId && providerSwitch?.mode === 'same-protocol') setProviderSwitch(null)
         setProviderDown(null)
         // It waits in the queue after all, which shows it there.
         if (itemId) unshow?.()
         // Once queued, a failed steer leaves the message in the queue, not lost.
         if (steer && itemId) {
-          host('sessions.steer', { sessionId, itemId }).catch((e: unknown) =>
-            setError(errorMessage(e)),
-          )
+          host('sessions.steer', { sessionId, itemId })
+            .then(() => markComposerSendQueued(sessionId, trackedId, null))
+            .catch((e: unknown) => setError(errorMessage(e)))
         }
       })
       .catch((reason: unknown) => {
+        untrackComposerSend(sessionId, trackedId)
         unshow?.({ restoreSuggestion: true })
         releaseSuggestion?.(true)
         if (sent) setPaneSelection(sent)
@@ -1081,7 +1405,14 @@ export function Composer({
   }
 
   const cancel = () => {
-    host('sessions.cancel', { sessionId }).catch((e: unknown) => setError(errorMessage(e)))
+    cancelTurnWithRestore({
+      sessionId,
+      hostId,
+      projectPath: folder,
+      sessionActive: activeRunning,
+      liveText: box.editor.current?.text() ?? box.source.text,
+      onError: (e) => setError(errorMessage(e)),
+    })
   }
 
   const sendQueuedNow = (item: QueuedPrompt) => {
@@ -1153,7 +1484,7 @@ export function Composer({
       useSuggestionsStore.getState().stopEditing(sessionId, editingSuggestion.card.id)
       return
     }
-    if (event.key === 'Escape' && escapeCancels) {
+    if (event.key === 'Escape' && effectiveEscapeCancels) {
       event.preventDefault()
       // A card waiting for the user takes Esc as its Deny, as its button shows, and the turn goes on;
       // with a message being written, Esc answers nothing, as Enter and the number keys do.
@@ -1180,31 +1511,35 @@ export function Composer({
       event.preventDefault()
       return
     }
-    const queuedTarget = resolveEmptyComposerQueueSend({
-      event,
-      sendKey,
-      runningSend,
-      mac: isMac,
-      status,
-      waitingBackground: session.waitingBackground,
-      queue: session.queue,
-      holdsMessage: now.holds || selection !== null,
-      disabled: box.disabled,
-      heldOutside,
-      mustSwitch,
-      pendingSwitch: pending !== null,
-      activeDelegate: activeDelegate !== null,
-      editingSuggestion: editingSuggestion !== null,
-      hasWaitingCard: waitingCard !== null,
-      popoverOpen:
-        state?.popoverOpen ||
-        box.artifactPickerOpen ||
-        box.delegatePickerOpen ||
-        choosingAgent ||
-        modelMenuOpen ||
-        crossHostOpen,
-      inFlightItemId: inFlightQueuedSend(sessionId),
-    })
+    const canSendQueuedWithKey = !isSwarmWorker || session.turnStartedAt !== null
+    const queuedTarget = canSendQueuedWithKey
+      ? resolveEmptyComposerQueueSend({
+          event,
+          sendKey,
+          runningSend,
+          mac: isMac,
+          status,
+          waitingBackground: session.waitingBackground,
+          queue: session.queue,
+          holdsMessage: now.holds || selection !== null,
+          disabled: box.disabled,
+          heldOutside,
+          mustSwitch,
+          pendingSwitch: pending !== null,
+          activeDelegate: activeDelegate !== null,
+          editingSuggestion: editingSuggestion !== null,
+          hasWaitingCard: waitingCard !== null,
+          popoverOpen:
+            state?.popoverOpen ||
+            box.artifactPickerOpen ||
+            box.delegatePickerOpen ||
+            box.remoteFolderPickerOpen ||
+            box.remoteFilePickerOpen ||
+            modelMenuOpen ||
+            crossHostOpen,
+          inFlightItemId: inFlightQueuedSend(sessionId),
+        })
+      : null
     if (queuedTarget) {
       event.preventDefault()
       sendQueuedNow(queuedTarget)
@@ -1231,7 +1566,14 @@ export function Composer({
     }
     if (activeRunning && steering && secondary) {
       event.preventDefault()
-      if (now.canQueue) queue(!steerDefault)
+      if (providerSwitch?.mode === 'handoff') {
+        const targetLabel = providerSwitch.targetModel
+          ? `${providerSwitch.targetProviderName} · ${providerSwitch.targetModel}`
+          : providerSwitch.targetProviderName
+        showBlockedHandoffToast(providerSwitch.reason ?? 'official-boundary', targetLabel)
+        return
+      }
+      if (now.canQueue) queue(!effectiveSteerDefault && !hasPendingModelSwitch)
       return
     }
     if (!primary && !secondary) return
@@ -1241,13 +1583,15 @@ export function Composer({
   }
 
   // The idle line, which the agent's guess at the next message takes the place of.
-  const idleLine = !isBotMain
-    ? t('prompt.placeholder.ask')
-    : ownBot && botChat && !isBotDefaultChat(ownBot, botChat)
-      ? tBots(botChat.kind === 'channel' ? 'chats.placeholderChannel' : 'chats.placeholderIn', {
-          title: botChat.title || sessionTitle(session),
-        })
-      : tBots('page.placeholder', { name: botName })
+  const idleLine = swarmWorker
+    ? tSession('swarm.workerBar.placeholder', { name: swarmWorker.name })
+    : !isBotMain
+      ? t('prompt.placeholder.ask')
+      : ownBot && botChat && !isBotDefaultChat(ownBot, botChat)
+        ? tBots(botChat.kind === 'channel' ? 'chats.placeholderChannel' : 'chats.placeholderIn', {
+            title: botChat.title || sessionTitle(session),
+          })
+        : tBots('page.placeholder', { name: botName })
   const placeholder = starting
     ? t('prompt.placeholder.starting', { agent: agentName })
     : activeDelegate && delegateName
@@ -1275,10 +1619,10 @@ export function Composer({
                 : activeRunning
                   ? t(
                       steerDefault
-                        ? phone
+                        ? phone || !effectiveEscapeCancels
                           ? 'prompt.placeholder.runningSteerTouch'
                           : 'prompt.placeholder.runningSteer'
-                        : phone
+                        : phone || !effectiveEscapeCancels
                           ? 'prompt.placeholder.runningTouch'
                           : 'prompt.placeholder.runningQueue',
                     )
@@ -1287,7 +1631,9 @@ export function Composer({
                     : idleLine
   // A phone has no Tab to take it with.
   const suggestion =
-    placeholder === idleLine && idle && !phone ? (session.suggestion ?? null) : null
+    !isSwarmWorker && placeholder === idleLine && idle && !phone
+      ? (session.suggestion ?? null)
+      : null
 
   const cache = cacheExpiry(session, agent?.account ?? null)
   const timed = cache?.expiresAt != null ? cache : null
@@ -1295,11 +1641,17 @@ export function Composer({
   // The cache write the notice was closed for, so it stays closed until the next one expires.
   const [noticeClosedFor, setNoticeClosedFor] = useState<number | null>(null)
   const [dropClosedFor, setDropClosedFor] = useState<string | null>(null)
+  const cacheExpiryNoticeEnabled = useSettingsStore(
+    (s) =>
+      s.settings.thread.promptCacheExpiryNotice ?? DEFAULT_SETTINGS.thread.promptCacheExpiryNotice,
+  )
   const cacheDropNoticeEnabled = useSettingsStore(
     (s) => s.settings.thread.promptCacheDropNotice ?? DEFAULT_SETTINGS.thread.promptCacheDropNotice,
   )
   const reread = session.usage?.used ?? 0
   const cacheNoticeShown =
+    !isSwarmWorker &&
+    cacheExpiryNoticeEnabled &&
     timed !== null &&
     cachePhase === 'expired' &&
     holdsMessage &&
@@ -1313,6 +1665,7 @@ export function Composer({
   const cacheDrop = session.cacheDrop ?? null
   const cacheDropKey = cacheDrop ? `${sessionId}:${cacheDrop.at}` : null
   const cacheDropNoticeShown =
+    !isSwarmWorker &&
     !activeDelegate &&
     shouldShowCacheDropNotice({
       enabled: cacheDropNoticeEnabled,
@@ -1350,19 +1703,33 @@ export function Composer({
         onClick={() => delegateNow()}
       />
     )
-  ) : showStopWhenEmpty && !holdsMessage ? (
+  ) : effectiveShowStopWhenEmpty && !holdsMessage ? (
     <StopButton onStop={cancel} />
   ) : activeRunning && canQueue ? (
     <QueueButton
-      steering={steering}
-      steerDefault={steerDefault}
+      steering={steering && !hasPendingModelSwitch}
+      steerDefault={effectiveSteerDefault}
       queueKey={queueKey}
       steerKey={steerKey}
       onQueue={() => {
+        if (providerSwitch?.mode === 'handoff') {
+          const targetLabel = providerSwitch.targetModel
+            ? `${providerSwitch.targetProviderName} · ${providerSwitch.targetModel}`
+            : providerSwitch.targetProviderName
+          showBlockedHandoffToast(providerSwitch.reason ?? 'official-boundary', targetLabel)
+          return
+        }
         if (!openSwarmBoardLocally()) queue(false)
       }}
       onSteer={() => {
-        if (!openSwarmBoardLocally()) queue(true)
+        if (providerSwitch?.mode === 'handoff') {
+          const targetLabel = providerSwitch.targetModel
+            ? `${providerSwitch.targetProviderName} · ${providerSwitch.targetModel}`
+            : providerSwitch.targetProviderName
+          showBlockedHandoffToast(providerSwitch.reason ?? 'official-boundary', targetLabel)
+          return
+        }
+        if (!openSwarmBoardLocally()) queue(!hasPendingModelSwitch)
       }}
     />
   ) : blocked && holdsMessage ? (
@@ -1418,15 +1785,45 @@ export function Composer({
       setRetryingDown(false)
     }
   }
-  const currentProviderLabel = session.provider
-    ? providerNameOf(session.provider.providerId)
-    : agent?.account && agent.account.kind !== 'none' && agent.account.label
+  const officialAccountLabel =
+    agent?.account && agent.account.kind !== 'none' && agent.account.label
       ? agent.account.label
       : t('providers.officialGroup')
+  const currentProviderLabel = session.provider
+    ? providerNameOf(session.provider.providerId)
+    : officialAccountLabel
+  const pendingNoticeKey = session.pendingProvider
+    ? session.pendingProvider.provider
+      ? `provider:${session.pendingProvider.provider.providerId}:${session.pendingProvider.provider.model}`
+      : `official:${model?.pending?.value ?? ''}`
+    : null
+  const officialModelLabel = model
+    ? (shownChoice(model.choices, model.pending?.value ?? String(model.value))?.name ??
+      model.pending?.value ??
+      String(model.value))
+    : ''
+  const runningPendingProviderNotice =
+    pendingNoticeKey && dismissedPendingNoticeKey !== pendingNoticeKey
+      ? buildRunningPendingProviderNotice({
+          pendingProvider: session.pendingProvider,
+          sessionProvider: session.provider,
+          officialLabel: officialAccountLabel,
+          providerNameOf,
+          modelNameOf: providerModelNameOf,
+          officialModelLabel,
+          previousModelValue: session.provider
+            ? session.provider.model
+            : model
+              ? String(model.value)
+              : '',
+        })
+      : null
+  const shownProviderSwitch = runningPendingProviderNotice ?? providerSwitch
 
   return (
     <div
       ref={root}
+      data-kettu-region="composer"
       data-composer=""
       data-composer-session={sessionId}
       className="kettu-composer"
@@ -1445,8 +1842,21 @@ export function Composer({
       }}
       data-editing-workflow={editingSuggestion ? '' : undefined}
     >
+      <ThemeRegionBackground region="composer" />
       <AnimatePresence initial={false}>
-        {activeProviderDown ? (
+        {geminiTrustPrompt && harnessOf(session.agentId) === 'gemini' ? (
+          <GeminiFolderTrustNotice
+            key={`gemini-trust:${sessionId}:${folder}`}
+            folderName={folder.split(/[\\/]/).filter(Boolean).pop() ?? folder}
+            modeName={
+              mode?.choices.find((choice) => choice.value === String(geminiTrustPrompt.value))
+                ?.name ?? String(geminiTrustPrompt.value)
+            }
+            busy={trustingGeminiFolder}
+            onTrust={() => void handleTrustGeminiFolder()}
+            onDismiss={() => setGeminiTrustPrompt(null)}
+          />
+        ) : activeProviderDown ? (
           <ProviderDownNotice
             key={`provider-down:${activeProviderDown.kind}:${activeProviderDown.providerId}`}
             down={activeProviderDown}
@@ -1463,13 +1873,19 @@ export function Composer({
               setDownDismissedKey(`${activeProviderDown.kind}:${activeProviderDown.providerId}`)
             }}
           />
-        ) : providerSwitch ? (
+        ) : shownProviderSwitch ? (
           <ProviderSwitchNotice
             key="provider-switch-notice"
-            pending={providerSwitch}
+            pending={shownProviderSwitch}
             currentProviderName={currentProviderLabel}
             onUndo={handleUndoProviderSwitch}
-            onDismiss={() => setProviderSwitch(null)}
+            onDismiss={() => {
+              if (runningPendingProviderNotice && pendingNoticeKey) {
+                setDismissedPendingNoticeKey(pendingNoticeKey)
+              } else {
+                setProviderSwitch(null)
+              }
+            }}
           />
         ) : cacheNoticeShown ? (
           <CacheNotice
@@ -1477,6 +1893,13 @@ export function Composer({
             estimate={timed.estimate}
             used={reread}
             onDismiss={() => setNoticeClosedFor(timed.lastRequestAt)}
+            onDisable={() => {
+              setNoticeClosedFor(timed.lastRequestAt)
+              void useSettingsStore
+                .getState()
+                .update({ thread: { promptCacheExpiryNotice: false } })
+                .catch(() => {})
+            }}
           />
         ) : cacheDropNoticeShown && cacheDrop && cacheDropKey ? (
           <CacheDropNotice
@@ -1496,11 +1919,15 @@ export function Composer({
             commands={commands}
             placeholder={placeholder}
             suggestion={suggestion}
-            label={t('prompt.label', { agent: agentName })}
+            label={
+              swarmWorker
+                ? tSession('swarm.workerBar.inputLabel', { name: swarmWorker.name })
+                : t('prompt.label', { agent: agentName })
+            }
             size={COMPOSER_EDITOR_SIZE}
             botId={ownBot?.id ?? null}
             canDelegate={canDelegate}
-            showBotDirectHint={!isBotMain}
+            showBotDirectHint={!isBotMain && !isSwarmWorker}
             onDelegateSelect={() => setPendingSwitch(sessionId, null)}
             onKeyDown={onKeyDown}
             top={
@@ -1539,7 +1966,16 @@ export function Composer({
                       sessionId={sessionId}
                       notice={outOfCredit}
                       config={config}
-                      onSwitchModel={() => setModelMenuOpen(true)}
+                      onSwitchModel={() => {
+                        if (swarmWorker) {
+                          swarm.prefillCoordinatorAction('switch-model', {
+                            name: swarmWorker.name,
+                            model: swarmWorker.model,
+                          })
+                          return
+                        }
+                        setModelMenuOpen(true)
+                      }}
                     />
                   )}
                 </AnimatePresence>
@@ -1628,58 +2064,45 @@ export function Composer({
           )
         }
         extra={
-          !starting && (
+          !starting && rightOthers.length > 0 ? (
             <>
               {rightOthers.map((o) => (
                 <OptionMenu key={o.id} option={o} onSelect={set} align="end" />
               ))}
-              <PromptStashControls stash={stash} />
             </>
-          )
+          ) : undefined
         }
         modelSlot={
           !starting &&
-          // An agent with no model menu switches from the agent menu itself.
-          (pending ||
-          choosingAgent ||
-          mustSwitch ||
-          !(
-            model ||
-            effort ||
-            switches.length > 0 ||
-            modelSelects.length > 0 ||
-            hasBoundProviders ||
-            session.provider
-          ) ? (
-            <AgentMenu
-              agentId={pending?.agentId ?? (mustSwitch ? null : session.agentId)}
-              values={pending ? pending.values : valuesOf(session.config)}
-              liveConfig={
-                !pending && !mustSwitch && session.config.length > 0 ? session.config : undefined
-              }
-              onValues={(optionId, value) => void set(optionId, value)}
-              onChoose={chooseAgent}
+          (swarmWorker ? (
+            <SwarmWorkerModelControl
+              session={session}
+              swarmMember={swarmWorker}
               hostId={hostId}
-              defaultOpen={choosingAgent}
-              onClose={closeAgentMenu}
+              model={workerModel}
             />
           ) : (
-            <ModelMenu
-              agentId={session.agentId}
+            <AgentModelPicker
+              surface="session"
               hostId={hostId}
-              harness={agent?.harnessName ?? agentName}
+              agentId={pending?.agentId ?? (mustSwitch ? null : session.agentId)}
+              agents={railAgents}
               config={config}
+              originalAgentId={pending && !mustSwitch ? session.agentId : null}
+              originalConfig={pending && !mustSwitch ? session.config : null}
               running={activeRunning}
-              onSelect={set}
+              switchLocked={!canSwitchAgent && !mustSwitch}
+              lockedAgentId={pending?.agentId ?? session.agentId}
+              pendingSwitch={pending !== null}
               open={modelMenuOpen}
               onOpenChange={setModelMenuOpen}
               outOfCredit={!!outOfCredit}
-              source={agent?.version ? `${agent.harnessName} ${agent.version}` : null}
-              onSwitchAgent={() => setChoosingAgent(true)}
-              canSwitchAgent={idle}
-              activeProvider={effectiveProvider}
+              activeProvider={pending ? (pending.provider ?? null) : effectiveProvider}
+              sessionProvider={pending ? (pending.provider ?? null) : (session.provider ?? null)}
               hasTurns={hasTurns}
-              onSelectProvider={handleSelectProvider}
+              onPickModel={handlePickModel}
+              onChangeOption={set}
+              onPickProvider={handleUnifiedProvider}
             />
           ))
         }
@@ -1687,7 +2110,9 @@ export function Composer({
         voice={false}
         send={sendControl}
         labels={{
-          composer: t('prompt.label', { agent: agentName }),
+          composer: swarmWorker
+            ? tSession('swarm.workerBar.inputLabel', { name: swarmWorker.name })
+            : t('prompt.label', { agent: agentName }),
           add: t('attachments.add'),
           addMenu: t('attachments.add'),
           approvalMenu: t('controls.permissionMode'),
@@ -1698,11 +2123,41 @@ export function Composer({
         }}
         top={top}
         foot={
-          <div className="ui-as-composer__tray kettu-tray">
+          <div ref={trayRef} className="ui-as-composer__tray kettu-tray kettu-tray--fold">
             <TrayStyles />
             <span className="kettu-tray__group">
               <SessionPlace sessionId={sessionId} projectPath={session.projectPath} />
-              {!isBotMain && <BranchTrayLink projectPath={folder} sessionId={sessionId} />}
+              {swarmWorker ? (
+                agentWorktree?.branch ? (
+                  <WorktreeTrayTag
+                    worktree={{ path: agentWorktree.path, branch: agentWorktree.branch }}
+                  />
+                ) : swarmWorker.workspaceMode !== 'inherit' ? (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <span className="ui-as-tray-link kettu-tray-link--branch" data-static="" />
+                      }
+                    >
+                      <Glyph icon={WORKTREE_ICON} size={13} />
+                      <span className="kettu-tray-link__text">
+                        {tSession(`swarm.workspace.${swarmWorker.workspaceMode}`)}
+                      </span>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      {agentWorktree ? (
+                        <span className="font-mono break-all">{hostPath(agentWorktree.path)}</span>
+                      ) : (
+                        tSession(`swarm.workspace.${swarmWorker.workspaceMode}`)
+                      )}
+                    </TooltipContent>
+                  </Tooltip>
+                ) : (
+                  <BranchTrayLink projectPath={folder} sessionId={sessionId} />
+                )
+              ) : (
+                !isBotMain && <BranchTrayLink projectPath={folder} sessionId={sessionId} />
+              )}
             </span>
             {shownError && (
               <p className="kettu-tray__error" role="alert" title={shownError}>
@@ -1726,16 +2181,21 @@ export function Composer({
                   agentName={ownName}
                   idle={!activeRunning && !starting}
                   closed={status === 'closed'}
-                  reports={agent?.capabilities.context ?? false}
-                  direct={agent?.capabilities.liveContext ?? false}
-                  live={activeRunning && (agent?.capabilities.liveContext ?? false)}
+                  reports={isSwarmWorker ? false : (agent?.capabilities.context ?? false)}
+                  direct={isSwarmWorker ? false : (agent?.capabilities.liveContext ?? false)}
+                  live={
+                    isSwarmWorker
+                      ? false
+                      : activeRunning && (agent?.capabilities.liveContext ?? false)
+                  }
                   estimates={agent?.capabilities.contextEstimates}
                   usage={session.usage}
                   context={session.context}
                   limits={limits ?? []}
                   holding={modelLimits}
                   account={limitAgent?.account ?? null}
-                  model={modelName}
+                  model={isSwarmWorker ? workerModelLabel : modelName}
+                  subagent={isSwarmWorker}
                 />
               </AgentMarkHost.Provider>
             </span>

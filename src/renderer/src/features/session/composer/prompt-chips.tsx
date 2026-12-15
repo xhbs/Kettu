@@ -35,7 +35,12 @@ import {
   useOverlayBoundary,
 } from '@renderer/features/shell/overlay-boundary'
 import { revealSurface } from '@renderer/features/shell/open-surfaces'
-import { hasSessionSidePanel, newSessionPanel, openBot, openSession } from '@renderer/stores/view'
+import {
+  hasSessionSidePanel,
+  openBot,
+  openSession,
+  panelBrowserSession,
+} from '@renderer/stores/view'
 import { openViewer } from '@renderer/stores/viewer'
 import { openAttachmentPath } from '../attachments/open-attachment'
 import { draftKey } from '../media/viewer-items'
@@ -66,7 +71,7 @@ const PASTED_FOR = 6000
 const NO_KEYS: ReadonlySet<string> = new Set()
 
 const POPUP =
-  'origin-(--transform-origin) rounded-xl bg-popover text-popover-foreground shadow-menu outline-none animation-duration-100 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95 motion-reduce:animate-none'
+  'origin-(--transform-origin) rounded-xl bg-popover text-popover-foreground shadow-menu outline-none [animation-duration:calc(100ms*var(--motion-scale))] data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95 motion-reduce:animate-none'
 
 interface ProjectMentionSets {
   files: ReadonlySet<string>
@@ -105,6 +110,7 @@ export function projectOf(
 export function usePromptChips({
   draft,
   sessionId,
+  sidePanel,
   hostId,
   source,
   attachments,
@@ -118,6 +124,7 @@ export function usePromptChips({
 }: {
   draft: string
   sessionId: string | null
+  sidePanel?: string | null
   hostId: string | null
   source: BoxText
   attachments: readonly DraftAttachment[]
@@ -174,7 +181,7 @@ export function usePromptChips({
     if (projectPath && mentions) ensureFiles(projectPath)
   }, [projectPath, mentions])
   const project = files ? projectOf(files.paths, files.known, files.folders) : null
-  const panel = sessionId ?? (projectPath ? newSessionPanel(projectPath) : null)
+  const panel = sidePanel !== undefined ? sidePanel : sessionId
   const surfaces = useMentionSurfaces(panel)
   const plugins = useDraftMentions(draft)
   const quotes = useDraftQuotes(draft)
@@ -271,7 +278,7 @@ export function usePromptChips({
     editor.current?.focus()
   }
 
-  const links = useLinkOpener(sessionId)
+  const links = useLinkOpener(panelBrowserSession(panel))
   const open = (chip: Chip) => {
     setHover(null)
     if (chip.kind === 'command' || chip.kind === 'skill') return
@@ -430,7 +437,11 @@ export function usePromptChips({
   // 右侧面板打开时将悬停预览和粘贴气泡约束在左侧会话列内，避免越界覆盖浏览器原生视图触发冻结。
   const contextBoundary = useOverlayBoundary()
   const hoverBoundary = resolveHoverCollisionBoundary(null, contextBoundary, hover?.element)
-  const pastedBoundary = resolveHoverCollisionBoundary(null, contextBoundary, anchor.current)
+  const pastedBoundary = resolveHoverCollisionBoundary(
+    null,
+    contextBoundary,
+    pasted ? anchor.current : null,
+  )
   const collisionPadding = hoverCollisionPadding()
 
   const scrollableFileHover =
@@ -495,7 +506,7 @@ export function usePromptChips({
                   sessionId={sessionId}
                   projectPath={projectPath}
                   hostId={hostId}
-                  inSession={!!sessionId && !isWeb}
+                  inSession={!!panelBrowserSession(panel) && !isWeb}
                   onOpen={() => open(hover.chip)}
                 />
               )}

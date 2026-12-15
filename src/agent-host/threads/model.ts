@@ -294,6 +294,8 @@ export interface ThreadWrite {
   setAside?: PositionedEntry[]
   /** The bytes of attachments the entries name by hash: a sent image or pasted text. */
   blobs?: StoredBlob[]
+  /** Extra session blob hashes kept across a `replace` write (e.g. non-blocking inbox previews). */
+  keepBlobs?: string[]
 }
 
 export interface StoredBlob {
@@ -421,7 +423,9 @@ export function settled(entry: ThreadEntry, now?: number): ThreadEntry {
     case 'market_publish':
       // A card still waiting ended with the turn that asked; one on its way never heard back.
       if (entry.outcome === null) return { ...entry, outcome: { kind: 'ended' } }
-      return entry.outcome.kind === 'publishing' || entry.outcome.kind === 'unlisting'
+      return entry.outcome.kind === 'publishing' ||
+        entry.outcome.kind === 'unlisting' ||
+        entry.outcome.kind === 'deleting'
         ? { ...entry, outcome: { kind: 'interrupted' } }
         : entry
     case 'settings_change':
@@ -429,6 +433,7 @@ export function settled(entry: ThreadEntry, now?: number): ThreadEntry {
       return entry.outcome === null ? { ...entry, outcome: { kind: 'ended' } } : entry
     case 'routine_change':
     case 'mcp_change':
+    case 'extension_change':
       // A card still waiting ended with the turn that asked, and did nothing.
       return entry.outcome === null ? { ...entry, outcome: { kind: 'ended' } } : entry
     case 'bot_change':

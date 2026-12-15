@@ -2,10 +2,12 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import type { SessionSummary } from '@shared/agent-host'
+import type { PlanLimit, SessionSummary } from '@shared/agent-host'
+import type { LimitView } from '@shared/plan-limits'
 import type { Platform } from '@shared/platform'
 import type { Routine, RoutineRun, RoutineView } from '@shared/routines'
 import { nextRuns } from '@shared/schedule'
+import { setLocale } from '../i18n'
 import { routinesFile, type JsonFile, type RoutinesFile } from '../storage'
 import type { ThreadStore } from '../threads/store'
 import type { RoutineCallName, RoutineCalls, RoutineRunStats } from './calls'
@@ -141,7 +143,10 @@ function setup(overrides?: {
   bots?: RoutineBotBridge
   platform?: Platform
   timings?: { minuteMs: number }
+  limits?: () => readonly PlanLimit[]
+  limitView?: () => LimitView
   onCancel?: (sessionId: string, manager: RoutinesManager) => Promise<void> | void
+  summaryOf?: (sessionId: string) => SessionSummary | null
   sessionSummary?: (
     params: Parameters<RoutineSessions['createRun']>[0],
     id: string,
@@ -165,6 +170,7 @@ function setup(overrides?: {
   const shown = new Map<string, RoutineView>()
   const events: string[] = []
   const attention: string[] = []
+  const paused: { agentId: string; title: string; body: string }[] = []
   const live = new Set<string>()
   let project: Promise<void> = Promise.resolve()
   let creating: Promise<void> = Promise.resolve()
@@ -194,7 +200,7 @@ function setup(overrides?: {
       manager.hooks.sessionGone(sessionId)
     },
     has: (sessionId) => live.has(sessionId),
-    summary: () => null,
+    summary: (sessionId) => overrides?.summaryOf?.(sessionId) ?? null,
   }
   const manager: RoutinesManager = new RoutinesManager({
     userDataPath: '/data',
@@ -202,7 +208,7 @@ function setup(overrides?: {
     threads: store as unknown as ThreadStore,
     sessions,
     agents: {
-      limits: () => [],
+      limits: () => overrides?.limits?.() ?? [],
       modelOption: () => undefined,
       readLimits: async () => {},
       name: () => 'Claude Code',
@@ -210,6 +216,7 @@ function setup(overrides?: {
     ...(overrides?.bots ? { bots: overrides.bots } : {}),
     ...(overrides?.platform ? { platform: overrides.platform } : {}),
     ...(overrides?.timings ? { timings: overrides.timings } : {}),
+    ...(overrides?.limitView ? { limitView: overrides.limitView } : {}),
     log: () => {},
     events: {
       changed: (view) => {
@@ -223,7 +230,7 @@ function setup(overrides?: {
       run: () => {},
       working: () => {},
       attention: (kind, sessionId) => attention.push(`${kind} ${sessionId}`),
-      paused: () => {},
+      paused: (agentId, title, body) => paused.push({ agentId, title, body }),
     },
     resolveProject: async (folder) => {
       await project
@@ -283,6 +290,7 @@ function setup(overrides?: {
     saved,
     shown,
     events,
+    paused,
     attention,
     live,
     createdRuns,
@@ -815,5 +823,68 @@ describe('RoutinesManager', () => {
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+
+  it('formats routine pause alerts in remaining mode when limitView is left', async () => {
+    const nearLimit: PlanLimit = {
+      window: 'five_hour',
+      label: '5-hour',
+      usedPercent: 92,
+      resetsAt: null,
+      state: 'warning',
+      observedAt: NOW,
+    }
+    try {
+      setLocale('en')
+      let currentLimits: PlanLimit[] = []
+      const enHost = setup({ limits: () => currentLimits, limitView: () => 'left' })
+      await enHost.manager.load()
+      currentLimits = [nearLimit]
+      enHost.manager.limitsChanged('claude-code')
+      expect(enHost.paused).toHaveLength(1)
+      expect(enHost.paused[0]?.body).toBe('5-hour limit 8% left')
+
+      setLocale('zh-CN')
+      let zhLimits: PlanLimit[] = []
+      const zhHost = setup({ limits: () => zhLimits, limitView: () => 'left' })
+      await zhHost.manager.load()
+      zhLimits = [nearLimit]
+      zhHost.manager.limitsChanged('claude-code')
+      expect(zhHost.paused).toHaveLength(1)
+      expect(zhHost.paused[0]?.body).toBe('5 小时限额剩余 8%')
+    } finally {
+      setLocale('en')
+    }
+  })
+
+  it('settles timed_out and cancelled runs immediately when sessions.cancel returns on an idle session (#5510)', async () => {
+    const shortRoutine: Routine = { ...ROUTINE, timeLimitMinutes: 15 }
+    const h = setup({
+      initialRoutines: [shortRoutine],
+      timings: { minuteMs: 1 },
+      // Simulate a session stuck in ready/idle with no active turn: cancel resolves without turnEnded.
+      onCancel: () => {},
+      summaryOf: (id) => ({ id, status: 'ready' }) as SessionSummary,
+    })
+    const sessionId = await h.running()
+
+    await vi.waitFor(() => expect(h.cancelledSessions).toEqual([sessionId]), { timeout: 1000 })
+    await settle()
+    expect(h.shown.get(ID)?.activeRun).toBeNull()
+    expect(h.shown.get(ID)?.lastRun?.status).toBe('timed_out')
+
+    // Manual cancelRun also settles immediately when the session is already idle with no turn.
+    const hCancel = setup({
+      initialRoutines: [ROUTINE],
+      onCancel: () => {},
+      summaryOf: (id) => ({ id, status: 'ready' }) as SessionSummary,
+    })
+    await hCancel.running()
+    const activeRunId = hCancel.shown.get(ID)?.activeRun?.id
+    expect(activeRunId).toBeTruthy()
+    await hCancel.manager.cancelRun(activeRunId!)
+    await settle()
+    expect(hCancel.shown.get(ID)?.activeRun).toBeNull()
+    expect(hCancel.shown.get(ID)?.lastRun?.status).toBe('cancelled')
   })
 })

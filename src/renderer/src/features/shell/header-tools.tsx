@@ -1,18 +1,28 @@
 import { useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import type { IconSvgElement } from '@hugeicons/react'
-import { Cancel01Icon, MoreHorizontalIcon, SidebarRightIcon } from '@hugeicons/core-free-icons'
+import {
+  ArrowDown01Icon,
+  Cancel01Icon,
+  MoreHorizontalIcon,
+  SidebarRightIcon,
+} from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { SessionSummary } from '@shared/agent-host'
+import { countSwarmActivity } from '@shared/swarm'
 import type { SessionView } from '@shared/thread'
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuTrigger,
 } from '@renderer/components/ui/dropdown-menu'
+import { GlideHighlight } from '@renderer/components/glide-highlight'
+import { useGlideRows } from '@renderer/components/glide-rows'
+import type { SessionWorkspaceModel } from '@renderer/features/session/session-header-hooks'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { summaryParts } from '@renderer/features/board/board-model'
 import { useBoardActivity, useBoardNews } from '@renderer/features/board/use-board-activity'
 import { useSwarmContext } from '@renderer/features/swarm/use-swarm'
+import { useSwarmApprovals } from '@renderer/features/swarm/use-swarm-approvals'
 import { usePane } from '@renderer/features/split/pane-context'
 import {
   DeleteSessionDialog,
@@ -20,24 +30,32 @@ import {
   SessionMenuItems,
 } from '@renderer/features/sidebar/session-menu'
 import { runSessionMenuAccelerator } from '@renderer/features/sidebar/session-menu-model'
+import { hostOfPath } from '@renderer/lib/host-paths'
 import { isMac } from '@renderer/lib/platform'
 import { useFormattedShortcut } from '@renderer/lib/shortcuts'
 import { cn } from '@renderer/lib/utils'
 import { useDevicesStore } from '@renderer/stores/devices'
 import { useBrowserStore } from '@renderer/stores/browser'
+import { useTerminalAllowed } from '@renderer/stores/hosts'
 import { useProjectsStore } from '@renderer/stores/projects'
 import { sessionTitle, useSessionsStore } from '@renderer/stores/sessions'
 import { useSideChatNews } from '@renderer/stores/side-chat'
 import {
+  botOfPanel,
   closeSplitPane,
   focusPane,
   isBoardFloatingNow,
   isFloatingBoardOpen,
+  isNewSessionPanel,
+  newSessionPanelHost,
+  panelBrowserSession,
   panelSession,
   shownPanel,
   toggleBoard,
   toggleSidePane,
   useViewStore,
+  visibleSidePane,
+  type SidePane,
 } from '@renderer/stores/view'
 import { usePhoneWindow } from './narrow'
 import { reopenSidePanel } from './open-surfaces'
@@ -46,10 +64,29 @@ import { PaneIcon } from './panel-button'
 import { NoDrag } from './top-bar'
 import {
   computeTopBarToolSlots,
-  measureTopBarOuterMetrics,
-  observeTopBarOuterContainer,
+  subscribeTopBarOuterMetrics,
+  type TopBarOuterMetrics,
 } from './top-bar-layout'
-import { createShellResizeDeferrer } from './shell-resize'
+
+function useShownVisiblePane(panel: string, projectPath: string | null): SidePane | undefined {
+  const sessionId = panelSession(panel)
+  const projects = useProjectsStore((s) => s.projects)
+  const phone = usePhoneWindow()
+  const remote =
+    projectPath !== null
+      ? hostOfPath(projectPath) !== null
+      : isNewSessionPanel(panel) && newSessionPanelHost(panel) !== null
+  const terminalAllowed = useTerminalAllowed(projectPath)
+  const isBotMain = useSessionsStore(
+    (s) =>
+      botOfPanel(panel) !== null || (sessionId ? s.byId[sessionId]?.origin === 'bot_main' : false),
+  )
+  return useViewStore((s) =>
+    shownPanel(s, projects) === panel
+      ? visibleSidePane(s, panel, { remote, terminalAllowed, phone, botMain: isBotMain })
+      : undefined,
+  )
+}
 
 /**
  * 会话顶栏右侧工具区：常驻看板和文件快捷按钮，分屏时显示关闭窗格按钮，
@@ -64,7 +101,7 @@ export function HeaderTools({
   onNewSubSession,
   menu,
 }: {
-  projectPath: string
+  projectPath: string | null
   /** 当前会话对应的侧边面板标识，或新建会话时的面板标识。 */
   panel: string
   /** 所属会话摘要；传入 `onRename` 时额外渲染会话更多菜单。 */
@@ -77,21 +114,30 @@ export function HeaderTools({
 }) {
   const sessionId = panelSession(panel)
   const pane = usePane()
-  const projects = useProjectsStore((s) => s.projects)
-  const panelOpen = useViewStore((s) => shownPanel(s, projects) === panel && !!s.sidePane[panel])
-  // 仅主会话拥有看板；新建会话尚未创建，子 Agent 页面展示父会话工作。
+  const shownPane = useShownVisiblePane(panel, projectPath)
+  const panelOpen = shownPane !== undefined
+  // Main sessions and New session views with a selected project expose Board; sub-agents show their parent's work.
   const board = useSessionsStore((s) => {
-    const origin = sessionId ? s.byId[sessionId]?.origin : undefined
+    if (!sessionId) return projectPath !== null
+    const origin = s.byId[sessionId]?.origin
     return origin !== undefined && origin !== 'subagent'
   })
   const ref = useRef<HTMLDivElement>(null)
   const fixedSlots = (pane?.split ? 1 : 0) + (panelOpen ? 0 : 1)
   const slots = useToolSlots(ref, fixedSlots)
-  const tools = useBarTools({ panel, sessionId, board })
+  const tools = useBarTools({
+    panel,
+    sessionId,
+    board,
+    files: sessionId !== null || projectPath !== null,
+    shownPane,
+  })
   const buttons = tools.slice(0, slots)
   const hidden = tools.filter((tool) => !buttons.includes(tool))
+  useGlideRows(ref, '.kp-tool')
   return (
-    <NoDrag ref={ref} className="kp-bar-tools">
+    <NoDrag ref={ref} className="kp-bar-tools ks-glide-zone">
+      <GlideHighlight className="rounded-lg bg-hover" />
       {summary && onRename && onNewSubSession && (
         <SessionMoreMenu
           summary={summary}
@@ -128,40 +174,27 @@ interface Tool {
 /** 计算顶栏在保证标题可读的前提下最多可容纳的快捷按钮数量（基于不受 `compactBar` 内边距影响的外层容器宽度）。 */
 function useToolSlots(ref: RefObject<HTMLElement | null>, fixedSlots: number): number {
   const [slots, setSlots] = useState(Number.POSITIVE_INFINITY)
+  const metricsRef = useRef<TopBarOuterMetrics | null>(null)
+  const fixedSlotsRef = useRef(fixedSlots)
+
+  useLayoutEffect(() => {
+    fixedSlotsRef.current = fixedSlots
+    const metrics = metricsRef.current
+    if (!metrics || metrics.outerWidth <= 0) return
+    const next = computeTopBarToolSlots(metrics, fixedSlots)
+    setSlots((prev) => (prev === next ? prev : next))
+  }, [fixedSlots])
+
   useLayoutEffect(() => {
     const bar = ref.current?.closest('header')
     if (!bar) return
-    let observer: ResizeObserver | null = null
-    let observedCorner: HTMLElement | null = null
-    const syncCornerObserver = () => {
-      if (!observer) return
-      const nextCorner = bar.querySelector<HTMLElement>('[data-corner-space]')
-      if (nextCorner === observedCorner) return
-      if (observedCorner) observer.unobserve(observedCorner)
-      if (nextCorner) observer.observe(nextCorner)
-      observedCorner = nextCorner
-    }
-    const measure = () => {
-      syncCornerObserver()
-      const metrics = measureTopBarOuterMetrics(bar)
+    return subscribeTopBarOuterMetrics(bar, (metrics) => {
+      metricsRef.current = metrics
       if (metrics.outerWidth <= 0) return
-      const next = computeTopBarToolSlots(metrics, fixedSlots)
+      const next = computeTopBarToolSlots(metrics, fixedSlotsRef.current)
       setSlots((prev) => (prev === next ? prev : next))
-    }
-    const resizeDefer = createShellResizeDeferrer(bar, measure)
-    if (typeof ResizeObserver !== 'undefined') {
-      observer = new ResizeObserver(() => {
-        if (resizeDefer.defer()) return
-        measure()
-      })
-      observeTopBarOuterContainer(observer, bar)
-    }
-    measure()
-    return () => {
-      resizeDefer.dispose()
-      observer?.disconnect()
-    }
-  }, [ref, fixedSlots])
+    })
+  }, [ref])
   return slots
 }
 
@@ -170,19 +203,19 @@ function useBarTools({
   panel,
   sessionId,
   board,
+  files,
+  shownPane,
 }: {
   panel: string
   sessionId: string | null
   board: boolean
+  files: boolean
+  shownPane: SidePane | undefined
 }): Tool[] {
   const { t } = useTranslation('shell')
   const { t: tb } = useTranslation('board')
   const context = usePane()
   const phone = usePhoneWindow()
-  const projects = useProjectsStore((s) => s.projects)
-  const shownPane = useViewStore((s) =>
-    shownPanel(s, projects) === panel ? s.sidePane[panel] : undefined,
-  )
   const isBotMain = useSessionsStore((s) =>
     sessionId ? s.byId[sessionId]?.origin === 'bot_main' : false,
   )
@@ -191,6 +224,10 @@ function useBarTools({
   const activity = useBoardActivity(sessionId ?? '')
   const boardNews = useBoardNews(sessionId)
   const swarm = useSwarmContext(sessionId)
+  const { approvals: swarmApprovals } = useSwarmApprovals(
+    swarm.coordinatorSessionId,
+    swarm.snapshot,
+  )
   // 选中标签并打开面板；非焦点分屏点击时先聚焦该分屏。
   const select = (id: Tool['id']) => () => {
     if (context && !context.focused) focusPane(context.paneId)
@@ -207,10 +244,11 @@ function useBarTools({
   const swarmShortcut = useFormattedShortcut('toggleSwarm')
   const tools: Tool[] = []
   if (swarm.hasSwarm && sessionId) {
-    const activeCount = swarm.snapshot
-      ? swarm.snapshot.members.filter((member) => member.state === 'working').length
-      : (swarm.badge?.activeCount ?? 0)
-    const waitingApproval = swarm.badge?.waitingApprovalCount ?? 0
+    const { workingCount: activeCount, needsYouCount: waitingApproval } = countSwarmActivity(
+      swarm.snapshot,
+      swarmApprovals,
+      swarm.badge,
+    )
     const swarmDot: Tool['dot'] =
       waitingApproval > 0 ? 'needs' : activeCount > 0 && shownPane !== 'swarm' ? 'news' : undefined
     tools.push({
@@ -228,7 +266,7 @@ function useBarTools({
       onSelect: select('swarm'),
     })
   }
-  if (board && sessionId) {
+  if (board) {
     const parts = summaryParts(tb, activity)
     tools.push({
       id: 'board',
@@ -239,13 +277,15 @@ function useBarTools({
       onSelect: select('board'),
     })
   }
-  tools.push({
-    id: 'files',
-    label: t('headerTools.files'),
-    icon: SURFACE_ICON.files,
-    open: shownPane === 'files',
-    onSelect: select('files'),
-  })
+  if (files) {
+    tools.push({
+      id: 'files',
+      label: t('headerTools.files'),
+      icon: SURFACE_ICON.files,
+      open: shownPane === 'files',
+      onSelect: select('files'),
+    })
+  }
   return tools
 }
 
@@ -320,15 +360,15 @@ export function SidePanelButton({
   hiddenTools = [],
 }: {
   panel: string
-  projectPath: string
+  projectPath: string | null
   hiddenTools?: readonly Tool[]
 }) {
   const { t } = useTranslation(['common', 'shell'])
   const context = usePane()
   const sessionId = panelSession(panel)
-  const projects = useProjectsStore((s) => s.projects)
-  const shown = useViewStore((s) => shownPanel(s, projects) === panel && !!s.sidePane[panel])
-  const pageNews = useBrowserStore((s) => (sessionId ? !!s.unseen[sessionId] : false))
+  const browserSessionId = panelBrowserSession(panel)
+  const shown = useShownVisiblePane(panel, projectPath) !== undefined
+  const pageNews = useBrowserStore((s) => (browserSessionId ? !!s.unseen[browserSessionId] : false))
   const deviceNews = useDevicesStore((s) => (sessionId ? !!s.unseen[sessionId] : false))
   const chatNews = useSideChatNews(sessionId)
   if (shown) return null
@@ -378,12 +418,17 @@ export function SessionMoreMenu({
   onRename,
   onNewSubSession,
   menu,
+  trigger = 'tool',
+  scripts,
 }: {
   summary: SessionSummary
   session: SessionView | undefined
   onRename: () => void
   onNewSubSession: () => void
   menu?: { finalFocus: () => boolean; onOpenChangeComplete: (open: boolean) => void }
+  /** A pane button, or the chevron right after the session's title. */
+  trigger?: 'tool' | 'title'
+  scripts?: { model: SessionWorkspaceModel; onManage: () => void }
 }) {
   const { t } = useTranslation('sidebar')
   const [deleting, setDeleting] = useState(false)
@@ -394,11 +439,21 @@ export function SessionMoreMenu({
           <TooltipTrigger
             render={
               <DropdownMenuTrigger
-                render={<button type="button" aria-label={t('row.more')} className="kp-tool" />}
+                render={
+                  <button
+                    type="button"
+                    aria-label={t('row.more')}
+                    className={trigger === 'title' ? 'ks-title-more' : 'kp-tool'}
+                  />
+                }
               />
             }
           >
-            <PaneIcon icon={MoreHorizontalIcon} size={16} />
+            {trigger === 'title' ? (
+              <PaneIcon icon={ArrowDown01Icon} size={12} />
+            ) : (
+              <PaneIcon icon={MoreHorizontalIcon} size={16} />
+            )}
           </TooltipTrigger>
           <TooltipContent>{t('row.more')}</TooltipContent>
         </Tooltip>
@@ -415,6 +470,7 @@ export function SessionMoreMenu({
             onRename={onRename}
             onNewSubSession={onNewSubSession}
             onDelete={() => setDeleting(true)}
+            scripts={scripts}
           />
         </DropdownMenuContent>
       </DropdownMenu>

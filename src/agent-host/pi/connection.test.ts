@@ -4,7 +4,16 @@
 import type { ChildProcess } from 'node:child_process'
 import type { ModelProvider } from '@shared/agent-host'
 import { EventEmitter } from 'node:events'
-import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -35,7 +44,9 @@ import {
   NAVIGATE_READY_STATUS,
   NAVIGATE_STATUS,
   PERMISSION_AUTO_ALLOW_VARIABLE,
+  PERMISSION_ENFORCED_VARIABLE,
   PERMISSION_GATE_VARIABLE,
+  PERMISSION_MODES_VARIABLE,
   PERMISSION_NONCE_VARIABLE,
   PERMISSION_TITLE,
   PLAN_CHECK_TITLE,
@@ -50,6 +61,13 @@ import reply from './fixtures/reply.json'
 import { readJsonLines } from './jsonl'
 import type { PiEntry } from './protocol'
 import { folderName } from './session-files'
+import {
+  piSubagentSessionId,
+  SUBAGENT_ASYNC_PREFIX,
+  SUBAGENT_ASYNC_WIDGET_KEY,
+  SUBAGENT_INSPECT_PREFIX,
+  SUBAGENT_INSPECT_WIDGET_KEY,
+} from './subagents'
 
 type Command = Record<string, unknown> & { type: string; id?: string }
 type Handler = (command: Command, pi: FakePi) => unknown
@@ -282,10 +300,15 @@ interface Setup {
 }
 
 async function connect(
-  options: { version?: string | null; script?: (pi: FakePi, index: number) => void } = {},
+  options: {
+    version?: string | null
+    script?: (pi: FakePi, index: number) => void
+    env?: Record<string, string>
+    piPermissionModes?: boolean | (() => boolean)
+  } = {},
 ): Promise<Setup> {
   const root = await tempDir()
-  const agentDir = path.join(root, 'agent')
+  const agentDir = options.env?.PI_CODING_AGENT_DIR ?? path.join(root, 'agent')
   const cwd = path.join(root, 'project')
   await mkdir(cwd, { recursive: true })
   const spawned: FakePi[] = []
@@ -307,7 +330,7 @@ async function connect(
       shell: false,
       display: { command: 'pi', args: ['--mode', 'rpc'], env: {} },
     },
-    env: { HOME: root, PI_CODING_AGENT_DIR: agentDir },
+    env: { HOME: root, PI_CODING_AGENT_DIR: agentDir, ...options.env },
     spawn: (spawnOptions) => {
       const index = spawned.length
       const pi = new FakePi(spawnOptions, (fake) => {
@@ -330,6 +353,14 @@ async function connect(
     },
     cliVersion: options.version === undefined ? '1.5.2' : options.version,
     kettuDir: path.join(root, 'extensions'),
+    ...(options.piPermissionModes !== undefined
+      ? {
+          piPermissionModes:
+            typeof options.piPermissionModes === 'function'
+              ? options.piPermissionModes
+              : () => options.piPermissionModes === true,
+        }
+      : {}),
   })
   connections.push(connection)
   await connection.initialize()
@@ -419,22 +450,15 @@ describe('starting a session', () => {
     expect(options.env.KETTU_MODEL_SCOPE).toBe('1')
   })
 
-  it('offers the permission mode, model and thinking level under the ids stored sessions hold', async () => {
-    const { connection, cwd } = await connect()
-    const { config } = await connection.newSession(cwd)
-    expect(config).toMatchObject([
-      {
-        id: 'mode',
-        category: 'mode',
-        value: 'auto',
-        choices: [
-          { value: 'default' },
-          { value: 'accept-edits' },
-          { value: 'auto' },
-          { value: 'plan' },
-          { value: 'full-access' },
-        ],
-      },
+  it('stays native with no permission mode or tool gate by default until opted in', async () => {
+    let enabled = false
+    const { connection, spawned, cwd } = await connect({
+      piPermissionModes: () => enabled,
+    })
+
+    // Default (off): pure native Pi - no mode option and no permission gate env vars.
+    const native = await connection.newSession(cwd)
+    expect(native.config).toMatchObject([
       {
         id: 'model',
         category: 'model',
@@ -451,6 +475,57 @@ describe('starting a session', () => {
         choices: [{ value: 'low' }, { value: 'high' }, { value: 'max' }],
       },
     ])
+    expect(spawned[0]!.options.env[PERMISSION_GATE_VARIABLE]).toBeUndefined()
+    expect(spawned[0]!.options.env[PERMISSION_NONCE_VARIABLE]).toBeUndefined()
+    await expect(connection.setMode(native.sessionId, 'auto')).rejects.toThrow(
+      /turned off|Settings/i,
+    )
+
+    // Hidden options probe also omits mode while the toggle is off.
+    const hiddenOff = await connection.newSession(cwd, { hidden: 'options' })
+    expect(hiddenOff.config.some((o) => o.category === 'mode')).toBe(false)
+
+    // Opt in: interactive sessions now inject Kettu's permission modes and tool gate.
+    enabled = true
+    const managed = await connection.newSession(cwd)
+    expect(managed.config).toMatchObject([
+      {
+        id: 'mode',
+        category: 'mode',
+        value: 'auto',
+        choices: [
+          { value: 'default' },
+          { value: 'accept-edits' },
+          { value: 'auto' },
+          { value: 'plan' },
+          { value: 'full-access' },
+        ],
+      },
+      {
+        id: 'model',
+        category: 'model',
+        value: 'example/small-model',
+      },
+      {
+        id: 'thought_level',
+        category: 'thought_level',
+        value: 'high',
+      },
+    ])
+    expect(spawned[2]!.options.env[PERMISSION_GATE_VARIABLE]).toBe('1')
+    expect(spawned[2]!.options.env[PERMISSION_NONCE_VARIABLE]).toMatch(/^[0-9a-f]{64}$/)
+
+    // Hidden options probe now reports all five Kettu permission modes.
+    const hiddenOn = await connection.newSession(cwd, { hidden: 'options' })
+    expect(hiddenOn.config.find((o) => o.id === 'mode')?.value).toBe('auto')
+
+    // Turning the toggle back off makes a reopened session return to native Pi without mode.
+    await connection.setMode(managed.sessionId, 'plan')
+    await connection.closeSession(managed.sessionId)
+    enabled = false
+    const reopened = await connection.resumeSession(managed.sessionId, cwd)
+    expect(reopened.config.some((o) => o.category === 'mode')).toBe(false)
+    expect(spawned.at(-1)!.options.env[PERMISSION_GATE_VARIABLE]).toBeUndefined()
   })
 
   it('reports the providers its models come from, with how many each lists', async () => {
@@ -876,7 +951,7 @@ describe('sessions pi keeps', () => {
       nextCursor: null,
     })
     const opened = await connection.resumeSession('pi-session-7', cwd)
-    expect(opened.config).toHaveLength(3)
+    expect(opened.config).toHaveLength(2)
     await connection.deleteSession('pi-session-7')
     await expect(stat(file)).rejects.toThrow()
     expect((await connection.listSessions(cwd, null)).sessions).toEqual([])
@@ -1819,6 +1894,139 @@ describe('extension status and widgets (#1837)', () => {
     expect(seenParent.effects).toEqual([])
     await connection.removeHidden(hidden.sessionId, () => {})
   })
+
+  it('launches hidden suggestion forks with --no-extensions and lowers thinking level without mutating parent', async () => {
+    const setup = await connect({
+      script: (pi, index) => {
+        if (index === 0) {
+          pi.state = { ...pi.state, sessionId: 'pi-parent', thinkingLevel: 'high' }
+          return
+        }
+        pi.state = {
+          ...pi.state,
+          sessionId: `pi-fork-${index}`,
+          thinkingLevel: 'high',
+          sessionFile: path.join(setup.agentDir, 'sessions', 'x', `t_fork_${index}.jsonl`),
+        }
+      },
+    })
+    const { connection, spawned, cwd } = setup
+    const source = await sessionFile(setup, 'pi-parent')
+    const parentSetup = await connection.resumeSession('pi-parent', cwd)
+    expect(parentSetup.config.find((o) => o.id === 'thought_level')?.value).toBe('high')
+    const seenParent = watch()
+    connection.register('pi-parent', seenParent.target)
+
+    // 1. Suggestion fork passes --no-extensions and omits Kettu's extension (-e).
+    const suggestFork = await connection.forkSession('pi-parent', cwd, { hidden: 'suggest' })
+    expect(spawned[1]!.options.args).toContain('--no-extensions')
+    expect(spawned[1]!.options.args).not.toContain('-e')
+    expect(spawned[1]!.options.args).toContain('--fork')
+    expect(spawned[1]!.options.args).toContain(source)
+
+    // Lowering thought_level on the suggestion fork only targets the fork process.
+    const updatedFork = await connection.setConfigOption(
+      suggestFork.sessionId,
+      'thought_level',
+      'low',
+    )
+    expect(updatedFork.find((o) => o.id === 'thought_level')?.value).toBe('low')
+    expect(spawned[1]!.commands).toContainEqual(
+      expect.objectContaining({ type: 'set_thinking_level', level: 'low' }),
+    )
+    expect(spawned[0]!.commands.some((cmd) => cmd.type === 'set_thinking_level')).toBe(false)
+    expect(spawned[0]!.state.thinkingLevel).toBe('high')
+    expect(seenParent.effects).toEqual([])
+    await connection.removeHidden(suggestFork.sessionId, () => {})
+
+    // 2. Ordinary side-chat fork keeps user extensions enabled (no --no-extensions).
+    const sideFork = await connection.forkSession('pi-parent', cwd, { hidden: 'side' })
+    expect(spawned[2]!.options.args).not.toContain('--no-extensions')
+    expect(spawned[2]!.options.args).not.toContain('-e')
+    await connection.removeHidden(sideFork.sessionId, () => {})
+
+    // 3. Hidden titles session also skips user extensions (--no-extensions) to avoid extra tool context.
+    const titlesSession = await connection.newSession(cwd, { hidden: 'titles' })
+    expect(spawned[3]!.options.args).toContain('--no-extensions')
+    expect(spawned[3]!.options.args).not.toContain('-e')
+    await connection.removeHidden(titlesSession.sessionId, () => {})
+  })
+
+  it('captures token usage, model, and cold-start/turn timings from collectWithUsage on suggestion forks', async () => {
+    const setup = await connect({
+      script: (pi, index) => {
+        if (index === 0) {
+          pi.state = { ...pi.state, sessionId: 'pi-parent', thinkingLevel: 'high' }
+          return
+        }
+        pi.state = {
+          ...pi.state,
+          sessionId: `pi-suggest-${index}`,
+          thinkingLevel: 'low',
+          sessionFile: path.join(setup.agentDir, 'sessions', 'x', `t_suggest_${index}.jsonl`),
+        }
+        pi.handlers.prompt = (_command, proc) => {
+          proc.send(
+            { type: 'agent_start' },
+            {
+              type: 'message_end',
+              message: {
+                role: 'assistant',
+                provider: 'anthropic',
+                model: 'claude-sonnet-4-5',
+                content: [{ type: 'text', text: 'Run the unit tests' }],
+                usage: {
+                  input: 120,
+                  output: 18,
+                  cacheRead: 2400,
+                  cacheWrite: 80,
+                  reasoning: 6,
+                  totalTokens: 2624,
+                },
+                stopReason: 'stop',
+              },
+            },
+            { type: 'agent_settled', aborted: false },
+          )
+          return { disposition: 'started' }
+        }
+      },
+    })
+    const { connection, cwd } = setup
+    await sessionFile(setup, 'pi-parent')
+    await connection.resumeSession('pi-parent', cwd)
+
+    const fork = await connection.forkSession('pi-parent', cwd, { hidden: 'suggest' })
+    const first = await connection.collectWithUsage(fork.sessionId, 'What next?')
+    expect(first.texts).toEqual(['Run the unit tests'])
+    expect(first.model).toBe('anthropic/claude-sonnet-4-5')
+    expect(first.tokens).toEqual({
+      total: 2624,
+      input: 120,
+      output: 18,
+      thought: 6,
+      cacheRead: 2400,
+      cacheWrite: 80,
+    })
+    expect(first.models).toEqual([
+      {
+        model: 'anthropic/claude-sonnet-4-5',
+        tokens: first.tokens,
+      },
+    ])
+    expect(first.durationMs).toBeGreaterThanOrEqual(0)
+    expect(typeof first.coldStartMs).toBe('number')
+    expect(first.coldStartMs).toBeGreaterThanOrEqual(0)
+
+    // A second collect on the same warm process reports 0ms cold-start while keeping collect() compatible.
+    const second = await connection.collectWithUsage(fork.sessionId, 'Anything else?')
+    expect(second.coldStartMs).toBe(0)
+    expect(second.tokens?.cacheRead).toBe(2400)
+    expect(await connection.collect(fork.sessionId, 'Plain collect')).toEqual([
+      'Run the unit tests',
+    ])
+    await connection.removeHidden(fork.sessionId, () => {})
+  })
 })
 
 describe('Pi enforced permission gate for Routines and workflow steps', () => {
@@ -2078,12 +2286,16 @@ describe('Pi enforced permission gate for Routines and workflow steps', () => {
     await connection.closeSession(opened.sessionId)
   })
 
-  it('uses --no-approve on Pi >= 1.8.0 for enforced sessions and keeps user extensions in ordinary sessions', async () => {
-    const { connection, spawned, cwd } = await connect({ version: '1.8.0' })
+  it('uses --no-approve on Pi >= 1.8.0 for enforced sessions and keeps ordinary sessions native unless opted in', async () => {
+    let enabled = false
+    const { connection, spawned, cwd } = await connect({
+      version: '1.8.0',
+      piPermissionModes: () => enabled,
+    })
     await connection.newSession(cwd, { projectTrusted: true })
     expect(spawned[0]!.options.args).not.toContain('--no-extensions')
     expect(spawned[0]!.options.args).not.toContain('--no-approve')
-    expect(spawned[0]!.options.env[PERMISSION_GATE_VARIABLE]).toBe('1')
+    expect(spawned[0]!.options.env[PERMISSION_GATE_VARIABLE]).toBeUndefined()
     expect(spawned[0]!.options.env[PROJECT_TRUST_VARIABLE]).toBe('yes')
 
     await connection.newSession(cwd, { enforcePermissions: true })
@@ -2091,10 +2303,20 @@ describe('Pi enforced permission gate for Routines and workflow steps', () => {
     expect(spawned[1]!.options.args).toContain('--no-approve')
     expect(spawned[1]!.options.env[PERMISSION_GATE_VARIABLE]).toBe('1')
     expect(spawned[1]!.options.env[PROJECT_TRUST_VARIABLE]).toBe('no')
+
+    enabled = true
+    await connection.newSession(cwd, { projectTrusted: true })
+    expect(spawned[2]!.options.args).not.toContain('--no-extensions')
+    expect(spawned[2]!.options.args).not.toContain('--no-approve')
+    expect(spawned[2]!.options.env[PERMISSION_GATE_VARIABLE]).toBe('1')
+    expect(spawned[2]!.options.env[PROJECT_TRUST_VARIABLE]).toBe('yes')
   })
 
   it('switches Pi permission modes live without restarting, applies session grants, and labels third-party extension dialogs', async () => {
-    const { connection, spawned, cwd } = await connect({ version: '1.8.0' })
+    const { connection, spawned, cwd } = await connect({
+      version: '1.8.0',
+      piPermissionModes: true,
+    })
     await writeFile(path.join(cwd, 'app.ts'), 'export const x = 1\n')
     const opened = await connection.newSession(cwd)
     const pi = spawned[0]!
@@ -2212,7 +2434,10 @@ describe('Pi enforced permission gate for Routines and workflow steps', () => {
   })
 
   it('runs Pi Plan mode end-to-end: answers plan check, hard-denies mutations, presents Plan approval card, and hot-switches on approval', async () => {
-    const { connection, spawned, cwd } = await connect({ version: '1.8.0' })
+    const { connection, spawned, cwd } = await connect({
+      version: '1.8.0',
+      piPermissionModes: true,
+    })
     await writeFile(path.join(cwd, 'notes.md'), 'hello\n')
     const opened = await connection.newSession(cwd)
     const pi = spawned[0]!
@@ -2435,6 +2660,787 @@ describe('Pi enforced permission gate for Routines and workflow steps', () => {
         confirmed: true,
       }),
     )
+    await connection.closeSession(opened.sessionId)
+  })
+
+  it('auto-allows reading installed skills in default/accept-edits while guarding escapes, Pi auth, and writes', async () => {
+    const virtualHome = '/kettu-virtual-home'
+    const virtualAgentDir = '/kettu-virtual-pi-agent'
+    const virtualSkillRoot = '/kettu-virtual-store/marketplace/skills/plugin-demo-123'
+    const virtualPluginDir = '/kettu-virtual-store/marketplace/claude/plugin-a'
+    const { connection, spawned, cwd } = await connect({
+      version: '1.8.0',
+      env: { HOME: virtualHome, PI_CODING_AGENT_DIR: virtualAgentDir },
+      piPermissionModes: true,
+    })
+
+    // Also attach a real filesystem skill root containing a symlink escaping outside os.tmpdir().
+    const realSkillRoot = await tempDir()
+    await mkdir(path.join(realSkillRoot, 'demo'), { recursive: true })
+    await writeFile(path.join(realSkillRoot, 'demo', 'SKILL.md'), '# demo\n')
+    await symlink('/etc/hosts', path.join(realSkillRoot, 'demo', 'escape-hosts'))
+
+    const opened = await connection.newSession(cwd, {
+      skillRoots: [virtualSkillRoot, realSkillRoot],
+      localPlugins: [virtualPluginDir],
+    })
+    const pi = spawned[0]!
+    const nonce = pi.options.env[PERMISSION_NONCE_VARIABLE]!
+
+    const pending: { request: PermissionRequest; resolve: (a: PermissionAnswer) => void }[] = []
+    const seen = watch((request, signal) => {
+      return new Promise<PermissionAnswer>((resolve, reject) => {
+        pending.push({ request, resolve })
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    })
+    connection.register(opened.sessionId, seen.target)
+
+    await connection.setConfigOption(opened.sessionId, 'mode', 'default')
+
+    const sendGate = (id: string, toolCallId: string, toolName: string, input: unknown) =>
+      pi.send({
+        type: 'extension_ui_request',
+        id,
+        method: 'confirm',
+        title: PERMISSION_TITLE,
+        message: JSON.stringify({
+          nonce,
+          toolCallId,
+          toolName,
+          input,
+          parentToolCallId: null,
+        }),
+      })
+
+    // 1. Installed Kettu/plugin skill root, local plugin skills/, user ~/.agents/skills, and
+    //    <PI_CODING_AGENT_DIR>/skills are all auto-allowed for reads in `default` mode.
+    sendGate('req-managed-skill', 'c-s1', 'read', {
+      path: `${virtualSkillRoot}/demo/SKILL.md`,
+    })
+    sendGate('req-plugin-skill', 'c-s2', 'read', {
+      path: `${virtualPluginDir}/skills/helper/SKILL.md`,
+    })
+    sendGate('req-agents-skill', 'c-s3', 'read', {
+      path: `${virtualHome}/.agents/skills/user-a/SKILL.md`,
+    })
+    sendGate('req-pi-skill', 'c-s4', 'read', {
+      path: `${virtualAgentDir}/skills/user-b/SKILL.md`,
+    })
+    await vi.waitFor(() =>
+      expect(pi.sent('extension_ui_response')).toEqual(
+        expect.arrayContaining([
+          { type: 'extension_ui_response', id: 'req-managed-skill', confirmed: true },
+          { type: 'extension_ui_response', id: 'req-plugin-skill', confirmed: true },
+          { type: 'extension_ui_response', id: 'req-agents-skill', confirmed: true },
+          { type: 'extension_ui_response', id: 'req-pi-skill', confirmed: true },
+        ]),
+      ),
+    )
+    expect(pending).toHaveLength(0)
+
+    // 2. Non-skill external read, symlink escape from a skill root, Pi auth read, and write into
+    //    a skill root all prompt for approval.
+    sendGate('req-outside', 'c-o1', 'read', { path: `${virtualHome}/notes.txt` })
+    sendGate('req-escape', 'c-o2', 'read', {
+      path: path.join(realSkillRoot, 'demo', 'escape-hosts'),
+    })
+    sendGate('req-pi-auth', 'c-o3', 'read', { path: `${virtualAgentDir}/auth.json` })
+    sendGate('req-write-skill', 'c-o4', 'write', {
+      path: `${virtualSkillRoot}/demo/SKILL.md`,
+      content: 'tampered',
+    })
+    await vi.waitFor(() => expect(pending).toHaveLength(4))
+    expect(pending.find((item) => item.request.toolCallId === 'c-o3')?.request.risk).toBe('risky')
+    expect(pending.find((item) => item.request.toolCallId === 'c-o4')?.request.risk).toBe('risky')
+    for (const item of pending) item.resolve({ optionId: 'reject' })
+    await vi.waitFor(() =>
+      expect(pi.sent('extension_ui_response')).toEqual(
+        expect.arrayContaining([
+          { type: 'extension_ui_response', id: 'req-outside', confirmed: false },
+          { type: 'extension_ui_response', id: 'req-escape', confirmed: false },
+          { type: 'extension_ui_response', id: 'req-pi-auth', confirmed: false },
+          { type: 'extension_ui_response', id: 'req-write-skill', confirmed: false },
+        ]),
+      ),
+    )
+
+    // 3. Switching to accept-edits still auto-allows skill reads and still prompts on skill writes.
+    await connection.setConfigOption(opened.sessionId, 'mode', 'accept-edits')
+    sendGate('req-ae-read', 'c-ae1', 'read', { path: `${virtualSkillRoot}/demo/SKILL.md` })
+    await vi.waitFor(() =>
+      expect(pi.sent('extension_ui_response')).toContainEqual({
+        type: 'extension_ui_response',
+        id: 'req-ae-read',
+        confirmed: true,
+      }),
+    )
+    sendGate('req-ae-write', 'c-ae2', 'write', {
+      path: `${virtualSkillRoot}/demo/SKILL.md`,
+      content: 'tampered',
+    })
+    await vi.waitFor(() => expect(pending).toHaveLength(5))
+    expect(pending[4]!.request.risk).toBe('risky')
+    pending[4]!.resolve({ optionId: 'reject' })
+    await vi.waitFor(() =>
+      expect(pi.sent('extension_ui_response')).toContainEqual({
+        type: 'extension_ui_response',
+        id: 'req-ae-write',
+        confirmed: false,
+      }),
+    )
+    await connection.closeSession(opened.sessionId)
+  })
+
+  it('selects the requested model on multi-model Kettu providers and hides kettu_* from native provider/model lists', async () => {
+    const piModels = [
+      ...MODELS,
+      {
+        provider: 'kettu_deepseek',
+        id: 'deepseek-chat',
+        name: 'DeepSeek Chat',
+        contextWindow: 128_000,
+      },
+      {
+        provider: 'kettu_deepseek',
+        id: 'deepseek-reasoner',
+        name: 'DeepSeek Reasoner',
+        contextWindow: 128_000,
+      },
+    ]
+    const { connection, cwd, spawned, providers } = await connect({
+      script: (pi) => {
+        pi.models = piModels
+        pi.handlers.set_model = (command) => {
+          const found = piModels.find(
+            (m) => m.provider === command.provider && m.id === command.modelId,
+          )
+          if (!found) throw new Error(`Model not found: ${String(command.modelId)}`)
+          pi.state = { ...pi.state, model: found }
+          return found
+        }
+      },
+    })
+    const opened = await connection.newSession(cwd, {
+      providerLaunch: {
+        env: {},
+        piProvider: {
+          providerKey: 'kettu_deepseek',
+          name: 'DeepSeek',
+          baseUrl: 'https://api.deepseek.com/anthropic',
+          apiKey: 'sk-ds-test',
+          api: 'anthropic-messages',
+          model: 'deepseek-reasoner',
+          models: [
+            {
+              id: 'deepseek-chat',
+              name: 'DeepSeek Chat',
+              reasoning: false,
+              input: ['text', 'image'],
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+              contextWindow: 128_000,
+              maxTokens: 32_000,
+            },
+            {
+              id: 'deepseek-reasoner',
+              name: 'DeepSeek Reasoner',
+              reasoning: true,
+              input: ['text', 'image'],
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+              contextWindow: 128_000,
+              maxTokens: 32_000,
+            },
+          ],
+        },
+      },
+    })
+
+    // 1) Pi must switch to the explicitly selected 2nd model (`deepseek-reasoner`), not `models[0]`.
+    expect(spawned[0]!.sent('set_model')).toEqual([
+      expect.objectContaining({
+        type: 'set_model',
+        provider: 'kettu_deepseek',
+        modelId: 'deepseek-reasoner',
+      }),
+    ])
+
+    // 2) Kettu-managed `kettu_*` providers must not pollute Pi's native `modelProviders` report.
+    expect(providers.at(-1)).toEqual([{ id: 'example', models: 2 }])
+
+    // 3) Native configOptions must keep the active `kettu_*` value without duplicating `kettu_*` choices.
+    const modelOpt = opened.config.find((opt) => opt.id === 'model')
+    expect(modelOpt?.value).toBe('kettu_deepseek/deepseek-reasoner')
+    expect(modelOpt?.choices?.map((c) => c.value)).toEqual([
+      'example/small-model',
+      'example/big/model',
+    ])
+
+    await connection.closeSession(opened.sessionId)
+  })
+})
+
+describe('Pi managed-session gate decoupling when permissionModes is disabled (#5110)', () => {
+  it('omits 5-tier mode config and KETTU_PERMISSION_MODES while preserving outer scope gating and fullAccess', async () => {
+    let enabled = false
+    const { connection, spawned, cwd } = await connect({
+      version: '1.9.0',
+      piPermissionModes: () => enabled,
+    })
+
+    // 1. Enforced session with permissionModes OFF: no mode option, no KETTU_PERMISSION_MODES.
+    const managed = await connection.newSession(cwd, { enforcePermissions: true })
+    expect(managed.config.some((o) => o.category === 'mode')).toBe(false)
+    await expect(connection.setMode(managed.sessionId, 'plan')).rejects.toThrow(
+      /turned off|Settings/i,
+    )
+
+    const pi = spawned[0]!
+    const env = pi.options.env
+    expect(env[PERMISSION_GATE_VARIABLE]).toBe('1')
+    expect(env[PERMISSION_ENFORCED_VARIABLE]).toBe('1')
+    expect(env[PERMISSION_MODES_VARIABLE]).toBeUndefined()
+    const nonce = env[PERMISSION_NONCE_VARIABLE]!
+
+    const seen = watch(() => Promise.resolve({ optionId: 'reject' }))
+    connection.register(managed.sessionId, seen.target)
+
+    // Tool call still reaches outer scope pipeline (target.requestPermission).
+    pi.send({
+      type: 'extension_ui_request',
+      id: 'req-enforced-1',
+      method: 'confirm',
+      title: PERMISSION_TITLE,
+      message: JSON.stringify({
+        nonce,
+        toolCallId: 'c-enforced-1',
+        toolName: 'bash',
+        input: { command: 'echo hi' },
+        parentToolCallId: null,
+      }),
+    })
+    await vi.waitFor(() =>
+      expect(pi.sent('extension_ui_response')).toContainEqual({
+        type: 'extension_ui_response',
+        id: 'req-enforced-1',
+        confirmed: false,
+      }),
+    )
+    expect(seen.asked).toHaveLength(1)
+
+    // Plan check and exit_plan_mode stay disabled even with a valid nonce.
+    pi.send({
+      type: 'extension_ui_request',
+      id: 'req-plan-chk',
+      method: 'confirm',
+      title: PLAN_CHECK_TITLE,
+      message: nonce,
+    })
+    pi.send({
+      type: 'extension_ui_request',
+      id: 'req-exit-plan',
+      method: 'input',
+      title: EXIT_PLAN_TITLE,
+      placeholder: JSON.stringify({ nonce, toolCallId: 'c-ep', plan: '# Plan' }),
+    })
+    await vi.waitFor(() =>
+      expect(pi.sent('extension_ui_response')).toEqual(
+        expect.arrayContaining([
+          { type: 'extension_ui_response', id: 'req-plan-chk', confirmed: false },
+          { type: 'extension_ui_response', id: 'req-exit-plan', cancelled: true },
+        ]),
+      ),
+    )
+
+    // 2. Enforced fullAccess session with permissionModes OFF auto-allows without prompting.
+    const full = await connection.newSession(cwd, { enforcePermissions: true, fullAccess: true })
+    expect(full.config.some((o) => o.category === 'mode')).toBe(false)
+    const fullPi = spawned[1]!
+    const fullSeen = watch()
+    connection.register(full.sessionId, fullSeen.target)
+    fullPi.send({
+      type: 'extension_ui_request',
+      id: 'req-full-1',
+      method: 'confirm',
+      title: PERMISSION_TITLE,
+      message: JSON.stringify({
+        nonce: fullPi.options.env[PERMISSION_NONCE_VARIABLE]!,
+        toolCallId: 'c-full-1',
+        toolName: 'bash',
+        input: { command: 'npm test' },
+        parentToolCallId: null,
+      }),
+    })
+    await vi.waitFor(() =>
+      expect(fullPi.sent('extension_ui_response')).toContainEqual({
+        type: 'extension_ui_response',
+        id: 'req-full-1',
+        confirmed: true,
+      }),
+    )
+    expect(fullSeen.asked).toHaveLength(0)
+
+    // 3. When permissionModes is ON, enforced session sets BOTH KETTU_PERMISSION_MODES and KETTU_PERMISSION_ENFORCED.
+    enabled = true
+    const managedOn = await connection.newSession(cwd, { enforcePermissions: true })
+    expect(managedOn.config.find((o) => o.category === 'mode')?.value).toBe('default')
+    expect(spawned[2]!.options.env[PERMISSION_GATE_VARIABLE]).toBe('1')
+    expect(spawned[2]!.options.env[PERMISSION_MODES_VARIABLE]).toBe('1')
+    expect(spawned[2]!.options.env[PERMISSION_ENFORCED_VARIABLE]).toBe('1')
+
+    await connection.closeSession(managed.sessionId)
+    await connection.closeSession(full.sessionId)
+    await connection.closeSession(managedOn.sessionId)
+  })
+})
+
+describe('Pi pi-subagents RPC contract, local .jsonl tailing, and standalone offline load (#5556)', () => {
+  it('intercepts subagent-async widgets, maps subagent tree, and protects wakeup handoff with backgroundRunning', async () => {
+    const { connection, spawned, cwd } = await connect({ version: '1.10.0' })
+    const opened = await connection.newSession(cwd)
+    const pi = spawned[0]!
+    const seen = watch()
+    connection.register(opened.sessionId, seen.target)
+
+    const singleId = piSubagentSessionId(opened.sessionId, ['run-01a2b3c4'])
+    const wfId = piSubagentSessionId(opened.sessionId, ['wf-09e8d7c6'])
+    const stepId = piSubagentSessionId(opened.sessionId, ['wf-09e8d7c6', 'review'])
+    expect(connection.rootOf(singleId)).toBe(opened.sessionId)
+    expect(connection.rootOf(stepId)).toBe(opened.sessionId)
+
+    const singleChild = watch()
+    const wfChild = watch()
+    const stepChild = watch()
+    singleChild.target.apply({
+      patches: [
+        {
+          op: 'session.update',
+          changes: {
+            subagent: { description: null, canCancel: false, stateKnown: true, stopReason: null },
+          },
+        },
+      ],
+      effects: [],
+    })
+    connection.register(singleId, singleChild.target)
+    connection.register(wfId, wfChild.target)
+    connection.register(stepId, stepChild.target)
+
+    // Send an ordinary widget plus a `subagent-async` machine snapshot.
+    pi.send({
+      type: 'extension_ui_request',
+      id: 'w-text',
+      method: 'setWidget',
+      widgetKey: 'my-widget',
+      widgetLines: ['Normal text'],
+    })
+    pi.send({
+      type: 'extension_ui_request',
+      id: 'w-async-1',
+      method: 'setWidget',
+      widgetKey: SUBAGENT_ASYNC_WIDGET_KEY,
+      widgetLines: [
+        `${SUBAGENT_ASYNC_PREFIX}${JSON.stringify({
+          kind: 'pi-subagents.async-status-snapshot',
+          version: 1,
+          runs: [
+            {
+              id: 'run-01a2b3c4',
+              kind: 'subagent',
+              label: 'scout',
+              state: 'running',
+              children: [
+                {
+                  id: 'run-01a2b3c4',
+                  kind: 'step',
+                  label: 'Map auth flow',
+                  state: 'running',
+                  progressText: 'Scanning src/auth/',
+                  agent: 'scout',
+                  model: 'anthropic/claude-sonnet-4',
+                  thinking: 'medium',
+                },
+              ],
+            },
+            {
+              id: 'wf-09e8d7c6',
+              kind: 'workflow',
+              label: 'worker, reviewer',
+              state: 'running',
+              children: [
+                {
+                  id: 'review',
+                  kind: 'step',
+                  label: 'Review diff',
+                  state: 'running',
+                  agent: 'reviewer',
+                  model: 'anthropic/claude-opus-4-8',
+                },
+              ],
+            },
+          ],
+        })}`,
+      ],
+    })
+
+    await vi.waitFor(() =>
+      expect(seen.effects.some((e) => e.kind === 'subagent' && e.sessionId === singleId)).toBe(
+        true,
+      ),
+    )
+
+    // Machine-protocol widget must NOT leak into SessionView.extensionUi; normal widget stays intact.
+    expect(seen.thread().session.extensionUi?.widgets).toEqual([
+      { key: 'my-widget', lines: ['Normal text'], placement: 'aboveEditor' },
+    ])
+
+    // Collapsed single subagent + workflow on parent; step child on workflow target.
+    expect(seen.effects).toContainEqual({
+      kind: 'subagent',
+      sessionId: singleId,
+      title: 'Map auth flow',
+      description: 'Scanning src/auth/',
+      canCancel: false,
+      state: { kind: 'running' },
+    })
+    expect(wfChild.effects).toContainEqual({
+      kind: 'subagent',
+      sessionId: stepId,
+      title: 'Review diff',
+      description: 'reviewer',
+      canCancel: false,
+      state: { kind: 'running' },
+    })
+    expect(singleChild.thread().session.subagent?.model).toBe('anthropic/claude-sonnet-4 (medium)')
+
+    // Background keep-alive is asserted while async runs are active.
+    expect(seen.effects).toContainEqual({
+      kind: 'backgroundRunning',
+      running: true,
+      listed: false,
+    })
+
+    // Clearing the async widget arms the handoff window (does NOT immediately emit false),
+    // and `agent_start` (from subagent-notify wakeup) flushes `backgroundRunning: false`.
+    pi.send({
+      type: 'extension_ui_request',
+      id: 'w-async-clear',
+      method: 'setWidget',
+      widgetKey: SUBAGENT_ASYNC_WIDGET_KEY,
+    })
+    await vi.waitFor(() =>
+      expect(
+        seen.effects.some(
+          (e) => e.kind === 'subagent' && e.sessionId === singleId && e.state?.kind === 'idle',
+        ),
+      ).toBe(true),
+    )
+    expect(seen.effects.some((e) => e.kind === 'backgroundRunning' && e.running === false)).toBe(
+      false,
+    )
+
+    pi.send({ type: 'agent_start' })
+    await vi.waitFor(() =>
+      expect(seen.effects).toContainEqual({
+        kind: 'backgroundRunning',
+        running: false,
+        listed: false,
+      }),
+    )
+
+    await connection.closeSession(opened.sessionId)
+  })
+
+  it('tails local fresh and fork .jsonl files incrementally and supports offline loadStandaloneSubagent without spawning Pi', async () => {
+    const { connection, spawned, cwd, agentDir } = await connect({ version: '1.10.0' })
+    const sessionsDir = path.join(agentDir, 'sessions')
+    const cwdDir = path.join(sessionsDir, folderName(await realpath(cwd).catch(() => cwd)))
+    await mkdir(cwdDir, { recursive: true })
+
+    const opened = await connection.newSession(cwd)
+    const pi = spawned[0]!
+    const parentFile = path.join(cwdDir, `2026-12-13T09-00-00-000Z_${opened.sessionId}.jsonl`)
+    const parentBase = parentFile.slice(0, -'.jsonl'.length)
+    pi.state = { ...pi.state, sessionFile: parentFile }
+
+    // Write parent .jsonl with shared prefix + a `display: false` subagent-notify record.
+    const forkFile = path.join(
+      parentBase,
+      'forks',
+      'run-fork-live',
+      '2026-12-13T09-01-00-000Z_child-fork-live.jsonl',
+    )
+    await mkdir(path.dirname(forkFile), { recursive: true })
+    await writeFile(
+      parentFile,
+      [
+        JSON.stringify({ type: 'session', version: 3, id: opened.sessionId, cwd }),
+        JSON.stringify({
+          type: 'message',
+          id: 'p_u1',
+          parentId: null,
+          message: { role: 'user', content: 'Parent history message' },
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'p_a1',
+          parentId: 'p_u1',
+          message: { role: 'assistant', content: [{ type: 'text', text: 'Parent answer' }] },
+        }),
+        JSON.stringify({
+          type: 'custom_message',
+          id: 'p_notify',
+          parentId: 'p_a1',
+          customType: 'subagent-notify',
+          content: 'Background task completed: **scout**',
+          display: false,
+          details: {
+            runs: [
+              {
+                runId: 'run-fork-live',
+                agent: 'scout',
+                status: 'completed',
+                source: 'async',
+                sessionValue: forkFile,
+              },
+            ],
+          },
+        }),
+      ].join('\n') + '\n',
+    )
+
+    // Fork child `.jsonl` copies `p_u1` and `p_a1` then appends its own turn.
+    await writeFile(
+      forkFile,
+      [
+        JSON.stringify({
+          type: 'session',
+          version: 3,
+          id: 'child-fork-live',
+          cwd,
+          parentSession: parentFile,
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'p_u1',
+          parentId: null,
+          message: { role: 'user', content: 'Parent history message' },
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'p_a1',
+          parentId: 'p_u1',
+          message: { role: 'assistant', content: [{ type: 'text', text: 'Parent answer' }] },
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'c_u1',
+          parentId: 'p_a1',
+          message: { role: 'user', content: 'Inspect token refresh flow' },
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'c_a1',
+          parentId: 'c_u1',
+          message: {
+            role: 'assistant',
+            provider: 'anthropic',
+            model: 'claude-sonnet-4',
+            content: [
+              { type: 'thinking', thinking: 'Checking auth module' },
+              { type: 'text', text: 'Found 3 refresh handlers.' },
+            ],
+          },
+        }),
+      ].join('\n') + '\n',
+    )
+
+    // Attach child target and open via `ensureSubagentLoaded`: must skip parent prefix and render own entries.
+    const childAcpId = piSubagentSessionId(opened.sessionId, ['run-fork-live'])
+    const childWatch = watch()
+    childWatch.target.apply({
+      patches: [
+        {
+          op: 'session.update',
+          changes: {
+            subagent: { description: null, canCancel: false, stateKnown: true, stopReason: null },
+          },
+        },
+      ],
+      effects: [],
+    })
+    connection.register(childAcpId, childWatch.target)
+    await connection.ensureSubagentLoaded(childAcpId, opened.sessionId)
+
+    const texts = childWatch
+      .entries()
+      .map((e) =>
+        e.kind === 'user'
+          ? e.content[0]
+          : e.kind === 'agent' || e.kind === 'thought'
+            ? e.markdown
+            : '',
+      )
+    expect(JSON.stringify(texts)).not.toContain('Parent history message')
+    expect(JSON.stringify(texts)).not.toContain('Parent answer')
+    expect(JSON.stringify(texts)).toContain('Inspect token refresh flow')
+    expect(JSON.stringify(texts)).toContain('Checking auth module')
+    expect(JSON.stringify(texts)).toContain('Found 3 refresh handlers.')
+    expect(childWatch.thread().session.subagent?.model).toBe('anthropic/claude-sonnet-4')
+
+    // Appending a new line streams incrementally into the child thread.
+    await appendFile(
+      forkFile,
+      `${JSON.stringify({
+        type: 'message',
+        id: 'c_a2',
+        parentId: 'c_a1',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'All checks verified.' }] },
+      })}\n`,
+    )
+    await connection.ensureSubagentLoaded(childAcpId, opened.sessionId)
+    expect(
+      childWatch.entries().some((e) => e.kind === 'agent' && e.markdown === 'All checks verified.'),
+    ).toBe(true)
+
+    await connection.closeSession(opened.sessionId)
+
+    // Cold offline `loadStandaloneSubagent` on a fresh connection with ZERO spawned Pi processes.
+    const cold = await connect({
+      version: '1.10.0',
+      env: { PI_CODING_AGENT_DIR: agentDir },
+    })
+    const offlineWatch = watch()
+    offlineWatch.target.apply({
+      patches: [
+        {
+          op: 'session.update',
+          changes: {
+            subagent: { description: null, canCancel: false, stateKnown: true, stopReason: null },
+          },
+        },
+      ],
+      effects: [],
+    })
+    cold.connection.register(childAcpId, offlineWatch.target)
+    await cold.connection.loadStandaloneSubagent(childAcpId, cwd)
+    expect(cold.spawned).toHaveLength(0)
+    expect(
+      offlineWatch
+        .entries()
+        .some((e) => e.kind === 'agent' && e.markdown === 'All checks verified.'),
+    ).toBe(true)
+    expect(
+      offlineWatch.entries().some((e) => e.kind === 'agent' && e.markdown === 'Parent answer'),
+    ).toBe(false)
+  })
+
+  it('falls back to /subagents-inspect-rpc when no local .jsonl exists and swallows emit-then-retract frames', async () => {
+    const { connection, spawned, cwd } = await connect({
+      version: '1.10.0',
+      script: (pi) => {
+        pi.handlers.prompt = (command) => {
+          const msg = String(command.message ?? '')
+          const match = /^\/subagents-inspect-rpc (\S+) (\S+)(?: (\S+))? --lines \d+$/.exec(msg)
+          if (match) {
+            const [, requestId, asyncId, childId] = match
+            const payload =
+              asyncId === 'run-expired01'
+                ? {
+                    kind: 'pi-subagents.inspect-reply',
+                    version: 1,
+                    requestId,
+                    asyncId,
+                    error: { code: 'stale', message: 'Artifacts expired.' },
+                  }
+                : {
+                    kind: 'pi-subagents.inspect-reply',
+                    version: 1,
+                    requestId,
+                    asyncId,
+                    ...(childId ? { childId } : {}),
+                    status: 'running',
+                    label: 'Remote reviewer',
+                    task: 'Review cache diff',
+                    messages: [
+                      { role: 'assistant', kind: 'toolCall', name: 'read', text: 'src/cache.ts' },
+                      { role: 'toolResult', kind: 'toolResult', name: 'read', text: 'export {}' },
+                      { role: 'assistant', kind: 'text', text: 'Looks solid so far.' },
+                    ],
+                    resolvedModel: { provider: 'anthropic', model: 'claude-opus-4-8' },
+                  }
+            // Emit-then-retract sequence matching `pi-subagents`.
+            setTimeout(() => {
+              pi.send({
+                type: 'extension_ui_request',
+                id: `insp-1-${requestId}`,
+                method: 'setWidget',
+                widgetKey: SUBAGENT_INSPECT_WIDGET_KEY,
+                widgetLines: [`${SUBAGENT_INSPECT_PREFIX}${JSON.stringify(payload)}`],
+              })
+              pi.send({
+                type: 'extension_ui_request',
+                id: `insp-2-${requestId}`,
+                method: 'setWidget',
+                widgetKey: SUBAGENT_INSPECT_WIDGET_KEY,
+              })
+            }, 5)
+            return { disposition: 'handled' }
+          }
+          return { disposition: 'started' }
+        }
+      },
+    })
+
+    const opened = await connection.newSession(cwd)
+    const pi = spawned[0]!
+    const parentWatch = watch()
+    connection.register(opened.sessionId, parentWatch.target)
+
+    const remoteId = piSubagentSessionId(opened.sessionId, ['wf-09e8d7c6', 'review'])
+    const remoteWatch = watch()
+    remoteWatch.target.apply({
+      patches: [
+        {
+          op: 'session.update',
+          changes: {
+            subagent: { description: null, canCancel: false, stateKnown: true, stopReason: null },
+          },
+        },
+      ],
+      effects: [],
+    })
+    connection.register(remoteId, remoteWatch.target)
+
+    await connection.ensureSubagentLoaded(remoteId, opened.sessionId)
+
+    expect(
+      pi
+        .sent('prompt')
+        .some((cmd) => String(cmd.message).includes('wf-09e8d7c6 review --lines 200')),
+    ).toBe(true)
+    expect(parentWatch.thread().session.extensionUi ?? null).toBeNull()
+    expect(parentWatch.entries()).toEqual([])
+    expect(remoteWatch.thread().session.subagent?.model).toBe('anthropic/claude-opus-4-8')
+    expect(
+      remoteWatch.entries().some((e) => e.kind === 'agent' && e.markdown === 'Looks solid so far.'),
+    ).toBe(true)
+
+    // Stale inspect error degrades gracefully to a warning notice without throwing.
+    const expiredId = piSubagentSessionId(opened.sessionId, ['run-expired01'])
+    const expiredWatch = watch()
+    connection.register(expiredId, expiredWatch.target)
+    await connection.ensureSubagentLoaded(expiredId, opened.sessionId)
+    expect(
+      expiredWatch
+        .entries()
+        .some(
+          (e) =>
+            e.kind === 'notice' &&
+            e.severity === 'warning' &&
+            e.description === 'Artifacts expired.',
+        ),
+    ).toBe(true)
+
     await connection.closeSession(opened.sessionId)
   })
 })

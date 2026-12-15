@@ -47,6 +47,7 @@ import {
 import type { DirectAddress } from '@shared/remote/protocol'
 import type { RelayReport } from '@shared/remote/status'
 import type { OwnRelayCheck } from '@shared/remote/own-relay'
+import { checkCustomProxyUrl, type ProxySettings } from '@shared/settings'
 import { connectPort, listenPorts } from '@shared/socket-port'
 import { publicKeyBytes } from '../remote-host/devices'
 import type { HostState } from './forked-host'
@@ -98,6 +99,8 @@ export interface DaemonStatus {
   debug?: { inspectors: DebugStatus['inspectors']; file: string | null } | null
   /** The Kettu relay, as Settings shows it; absent from older daemons. */
   relay?: RelayReport
+  /** Whether paired web clients may manage this daemon's relays, discovery, and device pairing. */
+  webRemoteAdmin?: boolean
   /** 已配对出向远端主机统计（总数与在线数）；旧版 daemon 缺省。 */
   remoteHosts?: { total: number; online: number }
 }
@@ -144,7 +147,7 @@ export interface ControlCalls {
    */
   'requests.get': {
     params: undefined
-    result: { event: DiscoveryRequestEvent; added: boolean } | null
+    result: { event: DiscoveryRequestEvent; added: boolean; addedName?: string } | null
   }
   /**
    * Subscribes this connection to live account discovery requests, returning any pending request
@@ -152,7 +155,7 @@ export interface ControlCalls {
    */
   'requests.subscribe': {
     params: undefined
-    result: { event: DiscoveryRequestEvent; added: boolean } | null
+    result: { event: DiscoveryRequestEvent; added: boolean; addedName?: string } | null
   }
   /** Answers it; `gone` when it was answered elsewhere first, or ended. */
   'requests.answer': {
@@ -177,6 +180,10 @@ export interface ControlCalls {
   'direct.remove': { params: DirectAddress; result: DirectReport }
   /** Enables or disables the cleartext LAN HTTP web client on the direct port. */
   'direct.web': { params: { enabled: boolean }; result: DirectReport }
+  /** Whether paired web clients may manage relays, discovery, and device pairing on this host. */
+  'web-admin.get': { params: undefined; result: WebAdminReport }
+  /** Enables or disables paired web client management of relays, discovery, and device pairing. */
+  'web-admin.set': { params: { enabled: boolean }; result: WebAdminReport }
   /** Whether devices may use this computer's terminal. */
   'terminal.get': { params: undefined; result: TerminalReport }
   /** Allows devices the terminal, or stops allowing it, which closes their terminals at once. */
@@ -252,10 +259,34 @@ export interface ControlCalls {
   'sync.setRequireExecutableGate': { params: { enabled: boolean }; result: ConfigSyncState }
   /** 重置云端 E2EE 加密库并递增代次。 */
   'sync.reset': { params: undefined; result: ConfigSyncState }
+  /** Reads the daemon's current proxy configuration and effective runtime proxy state. */
+  'proxy.get': { params: undefined; result: ProxyReport }
+  /** Updates the daemon's proxy configuration in settings.json and applies it live. */
+  'proxy.set': { params: { proxy: ProxySettings }; result: ProxyReport }
+}
+
+export interface ProxyReport {
+  mode: ProxySettings['mode']
+  /** Configured custom proxy URL with credentials redacted, or null when not in custom mode. */
+  url: string | null
+  /** Configured user bypass list (`proxy.noProxy`), or empty string when not in custom mode. */
+  noProxy: string
+  /** Effective proxy URL after applying mode & environment (credentials redacted), or null for direct. */
+  effectiveUrl: string | null
+  /** Effective `NO_PROXY` value including loopback and auto-bypassed ownRelay host, or null if no proxy active. */
+  effectiveNoProxy: string | null
+  /** Hostname/IP of the active self-hosted relay automatically added to `NO_PROXY`, or null if none. */
+  ownRelayHost: string | null
+  /** True when served by a live running daemon; false when read/written offline. */
+  live: boolean
 }
 
 export interface TerminalReport {
   allowed: boolean
+}
+
+export interface WebAdminReport {
+  enabled: boolean
 }
 
 /** What a computer adding this one over SSH connects with. */
@@ -414,6 +445,14 @@ const validators: { [M in ControlMethod]: (raw: unknown) => Params<M> } = {
   'direct.add': address,
   'direct.remove': address,
   'direct.web': (raw) => {
+    const { enabled } = record(raw)
+    if (typeof enabled !== 'boolean') {
+      throw new ControlError('invalid_params', 'enabled must be a boolean')
+    }
+    return { enabled }
+  },
+  'web-admin.get': none,
+  'web-admin.set': (raw) => {
     const { enabled } = record(raw)
     if (typeof enabled !== 'boolean') {
       throw new ControlError('invalid_params', 'enabled must be a boolean')
@@ -621,6 +660,62 @@ const validators: { [M in ControlMethod]: (raw: unknown) => Params<M> } = {
     return { enabled }
   },
   'sync.reset': none,
+  'proxy.get': none,
+  'proxy.set': (raw) => {
+    const { proxy } = record(raw)
+    if (typeof proxy !== 'object' || proxy === null || Array.isArray(proxy)) {
+      throw new ControlError('invalid_params', 'proxy must be an object')
+    }
+    const value = proxy as Record<string, unknown>
+    if (value.mode === 'environment' || value.mode === 'off') {
+      const extra = Object.keys(value).find((key) => key !== 'mode')
+      if (extra) throw new ControlError('invalid_params', `Unknown proxy field "${extra}"`)
+      return { proxy: { mode: value.mode } }
+    }
+    if (value.mode !== 'custom') {
+      throw new ControlError('invalid_params', 'proxy.mode must be environment, custom, or off')
+    }
+    const extra = Object.keys(value).find(
+      (key) => !['mode', 'url', 'noProxy', 'applyToBrowser'].includes(key),
+    )
+    if (extra) throw new ControlError('invalid_params', `Unknown proxy field "${extra}"`)
+    if (typeof value.url !== 'string' || value.url.length > 2048) {
+      throw new ControlError(
+        'invalid_params',
+        'proxy.url must be a string of at most 2048 characters',
+      )
+    }
+    const issue = checkCustomProxyUrl(value.url)
+    if (issue === 'socks-credentials') {
+      throw new ControlError(
+        'invalid_params',
+        'proxy.url cannot include SOCKS credentials; use an HTTP/HTTPS proxy or an unauthenticated local SOCKS bridge',
+      )
+    }
+    if (issue === 'invalid') {
+      throw new ControlError(
+        'invalid_params',
+        'proxy.url must be a proxy URL such as http://proxy.example.com:8080',
+      )
+    }
+    if (typeof value.noProxy !== 'string' || value.noProxy.length > 4096) {
+      throw new ControlError(
+        'invalid_params',
+        'proxy.noProxy must be a string of at most 4096 characters',
+      )
+    }
+    if (value.applyToBrowser !== undefined && typeof value.applyToBrowser !== 'boolean') {
+      throw new ControlError('invalid_params', 'proxy.applyToBrowser must be a boolean')
+    }
+    return {
+      proxy: {
+        mode: 'custom',
+        url: value.url.trim(),
+        noProxy: value.noProxy.trim(),
+        ...(value.applyToBrowser ? { applyToBrowser: true } : {}),
+      },
+    }
+  },
 }
 
 export interface ControlServer {

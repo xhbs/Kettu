@@ -286,6 +286,28 @@ export function KettuEventLine({
       </div>
     )
   }
+  if (event.kind === 'inbox_answer') {
+    const text = event.label
+      ? event.note
+        ? t('kettuEvent.inboxAnswer.withLabelAndNote', { label: event.label, note: event.note })
+        : t('kettuEvent.inboxAnswer.withLabel', { label: event.label })
+      : event.note
+        ? t('kettuEvent.inboxAnswer.withNote', { note: event.note })
+        : t('kettuEvent.inboxAnswer.bare')
+    return (
+      <div className={cn('ks-botevent', className)} data-selectable="">
+        <HugeiconsIcon
+          icon={CheckmarkCircle02Icon}
+          strokeWidth={1.9}
+          aria-hidden
+          className="size-3.5"
+        />
+        <span className="min-w-0 truncate" title={text}>
+          {text}
+        </span>
+      </div>
+    )
+  }
   const title = sender?.title ?? from.title
   const displayTitle = from.hostName ? `${from.hostName} · ${title}` : title
   const icon =
@@ -306,11 +328,12 @@ export function KettuEventLine({
       {sender ? (
         <button
           type="button"
-          className="max-w-[60%] shrink-0 truncate rounded-sm font-medium text-secondary outline-none hover:underline focus-visible:underline"
+          className="inline-flex max-w-[60%] shrink-0 items-center gap-1.5 rounded-sm font-medium text-secondary outline-none hover:underline focus-visible:underline"
           title={t('kettuEvent.workAsks.open', { title: displayTitle })}
           onClick={() => openSession(sender.id, sender.projectPath)}
         >
-          {displayTitle}
+          <AgentMark agent={sender.agentId} size={13} hostId={hostOfSession(sender)} />
+          <span className="min-w-0 truncate">{displayTitle}</span>
         </button>
       ) : (
         <b className="max-w-[60%] shrink-0 truncate">{displayTitle}</b>
@@ -364,11 +387,12 @@ export function ReportLine({
         {sender ? (
           <button
             type="button"
-            className="flex min-w-0 items-center gap-1 rounded-sm font-medium text-foreground outline-none hover:underline focus-visible:underline"
+            className="flex min-w-0 items-center gap-1.5 rounded-sm font-medium text-foreground outline-none hover:underline focus-visible:underline"
             aria-label={display.openLabel}
             title={display.openLabel}
             onClick={() => openSessionReport(sender, ended)}
           >
+            <AgentMark agent={sender.agentId} size={13} hostId={hostOfSession(sender)} />
             <span className="truncate">{displayTitle}</span>
             {display.roundLabel && (
               <span className="shrink-0 font-normal text-muted-foreground tabular-nums">

@@ -1,10 +1,13 @@
+import { useCallback } from 'react'
 import { create } from 'zustand'
 import type { Platform } from '@shared/platform'
 import type { DiscoveredHost, DiscoveredHosts } from '@shared/remote/discovery'
 import {
   hostDisplayName,
+  hostOriginalName,
   isHostOnline,
   normalizeHostDisplayName,
+  resolveHostDisplayLabel,
   type HostConnection,
   type HostsStatus,
   type HostStatus,
@@ -111,10 +114,11 @@ export const dismissSshUpdate = (id: string): void => setSshUpdate(id, null)
 
 function toOtherHost(host: HostStatus): OtherHost {
   const displayName = hostDisplayName(host)
+  const original = hostOriginalName(host)
   return {
     id: host.id,
     name: displayName,
-    ...(host.displayName && host.displayName !== host.name ? { hostName: host.name } : {}),
+    ...(original ? { hostName: original } : {}),
     platform: host.platform,
     version: host.version,
     connection: host.connection,
@@ -125,19 +129,22 @@ function toOtherHost(host: HostStatus): OtherHost {
 
 /**
  * Effective label for this computer in sidebar headers and host selectors:
- * uses the explicit custom local name (`remote.name`) when set, otherwise falls back to
- * the localized default label (such as "This computer" / "This Mac").
+ * uses the explicit custom local name (`remote.name`) when set, otherwise the system name when
+ * `bySystemName` (`appearance.thisComputerName`), else the localized default label (such as
+ * "This computer").
  */
 export function localHostLabel(
   customName: string | null | undefined,
   self: Pick<HostsStatus['self'], 'name' | 'systemName'> | null | undefined,
   fallback: string,
+  bySystemName = false,
 ): string {
   const trimmed = customName?.trim()
   if (trimmed) return trimmed
   const selfName = self?.name?.trim()
   const systemName = self?.systemName?.trim()
   if (selfName && systemName && selfName !== systemName) return selfName
+  if (bySystemName && systemName) return systemName
   return fallback
 }
 
@@ -158,8 +165,11 @@ export function nextLocalHostName(
 /** Reactive label for this computer across sidebar headers and host selectors. */
 export function useLocalHostLabel(fallback: string): string {
   const customName = useSettingsStore((s) => s.settings.remote.name)
+  const bySystemName = useSettingsStore(
+    (s) => s.settings.appearance.thisComputerName === 'systemName',
+  )
   const self = useHostsStore((s) => s.status?.self ?? null)
-  return localHostLabel(customName, self, fallback)
+  return localHostLabel(customName, self, fallback, bySystemName)
 }
 
 const sortedStatusHostsCache = new WeakMap<readonly HostStatus[], OtherHost[]>()
@@ -192,6 +202,54 @@ export function useOtherHosts(): OtherHost[] {
 export function useOtherHost(hostId: string | null): OtherHost | null {
   return useHostsStore((s) =>
     hostId === null ? null : (otherHosts(s).find((h) => h.id === hostId) ?? null),
+  )
+}
+
+/**
+ * Resolves a host's live UI display label from `useHostsStore` (or a provided store snapshot),
+ * preferring live `hostDisplayName` over any stale snapshot string. When `homeHostId` is non-null,
+ * a null `hostId` resolves that remote home host's own display name.
+ */
+export function resolveHostLabel(
+  hostId: string | null | undefined,
+  fallback?: string | null,
+  options?: {
+    homeHostId?: string | null
+    state?: Pick<HostsStore, 'status' | 'kept'>
+  },
+): string {
+  const state = options?.state ?? useHostsStore.getState()
+  return resolveHostDisplayLabel(
+    {
+      self: state.status?.self ?? null,
+      hosts: state.status?.hosts ?? null,
+      kept: state.kept,
+    },
+    hostId,
+    fallback,
+    options?.homeHostId ?? null,
+  )
+}
+
+/** Reactive live display label for a host id; re-renders only when the resolved label changes. */
+export function useResolvedHostLabel(
+  hostId: string | null | undefined,
+  fallback?: string | null,
+  homeHostId: string | null = null,
+): string {
+  return useHostsStore((state) => resolveHostLabel(hostId, fallback, { homeHostId, state }))
+}
+
+/** Reactive label resolver for lists of targets or grants sharing a Bot home host. */
+export function useResolveHostLabel(
+  homeHostId: string | null = null,
+): (hostId: string | null | undefined, fallback?: string | null) => string {
+  const status = useHostsStore((s) => s.status)
+  const kept = useHostsStore((s) => s.kept)
+  return useCallback(
+    (hostId: string | null | undefined, fallback?: string | null) =>
+      resolveHostLabel(hostId, fallback, { homeHostId, state: { status, kept } }),
+    [homeHostId, status, kept],
   )
 }
 
@@ -313,10 +371,10 @@ export function allowsTerminal(hostId: string | null): boolean {
 }
 
 /** Whether a project's terminal opens, as `allowsTerminal` says of its host. */
-export function useTerminalAllowed(projectPath: string): boolean {
-  const hostId = hostOfPath(projectPath)
+export function useTerminalAllowed(projectPath: string | null): boolean {
+  const hostId = projectPath ? hostOfPath(projectPath) : null
   // Read again on each change of the status, which the set follows.
-  return useHostsStore((s) => (s.status, allowsTerminal(hostId)))
+  return useHostsStore((s) => (s.status, projectPath !== null && allowsTerminal(hostId)))
 }
 
 function noteStatus(status: HostsStatus): void {
@@ -331,14 +389,17 @@ export function initHosts(): void {
     if (!status.hosts) return
     writeJson(
       KEPT_KEY,
-      status.hosts.map((host) => ({
-        id: host.id,
-        name: hostDisplayName(host),
-        ...(host.displayName && host.displayName !== host.name ? { hostName: host.name } : {}),
-        platform: host.platform,
-        version: host.version,
-        lastOnlineAt: host.lastOnlineAt,
-      })),
+      status.hosts.map((host) => {
+        const original = hostOriginalName(host)
+        return {
+          id: host.id,
+          name: hostDisplayName(host),
+          ...(original ? { hostName: original } : {}),
+          platform: host.platform,
+          version: host.version,
+          lastOnlineAt: host.lastOnlineAt,
+        }
+      }),
     )
   })
 }

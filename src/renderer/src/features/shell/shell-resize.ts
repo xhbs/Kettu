@@ -10,20 +10,51 @@ interface SharedWatcher {
 }
 
 const watchers = new WeakMap<Element, SharedWatcher>()
+const activeDrags = new WeakMap<Element, number>()
+let cachedAppRoot: Element | null = null
 
 function resolveAppRoot(element: Element | null | undefined): Element | null {
   if (element) {
     return element.closest(SHELL_APP_SELECTOR)
   }
+  if (cachedAppRoot?.isConnected) return cachedAppRoot
   if (typeof document === 'undefined') return null
-  return document.querySelector(SHELL_APP_SELECTOR)
+  cachedAppRoot = document.querySelector(SHELL_APP_SELECTOR)
+  return cachedAppRoot
+}
+
+/**
+ * Marks the enclosing `.ui-as-app` root as actively resizing (`data-resizing`) for the duration of
+ * a shell or outer panel divider drag and returns an idempotent release function. Reference-counted
+ * per shell root so overlapping drags cannot clear `data-resizing` early.
+ */
+export function beginShellResize(element?: Element | null): () => void {
+  const app = resolveAppRoot(element)
+  if (!app) return () => {}
+  const count = activeDrags.get(app) ?? 0
+  activeDrags.set(app, count + 1)
+  if (count === 0) {
+    app.setAttribute('data-resizing', '')
+  }
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    const current = activeDrags.get(app) ?? 0
+    if (current <= 1) {
+      activeDrags.delete(app)
+      app.removeAttribute('data-resizing')
+    } else {
+      activeDrags.set(app, current - 1)
+    }
+  }
 }
 
 /** Whether `element` sits inside (or the document currently has) an actively resizing AppShell. */
 export function isShellResizing(element?: Pick<Element, 'closest'> | null): boolean {
   if (element) return element.closest(SHELL_RESIZE_SELECTOR) !== null
-  if (typeof document === 'undefined') return false
-  return document.querySelector(SHELL_RESIZE_SELECTOR) !== null
+  const app = resolveAppRoot(null)
+  return app !== null && app.hasAttribute('data-resizing')
 }
 
 /**

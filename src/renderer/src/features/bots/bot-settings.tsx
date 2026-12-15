@@ -39,9 +39,9 @@ import {
   BOT_HANDLE_RE,
   BOT_NAME_CHARS,
   BOT_TERMINAL_STATUSES,
-  DEFAULT_BOT_CHAT_LEVEL,
   DEFAULT_BOT_LIMITS,
   botChats,
+  botShowsWorkInProjects,
   isBotPlaceGrant,
   normalizeBotCollab,
   normalizeBotNotify,
@@ -49,6 +49,7 @@ import {
   type BotChanges,
   type BotGrant,
   type BotGrantAsk,
+  type BotGrantLevel,
   type BotHandoffView,
   type BotHostTarget,
   type BotMcpToolGrant,
@@ -93,7 +94,7 @@ import {
 import { EmptyRow, GroupLabel, GroupNote, RowGroup } from '@renderer/features/settings/rows'
 import { ensureBotHostRoute } from '@renderer/lib/bot-ui-state'
 import { mediumAgo, storageBytes } from '@renderer/lib/format'
-import { errorMessage, host } from '@renderer/lib/host'
+import { botHost, errorMessage, host } from '@renderer/lib/host'
 import { onHost } from '@renderer/lib/host-paths'
 import { fileManagerName, isWeb } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
@@ -106,6 +107,7 @@ import {
 import { useBackLayersStore } from '@renderer/stores/back-layers'
 import { openBotColumn } from '@renderer/stores/bot-panel'
 import { useBotsStore } from '@renderer/stores/bots'
+import { useResolvedHostLabel, useResolveHostLabel } from '@renderer/stores/hosts'
 import { useOverlayStore } from '@renderer/stores/overlays'
 import { useRoutinesStore } from '@renderer/stores/routines'
 import {
@@ -531,10 +533,10 @@ function useSave(botId: string) {
 
 function useHomeName(botId: string): string {
   const { t } = useTranslation('bots')
-  const home = useBotsStore((s) => s.homes[botId] ?? null)
+  const home = useBotsStore((s) => s.homes[botId] ?? null) ?? botHost(botId)
   const targets = useBotsStore((s) => ((s.targetsHome ?? null) === home ? s.targets : null))
   const local = targets?.find((h) => h.hostId === null)?.name
-  return local ?? (home === null ? t('thisComputer') : '')
+  return useResolvedHostLabel(null, local ?? (home === null ? t('thisComputer') : ''), home)
 }
 
 /** 归属于当前 Bot 的定时任务列表。 */
@@ -787,6 +789,59 @@ function BotIdentity({ bot, homeName }: { bot: BotView; homeName: string }) {
   )
 }
 
+function ChatModeRow({ bot, home }: { bot: BotView; home: string | null }) {
+  const { t } = useTranslation('bots')
+  const save = useSave(bot.id)
+  const [saving, setSaving] = useState(false)
+  const entry = useAgentOptionsStore((s) => optionsOn(s, home)[bot.agentId])
+  const loaded = useAgentOptionsStore((s) => optionsLoaded(s, home))
+  const read = useAgentOptionsStore((s) => s.firstReads[agentKey(home, bot.agentId)])
+  const known = !!entry && !entry.provisional
+  useEffect(() => {
+    if (loaded && !known) void readFirstOptions(home, bot.agentId)
+  }, [home, bot.agentId, loaded, known])
+  const config = useStartConfig(bot.agentId, undefined, home)
+  const mode = config?.find((option) => option.category === 'mode' && isSelect(option))
+  const choices = mode && isSelect(mode) ? mode.choices : []
+  const stored = bot.chatMode ?? ''
+  const loading = !loaded || read?.reading === true
+  return (
+    <PlainRow name={t('manage.chatMode')} line={t('manage.chatModeHint')}>
+      <SettingSelect
+        label={t('manage.chatMode')}
+        value={stored}
+        disabled={saving || loading || (choices.length === 0 && !stored)}
+        options={[
+          { value: '', label: loading ? t('manage.chatModeLoading') : t('manage.chatModeDefault') },
+          ...choices.map((choice) => ({
+            value: choice.value,
+            label: choice.name,
+            hint: choice.description,
+            danger: isFullAccessMode(choice.value),
+          })),
+          ...(stored && !choices.some((choice) => choice.value === stored)
+            ? [{ value: stored, label: stored, danger: isFullAccessMode(stored) }]
+            : []),
+        ]}
+        onChange={(chatMode) => {
+          setSaving(true)
+          void save({ chatMode: chatMode || null }).finally(() => setSaving(false))
+        }}
+      />
+      {!loading && choices.length === 0 && (
+        <span role="status" className="text-tertiary">
+          {t('manage.chatModeUnavailable')}
+        </span>
+      )}
+      {read?.error && (
+        <SetButton onClick={() => void readFirstOptions(home, bot.agentId, true)}>
+          {t('manage.chatModeRetry')}
+        </SetButton>
+      )}
+    </PlainRow>
+  )
+}
+
 function RoleSection({ bot, homeName }: { bot: BotView; homeName: string }) {
   const { t } = useTranslation('bots')
   const save = useSave(bot.id)
@@ -914,58 +969,12 @@ function RoleSection({ bot, homeName }: { bot: BotView; homeName: string }) {
 
 // ---------- 2. Model (Default Agent/Model/Effort + Chat Permission Level) ----------
 
-function ChatModeRow({ bot, home }: { bot: BotView; home: string | null }) {
-  const { t } = useTranslation('bots')
-  const save = useSave(bot.id)
-  const [saving, setSaving] = useState(false)
-  const entry = useAgentOptionsStore((s) => optionsOn(s, home)[bot.agentId])
-  const loaded = useAgentOptionsStore((s) => optionsLoaded(s, home))
-  const read = useAgentOptionsStore((s) => s.firstReads[agentKey(home, bot.agentId)])
-  const known = !!entry && !entry.provisional
-  useEffect(() => {
-    if (loaded && !known) void readFirstOptions(home, bot.agentId)
-  }, [home, bot.agentId, loaded, known])
-  const config = useStartConfig(bot.agentId, undefined, home)
-  const mode = config?.find((option) => option.category === 'mode' && isSelect(option))
-  const choices = mode && isSelect(mode) ? mode.choices : []
-  const stored = bot.chatMode ?? ''
-  const loading = !loaded || read?.reading === true
-  return (
-    <PlainRow name={t('manage.chatMode')} line={t('manage.chatModeHint')}>
-      <SettingSelect
-        label={t('manage.chatMode')}
-        value={stored}
-        disabled={saving || loading || (choices.length === 0 && !stored)}
-        options={[
-          { value: '', label: loading ? t('manage.chatModeLoading') : t('manage.chatModeDefault') },
-          ...choices.map((choice) => ({
-            value: choice.value,
-            label: choice.name,
-            hint: choice.description,
-            danger: isFullAccessMode(choice.value),
-          })),
-          ...(stored && !choices.some((choice) => choice.value === stored)
-            ? [{ value: stored, label: stored, danger: isFullAccessMode(stored) }]
-            : []),
-        ]}
-        onChange={(chatMode) => {
-          setSaving(true)
-          void save({ chatMode: chatMode || null }).finally(() => setSaving(false))
-        }}
-      />
-      {!loading && choices.length === 0 && (
-        <span role="status" className="text-tertiary">
-          {t('manage.chatModeUnavailable')}
-        </span>
-      )}
-      {read?.error && (
-        <SetButton onClick={() => void readFirstOptions(home, bot.agentId, true)}>
-          {t('manage.chatModeRetry')}
-        </SetButton>
-      )}
-    </PlainRow>
-  )
-}
+const CHAT_LEVEL_FOLLOW_AGENT = 'follow_agent' as const
+type ChatLevelChoice = typeof CHAT_LEVEL_FOLLOW_AGENT | BotGrantLevel
+const CHAT_LEVEL_CHOICES: readonly ChatLevelChoice[] = [
+  CHAT_LEVEL_FOLLOW_AGENT,
+  ...BOT_GRANT_LEVELS,
+]
 
 function ModelSection({ bot, home }: { bot: BotView; home: string | null }) {
   const { t } = useTranslation('bots')
@@ -983,16 +992,22 @@ function ModelSection({ bot, home }: { bot: BotView; home: string | null }) {
           className="kbs-agent-field"
         />
       </PlainRow>
-      <ChatModeRow key={bot.agentId} bot={bot} home={home} />
       <PlainRow name={t('manage.chatLevel')} line={t('manage.chatLevelHint')}>
-        <LevelMenu
+        <LevelMenu<ChatLevelChoice>
           label={t('manage.chatLevel')}
-          value={bot.chatLevel ?? DEFAULT_BOT_CHAT_LEVEL}
-          levels={BOT_GRANT_LEVELS}
-          words={(level) => t(`grants.levels.${level}`)}
-          onChange={(chatLevel) => void save({ chatLevel })}
+          value={bot.chatLevel ?? CHAT_LEVEL_FOLLOW_AGENT}
+          levels={CHAT_LEVEL_CHOICES}
+          words={(level) =>
+            level === CHAT_LEVEL_FOLLOW_AGENT
+              ? t('manage.chatLevelFollowAgent')
+              : t(`grants.levels.${level}`)
+          }
+          onChange={(choice) =>
+            void save({ chatLevel: choice === CHAT_LEVEL_FOLLOW_AGENT ? null : choice })
+          }
         />
       </PlainRow>
+      {bot.chatLevel === undefined && <ChatModeRow key={bot.agentId} bot={bot} home={home} />}
     </RowGroup>
   )
 }
@@ -1011,8 +1026,15 @@ function PendingGrantAskRow({ bot, ask }: { bot: BotView; ask: BotGrantAsk }) {
   const targetEntry = useEntry(ask.sessionId, ask.entryId, 'bot_target_access')
   const [busy, setBusy] = useState(false)
 
+  const botHome = useBotsStore((s) => s.homes[bot.id] ?? null) ?? botHost(bot.id)
+  const askHostId = ask.ssh
+    ? undefined
+    : ask.hostId !== undefined
+      ? ask.hostId
+      : targetEntry?.hostId
+  const hostName = useResolvedHostLabel(askHostId, ask.hostName, botHome)
   const chat = botChats(bot).find((item) => item.sessionId === ask.sessionId)
-  const name = ask.ssh?.alias ?? ask.projectName ?? ask.hostName
+  const name = ask.ssh?.alias ?? ask.projectName ?? hostName
   const minutesLeft = Math.max(0, Math.ceil((ask.expiresAt - now) / 60_000))
   const requestedPath = targetEntry?.requestedProjectPath ?? null
   const canAnswerSsh = Boolean(ask.ssh)
@@ -1079,7 +1101,7 @@ function PendingGrantAskRow({ bot, ask }: { bot: BotView; ask: BotGrantAsk }) {
       ? t('targetAccess.askRowRegisterProject', { name })
       : t('targetAccess.askRow', { what, name })
   const meta = [
-    ask.hostName,
+    hostName,
     ...(minutesLeft > 0 ? [t('profile.expiresIn', { count: minutesLeft })] : []),
   ]
     .filter(Boolean)
@@ -1192,6 +1214,7 @@ function AccessSection({
   const row = ({ grant, index }: { grant: BotGrant; index: number }) => (
     <GrantRow
       key={index}
+      home={home}
       grant={grant}
       targets={targets}
       servers={servers}
@@ -1234,6 +1257,18 @@ function AccessSection({
           {places.map(row)}
           {add(['projects', 'ssh'], t('grants.addProjects'))}
         </GrantsCard>
+      </Section>
+      <Section label={t('manage.projectSidebar')}>
+        <PlainRow
+          name={t('manage.showWorkInProjects')}
+          line={t('manage.showWorkInProjectsHint', { name: bot.name })}
+        >
+          <SettingSwitch
+            label={t('manage.showWorkInProjects')}
+            checked={botShowsWorkInProjects(bot)}
+            onChange={(on) => void save({ showWorkInProjects: on })}
+          />
+        </PlainRow>
       </Section>
       <Section label={t('manage.sshServers')} count={ssh.length || undefined}>
         <GrantsCard>
@@ -1296,9 +1331,13 @@ function AccessSection({
               <SetButton
                 variant="ghost"
                 onClick={() =>
-                  void revealWorkspace(bot.id).catch((error: unknown) =>
-                    toast(errorMessage(error), undefined, { tone: 'warning' }),
-                  )
+                  void revealWorkspace(bot.id)
+                    .then((res) => {
+                      if (!res.ok) toast(t('space.revealFailed'), undefined, { tone: 'warning' })
+                    })
+                    .catch((error: unknown) =>
+                      toast(errorMessage(error), undefined, { tone: 'warning' }),
+                    )
                 }
               >
                 {t('manage.showIn', { name: fileManagerName() })}
@@ -1767,11 +1806,19 @@ function ComputerSection({
   const moveHome = useBotsStore((s) => s.moveHome)
   const refreshTargets = useBotsStore((s) => s.refreshTargets)
   const targets = useBotsStore((s) => s.targets)
+  const resolveTargetName = useResolveHostLabel(home)
   const target = targets.find((h) => h.hostId === null)
-  const homes = useMemo(() => targets.filter((h) => h.hostId !== null && h.online), [targets])
+  const homes = useMemo(
+    () =>
+      targets
+        .filter((h) => h.hostId !== null && h.online)
+        .map((h) => ({ ...h, name: resolveTargetName(h.hostId, h.name) })),
+    [targets, resolveTargetName],
+  )
   const requestsById = useBotsStore((s) => s.requestsById)
   const [moveTo, setMoveTo] = useState<BotHostTarget | null>(null)
   const [moving, setMoving] = useState(false)
+  const moveToName = moveTo ? resolveTargetName(moveTo.hostId, moveTo.name) : ''
 
   useEffect(() => {
     void refreshTargets(home)
@@ -1789,7 +1836,7 @@ function ComputerSection({
       setMoveTo(null)
       closeBotManage()
       openNewSession(null, null)
-      toast(t('manage.movedToast', { name: bot.name, host: moveTo.name }), undefined, {
+      toast(t('manage.movedToast', { name: bot.name, host: moveToName }), undefined, {
         tone: 'success',
       })
     } catch (error) {
@@ -1831,7 +1878,7 @@ function ComputerSection({
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {t('manage.moveConfirmTitle', { name: bot.name, host: moveTo?.name ?? '' })}
+              {t('manage.moveConfirmTitle', { name: bot.name, host: moveToName })}
             </AlertDialogTitle>
             <AlertDialogDescription>{t('manage.moveConfirmBody')}</AlertDialogDescription>
           </AlertDialogHeader>

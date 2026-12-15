@@ -11,9 +11,17 @@ import {
   botChatOfSession,
   botRequestChatSession,
   isBotRequestAwaitingApproval,
+  isBotWorkProjectVisible,
   type BotRequest,
   type BotView,
 } from '@shared/bots'
+import {
+  OVERVIEW_ACTIVE_STATES,
+  OVERVIEW_STATES,
+  type OverviewActiveState,
+  type OverviewState,
+  type RecentOverviewCandidate,
+} from '@shared/overview-sessions'
 import type { RoutineRun, RoutineView } from '@shared/routines'
 import type { AgentId } from '@shared/thread'
 import type { StepState, TaskSummary } from '@shared/workflow'
@@ -21,9 +29,13 @@ import { joinBackground, type Background } from '@renderer/features/sidebar/row-
 import { hostOfPath } from '@renderer/lib/host-paths'
 import type { SessionNode } from '@renderer/stores/sessions'
 
-/** In the order the page lists them: what is done and waits to be taken comes first. */
-export const STATES = ['ready', 'you', 'running', 'waiting', 'stopped'] as const
-export type OverviewState = (typeof STATES)[number]
+/** Active Overview row states pinned ahead of recent history. */
+export const ACTIVE_STATES = OVERVIEW_ACTIVE_STATES
+export type { OverviewActiveState }
+
+/** In the order the page lists them: active work first, then recent sessions. */
+export const STATES = OVERVIEW_STATES
+export type { OverviewState }
 
 export type StepLook = 'done' | 'running' | 'you' | 'error' | 'waiting' | 'todo'
 
@@ -125,7 +137,7 @@ export function sessionBackground(node: SessionNode): Background | null {
 }
 
 /** State for an expanded sub-session row in Overview; null when idle. */
-export function childSessionState(node: SessionNode): Exclude<OverviewState, 'ready'> | null {
+export function childSessionState(node: SessionNode): Exclude<OverviewActiveState, 'ready'> | null {
   const { summary } = node
   if (node.permissionCount > 0) return 'you'
   if (summary.attention === 'error' || summary.status === 'failed') return 'stopped'
@@ -142,26 +154,32 @@ export interface OverviewRowsOptions {
   routines?: Record<string, RoutineView>
   /** 全量会话摘要表，用于关联定时任务运行会话、收集子会话以及防重。 */
   sessionsById?: Record<string, SessionSummary>
+  /** Optional pre-filtered active sessions to avoid scanning all sessions for routine fallback. */
+  routineSessions?: readonly SessionSummary[]
+  /** Optional indexed child lookup to avoid scanning all sessions when building standalone nodes. */
+  getChildren?: (parentId: string) => readonly SessionSummary[]
   /** 解析定时任务所属主机 ID，供无项目定时任务识别远端主机归属。 */
   routineHostOf?: (routineId: string) => string | null
 }
 
-/** 将一条定时任务运行会话摘要组装为 `SessionNode`，附带其未归档子会话与子代理。 */
+/** Builds a `SessionNode` with its non-archived children and sub-agents. */
 function buildStandaloneSessionNode(
   summary: SessionSummary,
-  sessionsById: Record<string, SessionSummary> | undefined,
+  sessionsById: Readonly<Record<string, SessionSummary>> | undefined,
+  getChildren?: (parentId: string) => readonly SessionSummary[],
   seen = new Set<string>(),
 ): SessionNode {
   seen.add(summary.id)
-  const direct = sessionsById
-    ? Object.values(sessionsById).filter(
-        (item) => item.parentId === summary.id && !item.archivedAt && !seen.has(item.id),
-      )
-    : []
+  const rawChildren = getChildren
+    ? getChildren(summary.id)
+    : sessionsById
+      ? Object.values(sessionsById).filter((item) => item.parentId === summary.id)
+      : []
+  const direct = rawChildren.filter((item) => !item.archivedAt && !seen.has(item.id))
   const subagents = direct.filter((item) => item.origin === 'subagent')
   const children = direct
     .filter((item) => item.origin !== 'subagent')
-    .map((item) => buildStandaloneSessionNode(item, sessionsById, seen))
+    .map((item) => buildStandaloneSessionNode(item, sessionsById, getChildren, seen))
   const ownRunning = isActivelyRunning(summary)
   const subagentWaiting = subagents.reduce((sum, item) => sum + item.permissionCount, 0)
   const subagentRunning = subagents.some((item) => isActivelyRunning(item))
@@ -331,6 +349,11 @@ export function overviewRows(
   for (const node of botWorkNodes) {
     const state = sessionState(node, workCtx)
     if (!state) continue
+    // `bot_private` 工作会话对外面总览隐藏（仅保留未被主对话覆盖的直审审批项，避免遗漏阻塞审批）。
+    if (state !== 'you') {
+      const bot = node.summary.bot?.botId ? bots?.[node.summary.bot.botId] : undefined
+      if (!isBotWorkProjectVisible(node.summary, bot)) continue
+    }
     rows.push({
       kind: 'session',
       key: `session:${node.summary.id}`,
@@ -361,7 +384,9 @@ export function overviewRows(
         continue
       }
       if (run.sessionId && seenSessionIds.has(run.sessionId)) continue
-      const node = summary ? buildStandaloneSessionNode(summary, sessionsById) : null
+      const node = summary
+        ? buildStandaloneSessionNode(summary, sessionsById, options?.getChildren)
+        : null
       const projectPath = summary?.projectPath ?? routine.projectPath ?? ''
       const hostId =
         (summary ? hostOfPath(summary.projectPath) : null) ??
@@ -385,7 +410,8 @@ export function overviewRows(
   }
   // 兜底：当定时任务列表尚未加载完毕，但本地已有正在运行的 `origin === 'routine'` 实时会话摘要时同样露出。
   if (sessionsById) {
-    for (const summary of Object.values(sessionsById)) {
+    const routineCandidates = options?.routineSessions ?? Object.values(sessionsById)
+    for (const summary of routineCandidates) {
       if (summary.origin !== 'routine' || summary.archivedAt != null) continue
       if (seenSessionIds.has(summary.id)) continue
       if (summary.permissionCount > 0 || summary.status === 'awaiting_permission') continue
@@ -394,7 +420,7 @@ export function overviewRows(
       const matchedRoutine = routineId ? routines?.[routineId] : undefined
       // 若定时任务表已知该任务且其活动运行已结束或转为等待审批，以权威状态为准避免过期摘要滞留。
       if (matchedRoutine && !isRunningRoutineRun(matchedRoutine.activeRun)) continue
-      const node = buildStandaloneSessionNode(summary, sessionsById)
+      const node = buildStandaloneSessionNode(summary, sessionsById, options?.getChildren)
       rows.push({
         kind: 'session',
         key: `session:${summary.id}`,
@@ -411,6 +437,37 @@ export function overviewRows(
   return rows.sort(
     (a, b) => STATES.indexOf(a.state) - STATES.indexOf(b.state) || b.updatedAt - a.updatedAt,
   )
+}
+
+/** Converts selected non-active recent candidates into Overview rows with state `recent`. */
+export function recentOverviewRows(
+  candidates: readonly RecentOverviewCandidate[],
+  sessionsById: Readonly<Record<string, SessionSummary>>,
+  getChildren?: (parentId: string) => readonly SessionSummary[],
+): OverviewRow[] {
+  return candidates.map((candidate): OverviewRow => {
+    if (candidate.kind === 'task') {
+      return {
+        kind: 'task',
+        key: `task:${candidate.task.id}`,
+        state: 'recent',
+        task: candidate.task,
+        projectPath: candidate.task.projectPath,
+        hostId: hostOfPath(candidate.task.projectPath),
+        updatedAt: candidate.task.updatedAt,
+      }
+    }
+    const node = buildStandaloneSessionNode(candidate.summary, sessionsById, getChildren)
+    return {
+      kind: 'session',
+      key: `session:${candidate.summary.id}`,
+      state: 'recent',
+      node,
+      projectPath: candidate.summary.projectPath,
+      hostId: hostOfPath(candidate.summary.projectPath),
+      updatedAt: candidate.summary.updatedAt,
+    }
+  })
 }
 
 /** 解析总览行的来源标签元信息（定时任务名 / Bot 名），普通会话与工作流任务返回 null。 */
@@ -575,6 +632,7 @@ export function countByState(rows: readonly OverviewRow[]): Record<OverviewState
     running: 0,
     waiting: 0,
     stopped: 0,
+    recent: 0,
   }
   for (const row of rows) counts[row.state]++
   return counts

@@ -8,7 +8,10 @@
 import { mkdir, readdir, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
+  CONFIG_SYNC_COLLECTION_DOMAINS,
   CONFIG_SYNC_DOMAINS,
+  decodeSyncItemId,
+  SYNC_HASHED_ITEM_ID_PREFIX,
   type ConfigSyncDomain,
   type SyncOptionalDomains,
 } from '@shared/config-sync'
@@ -28,6 +31,8 @@ import {
 import type { MarketServer, MarketSkill } from '@shared/marketplace'
 import type { SettingsPatch } from '@shared/settings'
 import { THEME_ID } from '@shared/themes'
+import { USER_COMMANDS_DIR } from '../../agent-host/commands/service'
+import { USER_ROLES_DIR } from '../../agent-host/roles/service'
 import { writeFileAtomic } from '../json-file'
 import type { MarketKeys } from '../market-keys'
 import type { SettingsStore } from '../settings'
@@ -39,12 +44,14 @@ import {
   applyPortableSettings,
   exportPortableWorkspace,
   PORTABLE_SETTINGS_KEYS,
+  THEME_TWEAK_SYNC_PREFIX,
   type ExportedSyncItems,
   type LocalCommandRoleInput,
   type LocalHostsNetworkInput,
   type LocalSecretsVaultInput,
   type LocalSyncInput,
   type LocalThemeInput,
+  type LocalThemeTweakInput,
   type LocalWorkflowInput,
   type PortableClientPrefsItem,
   type PortableCommandRoleItem,
@@ -99,6 +106,21 @@ export interface DesktopLocalSyncAdapterDeps {
     read(): Promise<string | null>
     write(token: string | null): Promise<void>
   }
+  /** 可选：读写已配对远端主机的自定义显示名与中继路由偏好（用于 `hosts-network` 域 `host_alias`）。 */
+  hostAliases?: {
+    /** 返回 null 表示远端主机列表尚未就绪，本轮跳过读写与删除判定。 */
+    list(): Array<{
+      hostId: string
+      displayName?: string | null
+      relayRoute?: 'auto' | 'official' | 'own'
+    }> | null
+    apply(alias: {
+      hostId: string
+      displayName?: string | null
+      relayRoute?: 'auto' | 'official' | 'own'
+    }): Promise<void> | void
+    remove?(hostId: string): Promise<void> | void
+  }
   /** 可选：通往 agent-host 的同步读写桥接；未注入或未就绪时优雅降级。 */
   agentHost?: HostConfigSyncBridge
   log?: DesktopLocalSyncLogger
@@ -117,7 +139,7 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-/** 识别 `optional` 域条目的子开关类型，用于精准回滚与删除过滤。 */
+/** 识别 `optional` 域条目的子开关类型，用于精准回滚与删除过滤（兼容逻辑键、`_e1_` 编码键与 `_h1_` 哈希前缀）。 */
 function optionalDomainKeyOf(itemId: string, value?: unknown): keyof SyncOptionalDomains | null {
   if (isRecord(value) && typeof value.kind === 'string') {
     if (value.kind === 'bot_persona') return 'botPersonas'
@@ -125,10 +147,20 @@ function optionalDomainKeyOf(itemId: string, value?: unknown): keyof SyncOptiona
     if (value.kind === 'ssh_bookmark') return 'sshBookmarks'
     if (value.kind === 'model_provider') return 'modelProviders'
   }
-  if (itemId.startsWith('bot-persona:')) return 'botPersonas'
-  if (itemId.startsWith('routine:')) return 'routines'
-  if (itemId.startsWith('ssh-bookmark:')) return 'sshBookmarks'
-  if (itemId.startsWith('model-provider:')) return 'modelProviders'
+  const logical = decodeSyncItemId(itemId) ?? itemId
+  if (logical.startsWith('bot-persona:')) return 'botPersonas'
+  if (logical.startsWith('routine:')) return 'routines'
+  if (logical.startsWith('ssh-bookmark:')) return 'sshBookmarks'
+  if (logical.startsWith('model-provider:')) return 'modelProviders'
+  if (itemId.startsWith(SYNC_HASHED_ITEM_ID_PREFIX)) {
+    const rest = itemId.slice(SYNC_HASHED_ITEM_ID_PREFIX.length)
+    if (rest.startsWith('bot-persona-') || rest.startsWith('bot-persona_')) return 'botPersonas'
+    if (rest.startsWith('routine-') || rest.startsWith('routine_')) return 'routines'
+    if (rest.startsWith('ssh-bookmark-') || rest.startsWith('ssh-bookmark_')) return 'sshBookmarks'
+    if (rest.startsWith('model-provider-') || rest.startsWith('model-provider_')) {
+      return 'modelProviders'
+    }
+  }
   return null
 }
 
@@ -181,21 +213,71 @@ async function readMarkdownDir(
   return out
 }
 
-/** 读取用户自建 Workflow 定义文件（YAML/Markdown）。 */
-async function readWorkflowsDir(dir: string): Promise<LocalWorkflowInput[]> {
+/** 从 `state/workflows.json` 解析插件自带的只读工作流 ID 集合，防止裸扫目录时误导出。 */
+async function readPluginWorkflowIdsFromState(
+  stateFile: string,
+  extraIds?: readonly string[],
+): Promise<Set<string>> {
+  const pluginIds = new Set<string>()
+  for (const id of extraIds ?? []) {
+    if (!id) continue
+    pluginIds.add(id)
+    pluginIds.add(id.toLowerCase())
+  }
+  try {
+    const raw = await readFile(stateFile, 'utf8')
+    const parsed: unknown = JSON.parse(raw)
+    if (isRecord(parsed) && isRecord(parsed.entries)) {
+      for (const [id, entry] of Object.entries(parsed.entries)) {
+        if (!isRecord(entry)) continue
+        const isPlugin =
+          entry.source === 'plugin' || (isRecord(entry.origin) && entry.origin.kind === 'plugin')
+        if (isPlugin) {
+          pluginIds.add(id)
+          pluginIds.add(id.toLowerCase())
+        }
+      }
+    }
+  } catch {
+    // 状态文件缺失或损坏时回退为 extraIds，不阻断用户工作流同步
+  }
+  return pluginIds
+}
+
+function workflowExtRank(name: string): number {
+  if (name.endsWith('.yaml')) return 0
+  if (name.endsWith('.yml')) return 1
+  return 2
+}
+
+/** 读取用户自建 Workflow 定义文件（YAML/Markdown），严格排除插件自带的只读工作流并按后缀优先级去重。 */
+async function readWorkflowsDir(
+  dir: string,
+  pluginWorkflowIds: ReadonlySet<string>,
+): Promise<LocalWorkflowInput[]> {
   let entries: string[]
   try {
     entries = await readdir(dir)
   } catch {
     return []
   }
+  const candidates = entries
+    .filter(
+      (name) =>
+        (name.endsWith('.yaml') || name.endsWith('.yml') || name.endsWith('.md')) &&
+        SAFE_NAME_RE.test(name),
+    )
+    .sort((a, b) => workflowExtRank(a) - workflowExtRank(b) || a.localeCompare(b))
+  const seenStems = new Set<string>()
   const out: LocalWorkflowInput[] = []
-  for (const name of entries) {
-    if (!(name.endsWith('.yaml') || name.endsWith('.yml') || name.endsWith('.md'))) continue
-    if (!SAFE_NAME_RE.test(name)) continue
+  for (const name of candidates) {
+    const stem = name.replace(/\.(?:ya?ml|md)$/, '')
+    const lowerStem = stem.toLowerCase()
+    if (pluginWorkflowIds.has(stem) || pluginWorkflowIds.has(lowerStem)) continue
+    if (seenStems.has(lowerStem)) continue
+    seenStems.add(lowerStem)
     try {
       const content = await readFile(join(dir, name), 'utf8')
-      const stem = name.replace(/\.(?:ya?ml|md)$/, '')
       out.push({
         id: stem,
         name: stem,
@@ -266,32 +348,34 @@ function toHostPluginItem(item: PortablePluginItem): HostSyncPluginItem {
  * 桌面端工作区同步适配器：打通全部 7 个核心域 + 4 个可选扩展域的本机读写、删除与安全回滚。
  */
 export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
-  private readonly themesDir: string
   private readonly commandsDir: string
   private readonly rolesDir: string
   private readonly workflowsDir: string
+  private readonly workflowsStateFile: string
 
   constructor(private readonly deps: DesktopLocalSyncAdapterDeps) {
-    this.themesDir = join(deps.userDataPath, 'themes')
-    this.commandsDir = join(deps.userDataPath, 'commands')
-    this.rolesDir = join(deps.userDataPath, 'roles')
+    this.commandsDir = join(deps.userDataPath, USER_COMMANDS_DIR)
+    this.rolesDir = join(deps.userDataPath, USER_ROLES_DIR)
     this.workflowsDir = join(deps.userDataPath, 'workflows')
+    this.workflowsStateFile = join(deps.userDataPath, 'state', 'workflows.json')
   }
 
   async readLocalInput(): Promise<LocalSyncInput> {
     const file = this.deps.settings.get()
-    const installedThemes = this.deps.themes?.state().installed ?? []
-    const themes: LocalThemeInput[] = installedThemes
-      .filter((entry) => !entry.plugin)
-      .map((entry) => ({
-        id: entry.id,
-        theme: entry.theme,
-      }))
+    const themes: LocalThemeInput[] = this.deps.themes ? await this.deps.themes.syncInputs() : []
+    const themeTweaks: LocalThemeTweakInput[] = this.deps.themes
+      ? await this.deps.themes.syncTweakInputs()
+      : []
+    const failedThemeIds = this.deps.themes?.failedThemeIds?.() ?? []
+    if (failedThemeIds.length > 0) {
+      this.deps.log?.warn(
+        `Skipping deletion check for ${failedThemeIds.length} theme(s) that failed to load: ${failedThemeIds.join(', ')}`,
+      )
+    }
 
-    const [commands, roles, workflows, hostSnapshot] = await Promise.all([
+    const [commands, roles, hostSnapshot] = await Promise.all([
       readMarkdownDir(this.commandsDir, 'command'),
       readMarkdownDir(this.rolesDir, 'role'),
-      readWorkflowsDir(this.workflowsDir),
       this.deps.agentHost
         ? this.deps.agentHost.readSnapshot().catch((error: unknown) => {
             this.deps.log?.warn(
@@ -301,6 +385,11 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
           })
         : Promise.resolve(null),
     ])
+    const pluginWorkflowIds = await readPluginWorkflowIdsFromState(
+      this.workflowsStateFile,
+      hostSnapshot?.pluginWorkflowIds,
+    )
+    const workflows = await readWorkflowsDir(this.workflowsDir, pluginWorkflowIds)
 
     const sshBookmarks = this.deps.sshVault ? this.deps.sshVault.snapshot().servers : []
     const skillRefs = file.marketplace.skills.filter(
@@ -355,12 +444,29 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         vault.ownRelayKey = await this.deps.ownRelayKey.read().catch(() => null)
       }
       if (this.deps.cloudflareToken) {
-        vault.cloudflareToken = await this.deps.cloudflareToken.read().catch(() => null)
+        try {
+          vault.cloudflareToken = await this.deps.cloudflareToken.read()
+        } catch {
+          unavailableScopes.push('secrets.cloudflare')
+        }
       }
       secretsVault = vault
     }
 
     // 主机/网络/中继偏好输入（无私钥元数据）
+    let hostAliases: LocalHostsNetworkInput['hostAliases']
+    if (this.deps.hostAliases) {
+      try {
+        const listed = this.deps.hostAliases.list()
+        if (listed === null) {
+          unavailableScopes.push('hostsNetwork.hostAliases')
+        } else if (listed.length > 0) {
+          hostAliases = listed
+        }
+      } catch {
+        unavailableScopes.push('hostsNetwork.hostAliases')
+      }
+    }
     const hostsNetwork: LocalHostsNetworkInput = {
       sshBookmarks,
       relayPrefs: {
@@ -373,11 +479,14 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         inboxRequireConfirm: file.remote.inbox.requireConfirm,
         inboxMinFreeBytes: file.remote.inbox.minFreeBytes,
       },
+      ...(hostAliases ? { hostAliases } : {}),
     }
 
     return {
       settings: file,
       themes,
+      ...(themeTweaks.length > 0 ? { themeTweaks } : {}),
+      ...(failedThemeIds.length > 0 ? { failedThemeIds } : {}),
       skills: {
         disabledBuiltinSkills: file.marketplace.disabledBuiltinSkills ?? [],
         refs: skillRefs,
@@ -423,7 +532,24 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
     let nextSkillRefs: MarketSkill[] | null = null
     let nextDisabledBuiltinSkills: string[] | null = null
     let nextKettuMcp: SettingsPatch['mcp'] | null = null
-    let themesTouched = false
+    let workflowsTouched = false
+    const themeUpserts: Exclude<PortableThemeItem, { kind: 'tweak' }>[] = []
+    const themeTweakUpserts: Extract<PortableThemeItem, { kind: 'tweak' }>[] = []
+    const themeDeletes: string[] = []
+    const themeTweakDeletes: string[] = []
+    const workflowDeletes: string[] = []
+    const hostAliasUpserts: Array<{
+      hostId: string
+      displayName?: string | null
+      relayRoute?: 'auto' | 'official' | 'own'
+    }> = []
+    const hostAliasDeletes: string[] = []
+    const hasWorkflowBatchOps =
+      batch.upserts.some((u) => u.domain === 'workflows') ||
+      batch.deletes.some((d) => d.domain === 'workflows')
+    const pluginWorkflowIds = hasWorkflowBatchOps
+      ? await readPluginWorkflowIdsFromState(this.workflowsStateFile)
+      : new Set<string>()
 
     const customSkillUpserts: HostSyncCustomSkillItem[] = []
     const customSkillDeletes: string[] = []
@@ -467,6 +593,8 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       secret: import('@shared/ssh-vault').SshCredentialSecret
     }> = []
     const sshSecretsDeletes: string[] = []
+    let nextOwnRelay: { url: string; pin: string | null } | undefined = undefined
+    let desiredOwnRelayEnabled: boolean | undefined = undefined
     let nextOwnRelayKey: string | null | undefined = undefined
     let nextCloudflareToken: string | null | undefined = undefined
 
@@ -482,14 +610,10 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
     for (const upsert of batch.upserts) {
       if (upsert.domain === 'themes') {
         const themeItem = upsert.value as PortableThemeItem
-        if (themeItem.kind === 'custom' && THEME_ID.test(themeItem.id)) {
-          await mkdir(this.themesDir, { recursive: true })
-          await writeFileAtomic(
-            join(this.themesDir, `${themeItem.id}.json`),
-            `${JSON.stringify(themeItem.theme, null, 2)}\n`,
-            FILE_MODE,
-          )
-          themesTouched = true
+        if (themeItem && themeItem.kind === 'tweak' && THEME_ID.test(themeItem.themeId)) {
+          themeTweakUpserts.push(themeItem)
+        } else if (themeItem && themeItem.kind !== 'tweak' && THEME_ID.test(themeItem.id)) {
+          themeUpserts.push(themeItem)
         }
         continue
       }
@@ -508,12 +632,21 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
 
       if (upsert.domain === 'workflows') {
         const wf = upsert.value as PortableWorkflowItem
+        const stem = sanitizeFileStem(wf.id || wf.name)
+        if (pluginWorkflowIds.has(stem) || pluginWorkflowIds.has(stem.toLowerCase())) {
+          this.deps.log?.warn(
+            `Skipped synced workflow "${stem}" because it is owned by an installed plugin`,
+          )
+          continue
+        }
         await mkdir(this.workflowsDir, { recursive: true })
-        await writeFileAtomic(
-          join(this.workflowsDir, `${sanitizeFileStem(wf.id || wf.name)}.yaml`),
-          wf.content,
-          FILE_MODE,
-        )
+        await writeFileAtomic(join(this.workflowsDir, `${stem}.yaml`), wf.content, FILE_MODE)
+        // 清理历史上可能残留的 .yml/.md 同名文件，避免 WorkflowLibrary 与同步读取出现双份冲突
+        await Promise.all([
+          rm(join(this.workflowsDir, `${stem}.yml`), { force: true }).catch(() => {}),
+          rm(join(this.workflowsDir, `${stem}.md`), { force: true }).catch(() => {}),
+        ])
+        workflowsTouched = true
         continue
       }
 
@@ -529,6 +662,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
           }
         } else if (mcpItem.kind === 'server') {
           const list = ensureMcpServers()
+          const existing = list.find((item) => item.id === mcpItem.id)
           const nextEntry: MarketServer = {
             id: mcpItem.id,
             name: mcpItem.name,
@@ -538,8 +672,17 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
             spec: structuredClone(mcpItem.spec),
             agents: mcpItem.agents === 'all' ? 'all' : [...mcpItem.agents],
             on: mcpItem.on,
-            ...(mcpItem.run !== undefined ? { run: mcpItem.run } : {}),
+            ...(mcpItem.run !== undefined ? { run: structuredClone(mcpItem.run) } : {}),
             ...(mcpItem.toolsOff !== undefined ? { toolsOff: [...mcpItem.toolsOff] } : {}),
+            ...(existing?.projects !== undefined
+              ? { projects: structuredClone(existing.projects) }
+              : {}),
+            ...(existing?.importedFrom !== undefined
+              ? { importedFrom: structuredClone(existing.importedFrom) }
+              : {}),
+            ...(existing?.importedWith !== undefined
+              ? { importedWith: structuredClone(existing.importedWith) }
+              : {}),
             ...(mcpItem.terminal !== undefined ? { terminal: mcpItem.terminal } : {}),
           }
           upsertMarketEntryById(list, nextEntry, 'mcp', this.deps.log)
@@ -688,12 +831,13 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
             remotePatch.relayRegions = item.relayRegions ? [...item.relayRegions] : null
           }
           if (typeof item.ownRelayEnabled === 'boolean') {
-            remotePatch.ownRelayEnabled = item.ownRelayEnabled
+            desiredOwnRelayEnabled = item.ownRelayEnabled
           }
-          if (item.ownRelayUrl !== undefined) {
-            remotePatch.ownRelay = item.ownRelayUrl
-              ? { url: item.ownRelayUrl, pin: item.ownRelayPin ?? null }
-              : null
+          if (typeof item.ownRelayUrl === 'string' && item.ownRelayUrl.trim().length > 0) {
+            nextOwnRelay = {
+              url: item.ownRelayUrl.trim(),
+              pin: typeof item.ownRelayPin === 'string' ? item.ownRelayPin : null,
+            }
           }
           if (typeof item.allowUserForwards === 'boolean') {
             remotePatch.allowUserForwards = item.allowUserForwards
@@ -715,6 +859,12 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
             }
           }
           if (Object.keys(remotePatch).length > 0) settingsPatch.remote = remotePatch
+        } else if (item.kind === 'host_alias' && item.hostId) {
+          hostAliasUpserts.push({
+            hostId: item.hostId,
+            ...(item.displayName !== undefined ? { displayName: item.displayName } : {}),
+            ...(item.relayRoute !== undefined ? { relayRoute: item.relayRoute } : {}),
+          })
         }
         continue
       }
@@ -744,33 +894,39 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
     }
 
     for (const del of batch.deletes) {
-      if (del.domain === 'themes' && THEME_ID.test(del.itemId)) {
-        await rm(join(this.themesDir, `${del.itemId}.json`), { force: true }).catch(() => {})
-        themesTouched = true
+      const itemId = decodeSyncItemId(del.itemId) ?? del.itemId
+      if (del.domain === 'themes') {
+        if (itemId.startsWith(THEME_TWEAK_SYNC_PREFIX)) {
+          const themeId = itemId.slice(THEME_TWEAK_SYNC_PREFIX.length)
+          if (THEME_ID.test(themeId)) themeTweakDeletes.push(themeId)
+        } else if (THEME_ID.test(itemId)) {
+          themeDeletes.push(itemId)
+        }
       } else if (del.domain === 'commands-roles') {
-        const [kind, ...rest] = del.itemId.split(':')
-        const stem = sanitizeFileStem(rest.join(':') || del.itemId)
+        const [kind, ...rest] = itemId.split(':')
+        const stem = sanitizeFileStem(rest.join(':') || itemId)
         const dir = kind === 'role' ? this.rolesDir : this.commandsDir
         await rm(join(dir, `${stem}.md`), { force: true }).catch(() => {})
       } else if (del.domain === 'workflows') {
-        const stem = sanitizeFileStem(del.itemId)
+        const stem = sanitizeFileStem(itemId)
+        if (pluginWorkflowIds.has(stem) || pluginWorkflowIds.has(stem.toLowerCase())) continue
         await Promise.all([
           rm(join(this.workflowsDir, `${stem}.yaml`), { force: true }).catch(() => {}),
           rm(join(this.workflowsDir, `${stem}.yml`), { force: true }).catch(() => {}),
           rm(join(this.workflowsDir, `${stem}.md`), { force: true }).catch(() => {}),
         ])
+        workflowDeletes.push(stem)
+        workflowsTouched = true
       } else if (del.domain === 'mcp') {
-        if (del.itemId === '_kettu-builtin' || del.itemId === 'kettu-builtin') continue
-        const serverId = del.itemId.startsWith('server:')
-          ? del.itemId.slice('server:'.length)
-          : del.itemId
+        if (itemId === '_kettu-builtin' || itemId === 'kettu-builtin') continue
+        const serverId = itemId.startsWith('server:') ? itemId.slice('server:'.length) : itemId
         const list = ensureMcpServers()
         // 绝不误删随插件自动注册的 MCP 服务器
         nextMcpServers = list.filter((s) => !(s.id === serverId && s.source !== 'plugin'))
       } else if (del.domain === 'skills') {
-        if (del.itemId === '_builtin-disabled' || del.itemId === 'builtin-disabled') continue
-        if (del.itemId.startsWith('custom:')) {
-          const rawId = del.itemId.slice('custom:'.length)
+        if (itemId === '_builtin-disabled' || itemId === 'builtin-disabled') continue
+        if (itemId.startsWith('custom:')) {
+          const rawId = itemId.slice('custom:'.length)
           const normalizedId = normalizeLocalCustomSkillId(rawId)
           customSkillDeletes.push(normalizedId)
           const list = ensureSkillRefs()
@@ -778,7 +934,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
             (s) => !(s.source === 'local' && (s.id === rawId || s.id === normalizedId)),
           )
         } else {
-          const refId = del.itemId.startsWith('ref:') ? del.itemId.slice('ref:'.length) : del.itemId
+          const refId = itemId.startsWith('ref:') ? itemId.slice('ref:'.length) : itemId
           const list = ensureSkillRefs()
           // 绝不误删插件自带或本地托管自建 Skill
           nextSkillRefs = list.filter(
@@ -786,22 +942,22 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
           )
         }
       } else if (del.domain === 'plugins') {
-        pluginDeletes.push(del.itemId)
+        pluginDeletes.push(itemId)
       } else if (del.domain === 'optional') {
-        if (del.itemId.startsWith('bot-persona:')) {
-          botPersonaDeletes.push(del.itemId.slice('bot-persona:'.length))
-        } else if (del.itemId.startsWith('routine:')) {
-          routineDeletes.push(del.itemId.slice('routine:'.length))
-        } else if (del.itemId.startsWith('model-provider:')) {
-          modelProviderDeletes.push(del.itemId.slice('model-provider:'.length))
-        } else if (del.itemId.startsWith('ssh-bookmark:')) {
-          sshBookmarkDeletes.push(del.itemId.slice('ssh-bookmark:'.length))
+        if (itemId.startsWith('bot-persona:')) {
+          botPersonaDeletes.push(itemId.slice('bot-persona:'.length))
+        } else if (itemId.startsWith('routine:')) {
+          routineDeletes.push(itemId.slice('routine:'.length))
+        } else if (itemId.startsWith('model-provider:')) {
+          modelProviderDeletes.push(itemId.slice('model-provider:'.length))
+        } else if (itemId.startsWith('ssh-bookmark:')) {
+          sshBookmarkDeletes.push(itemId.slice('ssh-bookmark:'.length))
         }
       } else if (del.domain === 'memory') {
-        if (del.itemId.startsWith('global:')) {
-          memoryDeletes.push({ layer: 'global', id: del.itemId.slice('global:'.length) })
-        } else if (del.itemId.startsWith('project:')) {
-          const rest = del.itemId.slice('project:'.length)
+        if (itemId.startsWith('global:')) {
+          memoryDeletes.push({ layer: 'global', id: itemId.slice('global:'.length) })
+        } else if (itemId.startsWith('project:')) {
+          const rest = itemId.slice('project:'.length)
           const colon = rest.indexOf(':')
           if (colon > 0) {
             memoryDeletes.push({
@@ -810,8 +966,8 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
               id: rest.slice(colon + 1),
             })
           }
-        } else if (del.itemId.startsWith('bot:')) {
-          const rest = del.itemId.slice('bot:'.length)
+        } else if (itemId.startsWith('bot:')) {
+          const rest = itemId.slice('bot:'.length)
           const colon = rest.indexOf(':')
           if (colon > 0) {
             memoryDeletes.push({
@@ -822,39 +978,40 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
           }
         }
       } else if (del.domain === 'secrets') {
-        if (del.itemId.startsWith('provider-key:')) {
-          marketSecretsPatch.providerKeys[del.itemId.slice('provider-key:'.length)] = null
+        if (itemId.startsWith('provider-key:')) {
+          marketSecretsPatch.providerKeys[itemId.slice('provider-key:'.length)] = null
           hasMarketSecretsChange = true
-        } else if (del.itemId.startsWith('mcp-values:')) {
-          marketSecretsPatch.mcpValues[del.itemId.slice('mcp-values:'.length)] = null
+        } else if (itemId.startsWith('mcp-values:')) {
+          marketSecretsPatch.mcpValues[itemId.slice('mcp-values:'.length)] = null
           hasMarketSecretsChange = true
-        } else if (del.itemId.startsWith('mcp-oauth:')) {
-          marketSecretsPatch.mcpOauth[del.itemId.slice('mcp-oauth:'.length)] = null
+        } else if (itemId.startsWith('mcp-oauth:')) {
+          marketSecretsPatch.mcpOauth[itemId.slice('mcp-oauth:'.length)] = null
           hasMarketSecretsChange = true
-        } else if (del.itemId.startsWith('agent-env:')) {
-          marketSecretsPatch.agentEnv[del.itemId.slice('agent-env:'.length)] = null
+        } else if (itemId.startsWith('agent-env:')) {
+          marketSecretsPatch.agentEnv[itemId.slice('agent-env:'.length)] = null
           hasMarketSecretsChange = true
-        } else if (del.itemId.startsWith('plugin-secret:')) {
-          marketSecretsPatch.pluginSecrets[del.itemId.slice('plugin-secret:'.length)] = null
+        } else if (itemId.startsWith('plugin-secret:')) {
+          marketSecretsPatch.pluginSecrets[itemId.slice('plugin-secret:'.length)] = null
           hasMarketSecretsChange = true
-        } else if (del.itemId.startsWith('bot-webhook-secret:')) {
-          marketSecretsPatch.botWebhookSecrets[del.itemId.slice('bot-webhook-secret:'.length)] =
-            null
+        } else if (itemId.startsWith('bot-webhook-secret:')) {
+          marketSecretsPatch.botWebhookSecrets[itemId.slice('bot-webhook-secret:'.length)] = null
           hasMarketSecretsChange = true
-        } else if (del.itemId.startsWith('bot-channel-secret:')) {
-          marketSecretsPatch.botChannelSecrets[del.itemId.slice('bot-channel-secret:'.length)] =
-            null
+        } else if (itemId.startsWith('bot-channel-secret:')) {
+          marketSecretsPatch.botChannelSecrets[itemId.slice('bot-channel-secret:'.length)] = null
           hasMarketSecretsChange = true
-        } else if (del.itemId.startsWith('ssh-secret:')) {
-          sshSecretsDeletes.push(del.itemId.slice('ssh-secret:'.length))
-        } else if (del.itemId === 'service:own-relay-key') {
+        } else if (itemId.startsWith('ssh-secret:')) {
+          sshSecretsDeletes.push(itemId.slice('ssh-secret:'.length))
+        } else if (itemId === 'service:own-relay-key') {
           nextOwnRelayKey = null
-        } else if (del.itemId === 'service:cloudflare-token') {
+        } else if (itemId === 'service:cloudflare-token') {
           nextCloudflareToken = null
         }
       } else if (del.domain === 'hosts-network') {
-        if (del.itemId.startsWith('ssh-bookmark:')) {
-          sshBookmarkDeletes.push(del.itemId.slice('ssh-bookmark:'.length))
+        if (itemId.startsWith('ssh-bookmark:')) {
+          sshBookmarkDeletes.push(itemId.slice('ssh-bookmark:'.length))
+        } else if (itemId.startsWith('host-alias:')) {
+          const hostId = itemId.slice('host-alias:'.length)
+          if (hostId) hostAliasDeletes.push(hostId)
         }
       }
     }
@@ -912,11 +1069,97 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       }
     }
 
+    if (nextOwnRelay) {
+      try {
+        this.deps.settings.useOwnRelay(nextOwnRelay)
+      } catch (error: unknown) {
+        this.deps.log?.warn(`Failed to apply synced own-relay address: ${errorMessage(error)}`)
+      }
+    }
+    if (desiredOwnRelayEnabled !== undefined) {
+      const hasOwnRelay = this.deps.settings.get().remote.ownRelay !== null
+      if (!desiredOwnRelayEnabled || hasOwnRelay) {
+        const remotePatch: Record<string, unknown> = isRecord(settingsPatch.remote)
+          ? { ...settingsPatch.remote }
+          : {}
+        remotePatch.ownRelayEnabled = desiredOwnRelayEnabled
+        settingsPatch.remote = remotePatch
+      }
+    }
+
+    // Apply synced theme upserts before tweaks and settings so newly synced themes are ready.
+    if (themeUpserts.length > 0) {
+      if (!this.deps.themes) {
+        this.deps.log?.warn(
+          `Skipped ${themeUpserts.length} synced theme(s) because ThemeStore is unavailable`,
+        )
+      } else {
+        for (const item of themeUpserts) {
+          try {
+            const result = await this.deps.themes.applySyncedTheme(item)
+            if (!result.applied && result.reason) {
+              this.deps.log?.warn(`Skipped synced theme "${item.id}" (${result.reason})`)
+            }
+          } catch (error: unknown) {
+            this.deps.log?.warn(`Failed to apply synced theme "${item.id}": ${errorMessage(error)}`)
+          }
+        }
+      }
+    }
+
+    if (themeTweakUpserts.length > 0) {
+      if (!this.deps.themes) {
+        this.deps.log?.warn(
+          `Skipped ${themeTweakUpserts.length} synced theme tweak(s) because ThemeStore is unavailable`,
+        )
+      } else {
+        for (const item of themeTweakUpserts) {
+          try {
+            const result = await this.deps.themes.applySyncedThemeTweak(item)
+            if (!result.applied && result.reason) {
+              this.deps.log?.warn(`Skipped synced theme tweak "${item.themeId}" (${result.reason})`)
+            }
+          } catch (error: unknown) {
+            this.deps.log?.warn(
+              `Failed to apply synced theme tweak "${item.themeId}": ${errorMessage(error)}`,
+            )
+          }
+        }
+      }
+    }
+
     if (Object.keys(settingsPatch).length > 0) {
       this.deps.settings.update(settingsPatch)
     }
-    if (themesTouched) {
-      await this.deps.themes?.refresh().catch(() => {})
+
+    // Apply synced theme deletions after settings so removing the chosen theme falls back to Kettu.
+    if (themeDeletes.length > 0) {
+      if (!this.deps.themes) {
+        this.deps.log?.warn(
+          `Skipped ${themeDeletes.length} synced theme deletion(s) because ThemeStore is unavailable`,
+        )
+      } else {
+        for (const id of themeDeletes) {
+          await this.deps.themes.removeSyncedTheme(id).catch((error: unknown) => {
+            this.deps.log?.warn(`Failed to remove synced theme "${id}": ${errorMessage(error)}`)
+          })
+        }
+      }
+    }
+    if (themeTweakDeletes.length > 0) {
+      if (!this.deps.themes) {
+        this.deps.log?.warn(
+          `Skipped ${themeTweakDeletes.length} synced theme tweak deletion(s) because ThemeStore is unavailable`,
+        )
+      } else {
+        for (const id of themeTweakDeletes) {
+          await this.deps.themes.removeSyncedThemeTweak(id).catch((error: unknown) => {
+            this.deps.log?.warn(
+              `Failed to remove synced theme tweak "${id}": ${errorMessage(error)}`,
+            )
+          })
+        }
+      }
     }
     if (sshBookmarkDeletes.length > 0 && this.deps.sshVault) {
       await this.deps.sshVault.deleteServers(sshBookmarkDeletes).catch((error: unknown) => {
@@ -952,8 +1195,29 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         this.deps.log?.warn(`Failed to apply synced Cloudflare token: ${errorMessage(error)}`)
       })
     }
+    if (this.deps.hostAliases) {
+      for (const alias of hostAliasUpserts) {
+        try {
+          await this.deps.hostAliases.apply(alias)
+        } catch (error: unknown) {
+          this.deps.log?.warn(
+            `Failed to apply synced host alias "${alias.hostId}": ${errorMessage(error)}`,
+          )
+        }
+      }
+      for (const hostId of hostAliasDeletes) {
+        if (!this.deps.hostAliases.remove) continue
+        try {
+          await this.deps.hostAliases.remove(hostId)
+        } catch (error: unknown) {
+          this.deps.log?.warn(
+            `Failed to remove synced host alias "${hostId}": ${errorMessage(error)}`,
+          )
+        }
+      }
+    }
 
-    // 阶段 3：将 plugins、bots、routines、modelProviders、memory、tasksBoard、customSkillDeletes 下发给 agent-host 落盘并广播刷新。
+    // 阶段 3：将 plugins、bots、routines、modelProviders、memory、tasksBoard、customSkillDeletes、workflows 刷新下发给 agent-host 落盘并广播刷新。
     const shouldSyncSkills =
       customSkillsTouched ||
       customSkillDeletes.length > 0 ||
@@ -974,6 +1238,8 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       ...(memoryDeletes.length > 0 ? { memoryDeletes } : {}),
       ...(projectMetaUpserts.length > 0 ? { projectMetaUpserts } : {}),
       ...(shouldSyncSkills ? { syncSkills: true } : {}),
+      ...(workflowsTouched ? { refreshWorkflows: true } : {}),
+      ...(workflowDeletes.length > 0 ? { workflowDeletes } : {}),
     }
 
     if (Object.keys(stage2Request).length > 0) {
@@ -1038,22 +1304,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       deletes: [],
     }
 
-    const collectionDomains = [
-      'themes',
-      'skills',
-      'mcp',
-      'workflows',
-      'commands-roles',
-      'plugins',
-      'optional',
-      'memory',
-      'secrets',
-      'hosts-network',
-      'tasks-board',
-      'client-prefs',
-    ] as const
-
-    for (const domain of collectionDomains) {
+    for (const domain of CONFIG_SYNC_COLLECTION_DOMAINS) {
       if (!restoreDomains.has(domain)) continue
       const targetMap = (snapshotState[domain] ?? {}) as Record<string, unknown>
       const currentMap = (currentExported[domain] ?? {}) as Record<string, unknown>
@@ -1068,6 +1319,12 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         if (domain === 'secrets') {
           if (itemId.startsWith('ssh-secret:') && unavailableScopes.has('secrets.ssh')) continue
           if (
+            itemId === 'service:cloudflare-token' &&
+            unavailableScopes.has('secrets.cloudflare')
+          ) {
+            continue
+          }
+          if (
             (itemId.startsWith('provider-key:') ||
               itemId.startsWith('mcp-values:') ||
               itemId.startsWith('mcp-oauth:') ||
@@ -1079,6 +1336,13 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
           ) {
             continue
           }
+        }
+        if (
+          domain === 'hosts-network' &&
+          itemId.startsWith('host-alias:') &&
+          unavailableScopes.has('hostsNetwork.hostAliases')
+        ) {
+          continue
         }
         if (
           domain === 'skills' &&
@@ -1124,12 +1388,13 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
     remoteValue: unknown
     remoteDeviceLabel: string
   }): Promise<void> {
+    const logicalItemId = decodeSyncItemId(params.itemId) ?? params.itemId
     const suffix = sanitizeFileStem(`conflict-${params.remoteDeviceLabel || 'remote'}`).slice(0, 32)
     if (params.domain === 'commands-roles') {
       const item = params.remoteValue as Partial<PortableCommandRoleItem> | null
       if (!item || typeof item.content !== 'string') return
       const dir = item.kind === 'role' ? this.rolesDir : this.commandsDir
-      const base = sanitizeFileStem(item.name || params.itemId.replace(/^(?:command|role):/, ''))
+      const base = sanitizeFileStem(item.name || logicalItemId.replace(/^(?:command|role):/, ''))
       await mkdir(dir, { recursive: true })
       await writeFileAtomic(join(dir, `${base}-${suffix}.md`), item.content, FILE_MODE)
       return
@@ -1137,13 +1402,14 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
     if (params.domain === 'workflows') {
       const wf = params.remoteValue as Partial<PortableWorkflowItem> | null
       if (!wf || typeof wf.content !== 'string') return
-      const base = sanitizeFileStem(wf.id || wf.name || params.itemId)
+      const base = sanitizeFileStem(wf.id || wf.name || logicalItemId)
       await mkdir(this.workflowsDir, { recursive: true })
       await writeFileAtomic(
         join(this.workflowsDir, `${base}-${suffix}.yaml`),
         wf.content,
         FILE_MODE,
       )
+      await this.deps.agentHost?.applyChanges({ refreshWorkflows: true }).catch(() => {})
     }
   }
 }

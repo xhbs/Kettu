@@ -6,7 +6,7 @@
 // sessions to the host's parent. From protocol version 2 a session outlives its connection for a
 // while, what it sends waiting in its outbox, and the device's next connection may take it over.
 
-import { addLogSecret } from '@shared/log/process-log'
+import { addLogSecret, logLevel, writeLog } from '@shared/log/process-log'
 import { randomBytes } from 'node:crypto'
 import { open, realpath, stat, type FileHandle } from 'node:fs/promises'
 import path from 'node:path'
@@ -64,9 +64,11 @@ import { pairingCode } from '@shared/remote/pairing'
 import { bytesOf, findPlaces, isBinary } from '@shared/remote/places'
 import {
   ACCOUNT_ATTACH_FEATURE,
+  ARCHIVED_SESSIONS_LAZY_FEATURE,
   BACKGROUND_PACE_MS,
   BACKGROUND_RESUME_MS,
   BROWSER_FEATURE,
+  DEVICE_LIST_WATCH_FEATURE,
   IMAGE_REFS_FEATURE,
   isClientId,
   LOAD_FEATURE,
@@ -79,6 +81,7 @@ import {
   SESSION_LIST_DELTA_FEATURE,
   SESSION_SCOPE_FEATURE,
   STANDBY_FEATURE,
+  STRUCTURED_DIFF_FEATURE,
   TOOL_DIGESTS_FEATURE,
   TOOL_OUTPUT_APPEND_FEATURE,
   type Addresses,
@@ -132,6 +135,7 @@ import type { LogFn } from '../agent-host/storage'
 import type { ActivityLog } from './activity'
 import { DataLaneRouter, HostDataLane } from './data-lane'
 import { DeviceDevices, isDeviceMethod } from './device-devices'
+import { DeviceRemoteDesktop, isRemoteDesktopRpcMethod } from './device-remote-desktop'
 import type { DiscoveryRequests, DiscoverySlot } from './discovery'
 import { DeviceTerminal, isTerminalMethod, notAllowed } from './device-terminal'
 import type { DeviceStore, RemovedDevice } from './devices'
@@ -141,7 +145,7 @@ import { collectZipEntries, streamZipEntries, type ZipInputTarget } from './zip-
 import { HostForwards } from './forwards'
 import { ArtifactFrames, FRAME_PATH } from './frames'
 import type { DeviceNotifications } from './notifications'
-import { logDeviceDelivery, logDeviceLiveUpdate } from '@shared/log/requests'
+import { isReadMethod, logDeviceDelivery, logDeviceLiveUpdate } from '@shared/log/requests'
 import {
   IN_FLIGHT_BYTES,
   Outbox,
@@ -249,6 +253,8 @@ export interface RemoteServerOptions {
   openTerminalPort?(device: PortDevice): Promise<PortChannel | null>
   /** A port to the device host for a device's mobile devices, or null while it cannot have one. */
   openDevicePort?(device: PortDevice): Promise<PortChannel | null>
+  /** A port to the Remote Desktop host service in main, or null where unsupported. */
+  openRemoteDesktopPort?(device: PortDevice, via: 'direct' | 'relay'): Promise<PortChannel | null>
   /**
    * Hands an owner's call beyond its sessions to the host's parent, which answers it; without it
    * devices are refused these calls.
@@ -272,6 +278,9 @@ export interface RemoteServerOptions {
   dataLaneIdleMs?: number
   now?: () => number
 }
+
+/** How a device connection reached the host: direct/SSH, a regional or own relay, or the official primary fallback relay. */
+export type AcceptVia = 'direct' | 'relay' | 'main-relay'
 
 /** The host's side of every device connection. */
 export class RemoteServer {
@@ -311,9 +320,9 @@ export class RemoteServer {
    * Takes a device's connection, which ends at its first message unless that names a device.
    * Only one the relay joined, and so signed in to the host's account, may ask to be added.
    */
-  accept(transport: Transport, via: 'direct' | 'relay' = 'direct'): void {
+  accept(transport: Transport, via: AcceptVia = 'direct'): void {
     if (this.stopped) return transport.close()
-    this.connections.add(new DeviceConnection(transport, this, via === 'relay'))
+    this.connections.add(new DeviceConnection(transport, this, via))
   }
 
   /** The host's Kettu account now, null while it is signed in to none. */
@@ -448,6 +457,9 @@ export class RemoteServer {
         added.id,
         via === 'code' ? { kind: 'paired' } : { kind: 'paired', via },
       )
+      for (const session of this.sessions) {
+        if (session.device.id === added.id) session.syncDevice(added)
+      }
       this.options.changed()
       if (!before) this.options.joined?.(added, via)
     }
@@ -749,6 +761,8 @@ class DeviceConnection {
   readsRegions = false
   /** 客户端是否在 hello 中声明支持超过 64 KiB 的大响应走字节流分块传输。 */
   responseStream = false
+  /** Whether the device's hello advertised explicit device list watch polling. */
+  deviceListWatch = false
   /** The removed device whose key the handshake named, told why at its hello. */
   private removed: RemovedDevice | null = null
   private state: ConnectionState = 'handshake'
@@ -771,11 +785,16 @@ class DeviceConnection {
   /** The discovery messages before the welcome, each handled after the one before. */
   private steps: Promise<void> = Promise.resolve()
 
+  readonly viaRelay: boolean
+  readonly viaMainRelay: boolean
+
   constructor(
     readonly transport: Transport,
     private readonly server: RemoteServer,
-    readonly viaRelay: boolean,
+    via: AcceptVia,
   ) {
+    this.viaRelay = via === 'relay' || via === 'main-relay'
+    this.viaMainRelay = via === 'main-relay'
     const { options } = server
     this.timer = setTimeout(() => this.end(), options.helloTimeoutMs ?? HELLO_TIMEOUT_MS)
     transport.onClose(() => this.end())
@@ -1031,6 +1050,7 @@ class DeviceConnection {
     clearTimeout(this.timer)
     this.readsRegions = hello.features?.includes(REGIONS_CHANNEL_FEATURE) === true
     this.responseStream = hello.features?.includes(RESPONSE_STREAM_FEATURE) === true
+    this.deviceListWatch = hello.features?.includes(DEVICE_LIST_WATCH_FEATURE) === true
     const version = negotiate(hello.protocol)
     if (typeof version !== 'number') return this.failPairing(version)
     const joining = this.pairing !== null || this.discovery !== null
@@ -1084,6 +1104,7 @@ class DeviceConnection {
       const lane = new HostDataLane({
         device: this.device,
         via: this.viaRelay ? 'relay' : 'direct',
+        viaMainRelay: this.viaMainRelay,
         version,
         channel: this.channel!,
         transport: this.transport,
@@ -1120,6 +1141,9 @@ class DeviceConnection {
       ...(hello.features?.includes(TOOL_DIGESTS_FEATURE) ? { toolDigests: true as const } : {}),
       ...(hello.features?.includes(TOOL_OUTPUT_APPEND_FEATURE)
         ? { toolOutputAppend: true as const }
+        : {}),
+      ...(hello.features?.includes(STRUCTURED_DIFF_FEATURE)
+        ? { structuredDiff: true as const }
         : {}),
     })
     if (this.state !== 'opening') return port?.close()
@@ -1320,6 +1344,7 @@ class DeviceSession {
   private port: PortChannel | null
   private terminal: DeviceTerminal | null = null
   private devices: DeviceDevices | null = null
+  private remoteDesktop: DeviceRemoteDesktop | null = null
   /** Requests to note in the device's activity once they succeed, by id, with the title then. */
   private readonly noted = new Map<
     number,
@@ -1342,6 +1367,14 @@ class DeviceSession {
   private readingPaused = false
   /** The sessions the device last said it shows in front, and the pace it last asked for. */
   private shown = new Set<string>()
+  /** The last explicit focus flag reported with `sessions.show`, if any. */
+  private shownFocused: boolean | undefined = undefined
+  /** Whether a non-empty `sessions.show` list is currently active on the agent host port. */
+  private hostShown = false
+  /** The Bot workbench view the device last reported in front. */
+  private shownBot: { botId: string; chatSessionId?: string | null } | null = null
+  /** Whether a non-null `bots.show` selection is currently active on the agent host port. */
+  private hostShownBot = false
   private paceMs = 0
   /** Whether the last welcome named the regions, and whether the device reads them. */
   private regionsOffered = false
@@ -1452,8 +1485,22 @@ class DeviceSession {
     this.terminal = this.deviceTerminal(this.device)
     const { server } = this
     this.devices = new DeviceDevices({
-      device: { id: this.device.id, name: this.device.name },
+      device: {
+        id: this.device.id,
+        name: this.device.name,
+        ...(connection.deviceListWatch ? { deviceListWatch: true as const } : {}),
+      },
+      viaMainRelay: () => this.connection?.viaMainRelay === true,
       open: (portDevice) => server.options.openDevicePort?.(portDevice) ?? Promise.resolve(null),
+      send: (value) => this.send(value),
+      log: server.options.log,
+    })
+    this.remoteDesktop = new DeviceRemoteDesktop({
+      device: { id: this.device.id, name: this.device.name },
+      via: () => (this.connection?.viaRelay ? 'relay' : 'direct'),
+      viaMainRelay: () => this.connection?.viaMainRelay === true,
+      open: (portDevice, via) =>
+        server.options.openRemoteDesktopPort?.(portDevice, via) ?? Promise.resolve(null),
       send: (value) => this.send(value),
       log: server.options.log,
     })
@@ -1473,12 +1520,18 @@ class DeviceSession {
    */
   resume(connection: DeviceConnection, received: number, keep = false): boolean {
     if (!this.live || !this.resumable || !this.outbox.canResume(received)) return false
+    const wasForeground = this.foreground
     if (this.awayTimer) clearTimeout(this.awayTimer)
     this.awayTimer = null
     const previous = this.connection
     this.connection = connection
     this.state = 'open'
     if (this.standby === connection) this.standby = null
+    if (connection.viaMainRelay) {
+      this.remoteDesktop?.movedToMainRelay()
+      this.devices?.movedToMainRelay()
+    }
+    if (!wasForeground && this.foreground) this.syncHostShown()
     // After the switch, so its end is not taken for this session's. The device stopped using the
     // previous one, even when it is this one, so what it had half sent there it sends again.
     if (previous) {
@@ -1610,6 +1663,7 @@ class DeviceSession {
     if (!this.resumable) return this.end()
     this.state = 'away'
     if (wasForeground && !this.foreground) {
+      this.syncHostShown()
       this.server.options.notifications?.()?.deviceChanged()
     }
     // Their bytes on the way are lost; the device sends them again in uploads of their own.
@@ -1639,6 +1693,7 @@ class DeviceSession {
     port?.close()
     this.terminal?.close(null)
     this.devices?.close(null)
+    this.remoteDesktop?.close(null)
     const connections = [this.connection, this.standby].filter((kept) => kept !== null)
     this.closing = Promise.all(connections.map((kept) => kept.sayClosing(reason))).then(() =>
       this.end(),
@@ -1674,6 +1729,7 @@ class DeviceSession {
     port?.close()
     this.terminal?.close(null)
     this.devices?.close(null)
+    this.remoteDesktop?.close(null)
     const connection = this.connection
     const standby = this.standby
     this.connection = null
@@ -1730,6 +1786,14 @@ class DeviceSession {
     if (this.live) this.send({ type: 'renamed', name } satisfies Renamed)
   }
 
+  /** The device's stored record was replaced (e.g. re-added): sync and notify if its name changed. */
+  syncDevice(device: PairedDevice): void {
+    const nameChanged = this.device.name !== device.name
+    this.device = device
+    if (nameChanged && this.live)
+      this.send({ type: 'renamed', name: device.name } satisfies Renamed)
+  }
+
   /**
    * A message from the device on `connection`, which only the current one may send; the standby
    * may only take the session over.
@@ -1766,7 +1830,10 @@ class DeviceSession {
         BYTES_FEATURE,
         LOAD_FEATURE,
         TOOL_OUTPUT_APPEND_FEATURE,
+        STRUCTURED_DIFF_FEATURE,
         SESSION_LIST_DELTA_FEATURE,
+        ARCHIVED_SESSIONS_LAZY_FEATURE,
+        DEVICE_LIST_WATCH_FEATURE,
         SESSION_SCOPE_FEATURE,
         RESPONSE_STREAM_FEATURE,
         DATA_LANE_FEATURE,
@@ -1827,6 +1894,9 @@ class DeviceSession {
         const wasForeground = this.foreground
         if (typeof ms === 'number' && Number.isFinite(ms)) this.paceMs = ms
         const paced = this.outbox.pace(ms)
+        if (wasForeground !== this.foreground) {
+          this.syncHostShown()
+        }
         if (wasForeground && !this.foreground) {
           this.server.options.notifications?.()?.deviceChanged()
         }
@@ -1920,6 +1990,10 @@ class DeviceSession {
       this.devices?.request({ type, id, method, params })
       return
     }
+    if (isRemoteDesktopRpcMethod(method)) {
+      this.remoteDesktop?.request({ type, id, method, params })
+      return
+    }
     if (method === NOTIFICATIONS_GET || method === NOTIFICATIONS_SET) {
       return void this.notificationsRequest(id, method, params)
     }
@@ -2010,19 +2084,75 @@ class DeviceSession {
     this.forward(request)
   }
 
+  /**
+   * Keeps the agent host's front-shown state aligned with whether this device is actually
+   * connected and in the foreground, without forgetting `this.shown` for Live Activity.
+   */
+  private syncHostShown(): void {
+    this.devices?.setForeground(this.foreground)
+    if (!this.port) return
+    if (this.foreground) {
+      if (!this.hostShown && this.shown.size > 0) {
+        this.hostShown = true
+        void this.ask('sessions.show', {
+          sessionIds: [...this.shown],
+          ...(this.shownFocused !== undefined ? { focused: this.shownFocused } : {}),
+        }).catch(() => {})
+      }
+      if (!this.hostShownBot && this.shownBot !== null) {
+        this.hostShownBot = true
+        void this.ask('bots.show', this.shownBot).catch(() => {})
+      }
+      return
+    }
+    if (this.hostShown) {
+      this.hostShown = false
+      void this.ask('sessions.show', { sessionIds: [] }).catch(() => {})
+    }
+    if (this.hostShownBot) {
+      this.hostShownBot = false
+      void this.ask('bots.show', { botId: null }).catch(() => {})
+    }
+  }
+
   private forward(request: object): void {
     const { id, method, params } = request as Record<string, unknown>
     this.titles.request(id, method)
+    let outgoing: object = request
     if (method === 'sessions.show') {
       const ids = (params as { sessionIds?: unknown } | null)?.sessionIds
+      const focused = (params as { focused?: unknown } | null)?.focused
       const list = Array.isArray(ids)
         ? [...new Set(ids.filter((value): value is string => typeof value === 'string'))]
         : []
       // The agent host refuses a list that is not one, and the device then shows nothing.
       this.shown = new Set(list)
+      this.shownFocused = typeof focused === 'boolean' ? focused : undefined
       this.server.setFocusedSessions(this.device.id, list)
       if (!this.foreground) {
+        this.hostShown = false
+        if (list.length > 0) outgoing = { ...request, params: { sessionIds: [] } }
         this.server.options.notifications?.()?.deviceChanged()
+      } else {
+        this.hostShown = list.length > 0
+      }
+    } else if (method === 'bots.show') {
+      const botParams = params as { botId?: unknown; chatSessionId?: unknown } | null
+      const botId =
+        typeof botParams?.botId === 'string' && botParams.botId.length > 0 ? botParams.botId : null
+      const chatSessionId =
+        typeof botParams?.chatSessionId === 'string'
+          ? botParams.chatSessionId
+          : botParams?.chatSessionId === null
+            ? null
+            : undefined
+      this.shownBot =
+        botId !== null ? { botId, ...(chatSessionId !== undefined ? { chatSessionId } : {}) } : null
+      if (!this.foreground) {
+        this.hostShownBot = false
+        if (this.shownBot !== null) outgoing = { ...request, params: { botId: null } }
+      } else {
+        this.hostShownBot = this.shownBot !== null
       }
     }
     if (typeof id === 'number' && Object.hasOwn(NOTED, method as string)) {
@@ -2031,7 +2161,7 @@ class DeviceSession {
       const title = this.titles.get(sessionId) ?? null
       if (this.noted.size < MAX_NOTED) this.noted.set(id, { kind, sessionId, title })
     }
-    this.port?.send(request)
+    this.port?.send(outgoing)
   }
 
   /**
@@ -2537,34 +2667,67 @@ class DeviceSession {
     return undefined
   }
 
-  /** 将发件箱最后一帧写出完成时的送达耗时写入 request 日志。 */
+  /** Thresholds above which routine read/sync/paced deliveries still log at info level. */
+  private static readonly ROUTINE_SLOW_DELIVERY_MS = 2_000
+  private static readonly ROUTINE_SLOW_WRITE_MS = 1_000
+  private static readonly ROUTINE_BACKLOG_BYTES = 512 * 1024
+
+  /** Logs outbox delivery timing, keeping routine read/sync/paced updates at debug level. */
   private recordTiming(timing: OutboxWriteTiming): void {
     const { trace, enqueuedAt, sendStartedAt, writtenAt, queuedBytes, bytes, merged } = timing
+    const ms = Math.max(0, Math.round(writtenAt - trace.startedAt))
     const queueMs = Math.max(0, Math.round(sendStartedAt - enqueuedAt))
     const writeMs = Math.max(0, Math.round(writtenAt - sendStartedAt))
     if (trace.kind === 'answer') {
-      logDeviceDelivery(trace.method, {
+      const hostMs = Math.max(0, Math.round(enqueuedAt - trace.startedAt))
+      const payload = {
         device: this.device.id,
-        ms: Math.max(0, Math.round(writtenAt - trace.startedAt)),
-        hostMs: Math.max(0, Math.round(enqueuedAt - trace.startedAt)),
+        ms,
+        hostMs,
         queueMs,
         writeMs,
         queuedBytes,
         bytes,
         ...(trace.error ? { error: trace.error } : {}),
-      })
+      }
+      const routine =
+        trace.error === undefined &&
+        (isReadMethod(trace.method) ||
+          trace.method === 'sessions.show' ||
+          trace.method.startsWith('sync.'))
+      if (
+        routine &&
+        ms < DeviceSession.ROUTINE_SLOW_DELIVERY_MS &&
+        queuedBytes < DeviceSession.ROUTINE_BACKLOG_BYTES
+      ) {
+        if (logLevel() === 'debug')
+          writeLog('debug', 'request', `${trace.method} delivered`, payload)
+        return
+      }
+      logDeviceDelivery(trace.method, payload)
       return
     }
-    logDeviceLiveUpdate(trace.eventType, {
+    const unpacedMs = trace.eventType === 'session.patches' ? Math.max(0, ms - this.paceMs) : ms
+    const payload = {
       device: this.device.id,
-      ms: Math.max(0, Math.round(writtenAt - trace.startedAt)),
+      ms,
       queueMs,
       writeMs,
       queuedBytes,
       bytes,
       ...(merged > 1 ? { merged } : {}),
       ...(trace.sessionId ? { sessionId: trace.sessionId } : {}),
-    })
+    }
+    if (
+      unpacedMs < DeviceSession.ROUTINE_SLOW_DELIVERY_MS &&
+      writeMs < DeviceSession.ROUTINE_SLOW_WRITE_MS &&
+      queuedBytes < DeviceSession.ROUTINE_BACKLOG_BYTES
+    ) {
+      if (logLevel() === 'debug')
+        writeLog('debug', 'request', `${trace.eventType} written`, payload)
+      return
+    }
+    logDeviceLiveUpdate(trace.eventType, payload)
   }
 
   private send(value: unknown): void {

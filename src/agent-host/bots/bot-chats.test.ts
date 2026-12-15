@@ -68,29 +68,45 @@ function makeHarness(tmpDir: string) {
     mode?: string | null
   }[] = []
   const createdAutoTitles = new Map<string, boolean | undefined>()
+  const createdInheritAgentModes = new Map<string, boolean | undefined>()
+  const createdHoldOpenings = new Map<string, boolean | undefined>()
+  const holdOrder: string[] = []
   const restored: string[] = []
 
   const bridge: BotSessionBridge = {
-    createMainSession: vi.fn(async ({ bot, title, level, mode, autoTitle }) => {
-      const sessionId = `chat-${++seq}`
-      sessions.set(sessionId, {
-        botId: bot.id,
-        nonEmpty: false,
-        archived: false,
-        title,
-        createdAt: seq,
-      })
-      created.push({
-        sessionId,
-        agentId: bot.agentId,
-        level,
-        ...(mode !== undefined ? { mode } : {}),
-      })
-      createdAutoTitles.set(sessionId, autoTitle)
-      return { sessionId }
+    createMainSession: vi.fn(
+      async ({ bot, title, level, inheritAgentMode, mode, autoTitle, holdOpening }) => {
+        const sessionId = `chat-${++seq}`
+        sessions.set(sessionId, {
+          botId: bot.id,
+          nonEmpty: false,
+          archived: false,
+          title,
+          createdAt: seq,
+        })
+        created.push({
+          sessionId,
+          agentId: bot.agentId,
+          level,
+          ...(mode !== undefined ? { mode } : {}),
+        })
+        createdAutoTitles.set(sessionId, autoTitle)
+        createdInheritAgentModes.set(sessionId, inheritAgentMode)
+        createdHoldOpenings.set(sessionId, holdOpening)
+        if (holdOpening) holdOrder.push(`create-hold:${sessionId}`)
+        return { sessionId }
+      },
+    ),
+    holdOpening: vi.fn((sessionId) => {
+      holdOrder.push(`hold:${sessionId}`)
+      return true
+    }),
+    releaseOpeningHold: vi.fn((sessionId) => {
+      holdOrder.push(`release:${sessionId}`)
     }),
     createWorkSession: vi.fn(async () => ({ sessionId: `work-${++seq}`, branch: null })),
     sendMessage: vi.fn(async (sessionId, content, options) => {
+      holdOrder.push(`send:${sessionId}`)
       const text = content.map((c: UserContent) => (c.type === 'text' ? c.text : '')).join('\n')
       sent.push({ sessionId, text, kettu: options?.kettu === true })
       const session = sessions.get(sessionId)
@@ -190,6 +206,9 @@ function makeHarness(tmpDir: string) {
     levels,
     created,
     createdAutoTitles,
+    createdInheritAgentModes,
+    createdHoldOpenings,
+    holdOrder,
     restored,
     makeManager,
     disposeAll: async () => {
@@ -1511,5 +1530,140 @@ describe('BotManager chats', () => {
       level: 'full',
       mode: 'always-approve',
     })
+  })
+
+  it('passes inheritAgentMode only for unpinned personal chats and supports clearing bot.chatLevel via null', async () => {
+    const manager = h.makeManager()
+    const bot = await manager.create({
+      name: 'Ops',
+      handle: 'ops-inherit',
+      agentId: 'claude-code',
+      grants: [],
+    })
+
+    // 1. Personal main & user chats with unset bot.chatLevel inherit agent default start mode.
+    const main = await manager.sendMain({ botId: bot.id, text: 'Personal main chat' })
+    expect(h.createdInheritAgentModes.get(main.sessionId)).toBe(true)
+
+    const { chatId: personalId } = await manager.newChat(bot.id)
+    const personal = await manager.sendChat({
+      botId: bot.id,
+      chatId: personalId,
+      text: 'Personal extra chat',
+    })
+    expect(h.createdInheritAgentModes.get(personal.sessionId)).toBe(true)
+
+    // 2. Pinning bot.chatLevel disables agent default inheritance on new personal chats.
+    const pinned = await manager.update(bot.id, { chatLevel: 'commands' })
+    expect(pinned.chatLevel).toBe('commands')
+    const { chatId: pinnedChatId } = await manager.newChat(bot.id)
+    const pinnedChat = await manager.sendChat({
+      botId: bot.id,
+      chatId: pinnedChatId,
+      text: 'Pinned bot chat',
+    })
+    expect(h.createdInheritAgentModes.get(pinnedChat.sessionId)).toBe(false)
+
+    // 3. Clearing bot.chatLevel with null deletes bot.chatLevel and restores inheritance (including after reload).
+    const cleared = await manager.update(bot.id, { chatLevel: null })
+    expect(cleared.chatLevel).toBeUndefined()
+    await manager.dispose()
+
+    const reloaded = h.makeManager()
+    const reloadedView = await reloaded.get(bot.id)
+    expect(reloadedView.chatLevel).toBeUndefined()
+
+    const { chatId: restoredId } = await reloaded.newChat(bot.id)
+    const restored = await reloaded.sendChat({
+      botId: bot.id,
+      chatId: restoredId,
+      text: 'Restored inheritance chat',
+    })
+    expect(h.createdInheritAgentModes.get(restored.sessionId)).toBe(true)
+
+    // 4. External channel DMs and external group chats NEVER inherit agent start mode even when bot.chatLevel is unset.
+    await reloaded.dispose()
+    const botFile = path.join(tmpDir, 'bots', bot.id, 'bot.json')
+    const disk = JSON.parse(await readFile(botFile, 'utf8')) as { chats?: unknown[] }
+    disk.chats = [
+      ...(disk.chats ?? []),
+      {
+        id: 'chat-channel-dm',
+        kind: 'channel',
+        sessionId: null,
+        title: 'Telegram DM',
+        archived: false,
+        createdAt: 10,
+        updatedAt: 10,
+        channel: { channelKey: 'plugin:tg:bot', chatId: 'dm-1', direct: true },
+      },
+      {
+        id: 'chat-channel-group',
+        kind: 'channel',
+        sessionId: null,
+        title: 'Telegram Group',
+        archived: false,
+        createdAt: 11,
+        updatedAt: 11,
+        channel: { channelKey: 'plugin:tg:bot', chatId: 'grp-1' },
+      },
+    ]
+    await writeFile(botFile, JSON.stringify(disk))
+
+    const withChannels = h.makeManager()
+    const dm = await withChannels.sendChat({
+      botId: bot.id,
+      chatId: 'chat-channel-dm',
+      text: 'Hello from DM',
+    })
+    const grp = await withChannels.sendChat({
+      botId: bot.id,
+      chatId: 'chat-channel-group',
+      text: 'Hello from group',
+    })
+    expect(h.createdInheritAgentModes.get(dm.sessionId)).toBe(false)
+    expect(h.createdInheritAgentModes.get(grp.sessionId)).toBe(false)
+  })
+
+  it('holds newly opened Bot chats across persistence until sendMessage finishes or throws (#5539)', async () => {
+    const h = makeHarness(tmpDir)
+    const manager = h.makeManager()
+    const bot = await manager.create({
+      name: 'Race Bot',
+      agentId: 'codex',
+      grants: [{ kind: 'project', hostId: null, path: '/Users/dev/app', level: 'commands' }],
+    })
+
+    // 1. First send on default chat holds from createMainSession through sendMessage, then releases.
+    const main = await manager.sendMain({ botId: bot.id, text: 'First main prompt' })
+    expect(h.createdHoldOpenings.get(main.sessionId)).toBe(true)
+    expect(h.holdOrder).toEqual([
+      `create-hold:${main.sessionId}`,
+      `send:${main.sessionId}`,
+      `release:${main.sessionId}`,
+    ])
+
+    // 2. First send on a new parallel chat also holds from createMainSession through sendMessage.
+    h.holdOrder.length = 0
+    const { chatId: sideChatId } = await manager.newChat(bot.id)
+    const sent = await manager.sendChat({
+      botId: bot.id,
+      chatId: sideChatId,
+      text: 'First side prompt',
+    })
+    expect(h.createdHoldOpenings.get(sent.sessionId)).toBe(true)
+    expect(h.holdOrder).toEqual([
+      `create-hold:${sent.sessionId}`,
+      `send:${sent.sessionId}`,
+      `release:${sent.sessionId}`,
+    ])
+
+    // 3. Subsequent send on an existing chat acquires and releases the hold even when sendMessage throws.
+    h.holdOrder.length = 0
+    vi.mocked(h.bridge.sendMessage).mockRejectedValueOnce(new Error('send boom'))
+    await expect(
+      manager.sendChat({ botId: bot.id, chatId: sideChatId, text: 'Failing prompt' }),
+    ).rejects.toThrow('send boom')
+    expect(h.holdOrder).toEqual([`hold:${sent.sessionId}`, `release:${sent.sessionId}`])
   })
 })

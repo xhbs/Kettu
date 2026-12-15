@@ -27,7 +27,7 @@ import { Spinner } from '@renderer/components/ui/spinner'
 import { Textarea } from '@renderer/components/ui/textarea'
 import { toast } from '@renderer/components/ui/toast'
 import { recordAction } from '@renderer/lib/action-log'
-import { errorMessage, hostAt } from '@renderer/lib/host'
+import { errorLogSummary, errorMessage, hostAt } from '@renderer/lib/host'
 import { isWeb } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { signIn, useAccountStore } from '@renderer/stores/account'
@@ -50,7 +50,9 @@ type Prepared = Bundle & { key: string }
 
 /** The agent's draft of the description: on its way, in the box, or not to be had. */
 type Draft =
-  { state: 'writing' } | { state: 'written'; agent: string | null } | { state: 'unavailable' }
+  | { state: 'writing' }
+  | { state: 'written'; agent: string | null; fallbackFrom?: string | null }
+  | { state: 'unavailable' }
 
 /** Report a problem: what happened, the range, the extras, a look at the files, then save. */
 export function ReportDialog() {
@@ -106,10 +108,14 @@ function ReportForm({ dialog }: { dialog: Opened }) {
         if (!live || settled.current) return
         if (written.draft === null) return setDraft(null)
         setDescription(written.draft)
-        setDraft({ state: 'written', agent: written.agent })
+        setDraft({
+          state: 'written',
+          agent: written.agent,
+          fallbackFrom: written.fallbackFrom ?? null,
+        })
       },
       (e: unknown) => {
-        console.warn('No draft of the report', e)
+        console.warn(`No draft of the report: ${errorLogSummary(e)}`)
         if (!live || settled.current) return
         // With nothing filled in there is nothing to explain: the box is as it always was.
         setDraft(prefill === '' ? null : { state: 'unavailable' })
@@ -281,7 +287,12 @@ function ReportForm({ dialog }: { dialog: Opened }) {
                     : draft.state === 'unavailable'
                       ? t('draft.unavailable')
                       : draft.agent
-                        ? t('draft.written', { agent: draft.agent })
+                        ? draft.fallbackFrom
+                          ? t('draft.writtenFallback', {
+                              agent: draft.agent,
+                              from: draft.fallbackFrom,
+                            })
+                          : t('draft.written', { agent: draft.agent })
                         : t('draft.writtenPlain')}{' '}
                 </span>
               )}

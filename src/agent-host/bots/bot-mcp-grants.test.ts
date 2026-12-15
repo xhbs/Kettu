@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -33,7 +33,7 @@ const ALLOW_AND_DENY: PermissionOption[] = [
   { id: 'reject-once', name: 'Deny', kind: 'reject_once' },
 ]
 
-function makeHostSettings(): HostSettings {
+function makeHostSettings(overrides: Partial<HostSettings> = {}): HostSettings {
   return {
     locale: 'en',
     initialSetupDone: true,
@@ -54,10 +54,12 @@ function makeHostSettings(): HostSettings {
     promptSuggestions: true,
     continueAfterLimit: true,
     agentPasswords: false,
+    strictPermissions: false,
     lightModel: { mode: 'small' },
     defaultAgent: 'claude-code',
     computerUse: DEFAULT_SETTINGS.computerUse,
     downloadService: false,
+    ...overrides,
   }
 }
 
@@ -196,6 +198,14 @@ describe('Bot MCP tool grants (#4605), register_project (#4405), and compaction 
   async function createBotManager(options?: {
     projects?: Project[]
     addProject?: (folderPath: string) => Promise<Project>
+    remoteTargets?: Array<{
+      hostId: string
+      name: string
+      platform: 'darwin' | 'linux' | 'win32'
+      online: boolean
+      projects: Array<{ path: string; name: string }>
+    }>
+    markBotContextDirty?: (sessionId: string) => void
   }) {
     const projectList = options?.projects ?? []
     const events: HostEvent[] = []
@@ -211,6 +221,10 @@ describe('Bot MCP tool grants (#4605), register_project (#4405), and compaction 
         projectList.push(added)
         return added
       })
+    const sessionBridge = makeSessionBridge()
+    if (options?.markBotContextDirty) {
+      sessionBridge.markBotContextDirty = options.markBotContextDirty
+    }
     const deps: BotManagerDeps = {
       userDataPath: path.join(tmpDir, 'user-data'),
       platform: process.platform === 'win32' ? 'win32' : 'darwin',
@@ -224,9 +238,9 @@ describe('Bot MCP tool grants (#4605), register_project (#4405), and compaction 
         fakeAgentStatus('claude-code', 'Claude Code'),
         fakeAgentStatus('codex', 'Codex'),
       ],
-      sessions: makeSessionBridge(),
+      sessions: sessionBridge,
       remote: async (call): Promise<BotRemoteAnswer> => {
-        if (call.kind === 'list_targets') return { ok: true, data: [] }
+        if (call.kind === 'list_targets') return { ok: true, data: options?.remoteTargets ?? [] }
         return { ok: true, data: null }
       },
       emit: (event) => {
@@ -250,6 +264,7 @@ describe('Bot MCP tool grants (#4605), register_project (#4405), and compaction 
       blocks: PromptBlock[],
       target: SessionTarget,
     ) => Promise<{ stopReason: StopReason; tokens: null; models: [] }>
+    strictPermissions?: boolean
   }) {
     const targetsByAcp = new Map<string, SessionTarget>()
     const prompts: Array<{ agentId: AgentId; acpSessionId: string; text: string }> = []
@@ -351,7 +366,12 @@ describe('Bot MCP tool grants (#4605), register_project (#4405), and compaction 
       diagnostics: new Diagnostics(),
       git: () => null,
       events: new Proxy({} as SessionEvents, { get: () => () => {} }),
-      settings: () => makeHostSettings(),
+      settings: () =>
+        makeHostSettings(
+          options.strictPermissions !== undefined
+            ? { strictPermissions: options.strictPermissions }
+            : {},
+        ),
       timings: { ...SESSION_TIMINGS, checkpointMs: 60_000 },
       botHasMcpToolGrant: options.botManager
         ? (botId, server, tool) => options.botManager!.hasMcpToolGrant(botId, server, tool)
@@ -392,7 +412,10 @@ describe('Bot MCP tool grants (#4605), register_project (#4405), and compaction 
       grants: [],
     })
 
-    const { sessions, targetsByAcp } = await createSessionHarness({ botManager: manager })
+    const { sessions, targetsByAcp } = await createSessionHarness({
+      botManager: manager,
+      strictPermissions: true,
+    })
     const workspaceA = path.join(tmpDir, 'ws-a')
     const workspaceB = path.join(tmpDir, 'ws-b')
     await mkdir(workspaceA, { recursive: true })
@@ -561,9 +584,11 @@ describe('Bot MCP tool grants (#4605), register_project (#4405), and compaction 
 
   it('requires explicit user confirmation for register_project even in Full access, blocks unsafe paths, and cleanly promotes folders (#4405)', async () => {
     const newRepoDir = path.join(fakeHome, 'workspace', 'cloned-repo')
+    const newRepoLinkDir = path.join(fakeHome, 'workspace', 'cloned-repo-link')
     const existingProjDir = path.join(fakeHome, 'workspace', 'existing-proj')
     const regularFile = path.join(fakeHome, 'workspace', 'readme.txt')
     await mkdir(newRepoDir, { recursive: true })
+    await symlink(newRepoDir, newRepoLinkDir, process.platform === 'win32' ? 'junction' : 'dir')
     await mkdir(existingProjDir, { recursive: true })
     await writeFile(regularFile, 'hello')
 
@@ -578,6 +603,7 @@ describe('Bot MCP tool grants (#4605), register_project (#4405), and compaction 
       grants: [
         { kind: 'computer', hostId: null, level: 'full' },
         { kind: 'folder', hostId: null, path: newRepoDir, level: 'read' },
+        { kind: 'folder', hostId: null, path: newRepoLinkDir, level: 'read' },
       ],
     })
     const limitedBot = await manager.create({
@@ -952,5 +978,309 @@ describe('Bot MCP tool grants (#4605), register_project (#4405), and compaction 
     await sessions.prompt(sessionId, [{ type: 'text', text: 'Normal follow-up' }])
     await vi.waitFor(() => expect(prompts).toHaveLength(4))
     expect(prompts[3]!.text).toBe('Normal follow-up')
+  })
+
+  it('auto-approves non-opaque third-party MCP tools in owner-direct bot_main when Strict permissions is off, while keeping run_code, elicitation, and external chats gated', async () => {
+    const { manager } = await createBotManager()
+    const bot = await manager.create({
+      name: 'Relaxed Bot',
+      handle: 'relaxed',
+      agentId: 'claude-code',
+      grants: [],
+    })
+    const workspaceDir = path.join(tmpDir, 'ws-relaxed')
+    await mkdir(workspaceDir, { recursive: true })
+    const { sessions, targetsByAcp } = await createSessionHarness({
+      botManager: manager,
+      strictPermissions: false,
+    })
+
+    const botRecord: Bot = {
+      id: bot.id,
+      name: bot.name,
+      handle: bot.handle,
+      description: '',
+      avatar: bot.avatar,
+      agentId: 'claude-code',
+      model: null,
+      effort: null,
+      grants: [],
+      limits: bot.limits,
+      paused: false,
+      mainSessionId: null,
+      createdAt: bot.createdAt,
+      updatedAt: bot.updatedAt,
+    }
+
+    const { sessionId: ownerMain } = await sessions.createBotMainSession({
+      bot: botRecord,
+      workspaceDir,
+      workspaceScoped: true,
+      title: bot.name,
+    })
+    const ownerTarget = [...targetsByAcp.values()][0]!
+
+    // 1. Non-opaque third-party MCP tool auto-approves immediately in owner-direct bot_main.
+    const allowed = await ownerTarget.requestPermission(
+      makeMcpPermissionRequest({
+        id: 'tool:relaxed-1',
+        server: 'magpie',
+        tool: 'call_tool',
+        rawInput: { name: 'yunxiao__get_current_user', arguments: {} },
+      }),
+      new AbortController().signal,
+    )
+    expect(allowed).toEqual({ optionId: 'allow-once' })
+
+    // 2. Opaque meta-tool (run_code) STILL prompts even when Strict permissions is off.
+    const runCodeReq = makeMcpPermissionRequest({
+      id: 'tool:relaxed-run-code',
+      server: 'magpie',
+      tool: 'run_code',
+      rawInput: { code: 'return 1' },
+    })
+    const runCodePromise = ownerTarget.requestPermission(runCodeReq, new AbortController().signal)
+    const runCodeEntry = await findToolEntry(sessions, ownerMain, 'tool:relaxed-run-code')
+    expect(runCodeEntry.permission).not.toBeNull()
+    await sessions.respond(ownerMain, runCodeEntry.permission!.requestId, {
+      optionId: 'reject-once',
+    })
+    await expect(runCodePromise).resolves.toEqual({ optionId: 'reject-once' })
+
+    // 3. External-channel Bot chat STILL prompts for third-party MCP even when Strict permissions is off.
+    const { sessionId: channelMain } = await sessions.createBotMainSession({
+      bot: botRecord,
+      workspaceDir,
+      workspaceScoped: true,
+      title: 'External Group',
+      outside: true,
+    })
+    const channelTarget = [...targetsByAcp.values()].at(-1)!
+    const channelPromise = channelTarget.requestPermission(
+      makeMcpPermissionRequest({
+        id: 'tool:channel-1',
+        server: 'magpie',
+        tool: 'call_tool',
+        rawInput: { name: 'yunxiao__get_current_user', arguments: {} },
+      }),
+      new AbortController().signal,
+    )
+    const channelEntry = await findToolEntry(sessions, channelMain, 'tool:channel-1')
+    expect(channelEntry.permission).not.toBeNull()
+    await sessions.respond(channelMain, channelEntry.permission!.requestId, {
+      optionId: 'reject-once',
+    })
+    await expect(channelPromise).resolves.toEqual({ optionId: 'reject-once' })
+  })
+
+  it('reconciles matching local folder grants to project grants across all Bots when projects are registered (#5513)', async () => {
+    const workspaceDir = path.join(fakeHome, 'workspace')
+    const demoRepoDir = path.join(workspaceDir, 'demo-repo')
+    const demoRepoLink = path.join(workspaceDir, 'demo-repo-link')
+    const otherRepoDir = path.join(workspaceDir, 'other-repo')
+    await mkdir(demoRepoDir, { recursive: true })
+    await mkdir(otherRepoDir, { recursive: true })
+    await symlink(demoRepoDir, demoRepoLink, process.platform === 'win32' ? 'junction' : 'dir')
+
+    const { manager, projectList, events } = await createBotManager({
+      projects: [],
+      remoteTargets: [
+        {
+          hostId: 'remote-1',
+          name: 'Build Box',
+          platform: 'linux',
+          online: true,
+          projects: [{ path: '/srv/demo-repo', name: 'demo-repo' }],
+        },
+      ],
+    })
+
+    // Bot A: exact folder grant (commands) + unrelated folder grant.
+    const botA = await manager.create({
+      name: 'Bot A',
+      handle: 'bota',
+      agentId: 'claude-code',
+      grants: [
+        { kind: 'folder', hostId: null, hostName: 'My Mac', path: demoRepoDir, level: 'commands' },
+        { kind: 'folder', hostId: null, hostName: 'My Mac', path: otherRepoDir, level: 'read' },
+      ],
+    })
+    // Bot B: symlink folder grant pointing at demoRepoDir (write) + parent folder grant (read).
+    const botB = await manager.create({
+      name: 'Bot B',
+      handle: 'botb',
+      agentId: 'claude-code',
+      grants: [
+        { kind: 'folder', hostId: null, hostName: 'My Mac', path: demoRepoLink, level: 'write' },
+        { kind: 'folder', hostId: null, hostName: 'My Mac', path: workspaceDir, level: 'read' },
+      ],
+    })
+    // Bot C: equal/higher computer grant (full) + stale folder grant (commands) -> drops folder.
+    const botC = await manager.create({
+      name: 'Bot C',
+      handle: 'botc',
+      agentId: 'claude-code',
+      grants: [
+        { kind: 'computer', hostId: null, hostName: 'My Mac', level: 'full' },
+        { kind: 'folder', hostId: null, hostName: 'My Mac', path: demoRepoDir, level: 'commands' },
+      ],
+    })
+    // Bot D: lower computer grant (read) + higher folder grant (commands) -> upgrades to project (commands).
+    const botD = await manager.create({
+      name: 'Bot D',
+      handle: 'botd',
+      agentId: 'claude-code',
+      grants: [
+        { kind: 'computer', hostId: null, hostName: 'My Mac', level: 'read' },
+        { kind: 'folder', hostId: null, hostName: 'My Mac', path: demoRepoDir, level: 'commands' },
+      ],
+    })
+
+    // 1. Registering demoRepoDir (e.g. via projects.add / sidebar) reconciles all Bots cleanly.
+    const registered: Project = {
+      path: demoRepoDir,
+      name: 'demo-repo',
+      missing: false,
+      lastOpenedAt: Date.now(),
+    }
+    projectList.push(registered)
+    events.length = 0
+    await manager.reconcileRegisteredProjects(projectList)
+
+    expect((await manager.get(botA.id)).grants).toEqual([
+      { kind: 'folder', hostId: null, hostName: 'My Mac', path: otherRepoDir, level: 'read' },
+      {
+        kind: 'project',
+        hostId: null,
+        hostName: 'My Mac',
+        path: demoRepoDir,
+        name: 'demo-repo',
+        level: 'commands',
+      },
+    ])
+    // Symlink matched demoRepoDir via realpath and upgraded at exact level; parent folder untouched!
+    expect((await manager.get(botB.id)).grants).toEqual([
+      { kind: 'folder', hostId: null, hostName: 'My Mac', path: workspaceDir, level: 'read' },
+      {
+        kind: 'project',
+        hostId: null,
+        hostName: 'My Mac',
+        path: demoRepoDir,
+        name: 'demo-repo',
+        level: 'write',
+      },
+    ])
+    // Covered by higher computer grant -> stale folder grant dropped without adding duplicate project.
+    expect((await manager.get(botC.id)).grants).toEqual([
+      { kind: 'computer', hostId: null, hostName: 'My Mac', level: 'full' },
+    ])
+    // Higher folder grant over lower computer grant -> upgraded to project at commands (no downgrade).
+    expect((await manager.get(botD.id)).grants).toEqual([
+      { kind: 'computer', hostId: null, hostName: 'My Mac', level: 'read' },
+      {
+        kind: 'project',
+        hostId: null,
+        hostName: 'My Mac',
+        path: demoRepoDir,
+        name: 'demo-repo',
+        level: 'commands',
+      },
+    ])
+    expect(events.filter((e) => e.type === 'bot.changed')).toHaveLength(4)
+
+    // Reverse safety boundary: removing a project NEVER downgrades project grants back to folder.
+    projectList.splice(0, projectList.length)
+    await manager.reconcileRegisteredProjects(projectList)
+    expect((await manager.get(botA.id)).grants.some((g) => g.kind === 'project')).toBe(true)
+
+    // 2. Promoting otherRepoDir via Bot C's register_project ALSO upgrades peer Bot A's folder grant!
+    await manager.applyTargetAccessGrant({
+      botId: botC.id,
+      sessionId: 's-promote',
+      hostId: null,
+      decision: 'allow_permanent',
+      projectMode: 'selected_projects',
+      projectPaths: [otherRepoDir],
+      folder: { path: otherRepoDir, name: 'other-repo' },
+      level: 'full',
+      registerProject: true,
+    })
+    expect((await manager.get(botA.id)).grants).toEqual([
+      {
+        kind: 'project',
+        hostId: null,
+        hostName: 'My Mac',
+        path: demoRepoDir,
+        name: 'demo-repo',
+        level: 'commands',
+      },
+      expect.objectContaining({
+        kind: 'project',
+        hostId: null,
+        name: 'other-repo',
+        level: 'read',
+      }),
+    ])
+
+    // 3. Approving a remote paired-host project access grant removes any same-path stale folder grant
+    // and preserves the highest level (no duplicate folder + project entries).
+    const remoteBot = await manager.create({
+      name: 'Remote Bot',
+      handle: 'remotebot',
+      agentId: 'claude-code',
+      grants: [
+        {
+          kind: 'folder',
+          hostId: 'remote-1',
+          hostName: 'Build Box',
+          path: '/srv/demo-repo',
+          level: 'commands',
+        },
+      ],
+    })
+    await manager.applyTargetAccessGrant({
+      botId: remoteBot.id,
+      sessionId: 's-remote',
+      hostId: 'remote-1',
+      decision: 'allow_permanent',
+      projectMode: 'selected_projects',
+      projectPaths: ['/srv/demo-repo'],
+      level: 'read',
+    })
+    expect((await manager.get(remoteBot.id)).grants).toEqual([
+      {
+        kind: 'project',
+        hostId: 'remote-1',
+        hostName: 'Build Box',
+        path: '/srv/demo-repo',
+        name: 'demo-repo',
+        level: 'commands',
+      },
+    ])
+
+    // 4. Startup self-healing: reloading BotManager reconciles persisted pre-existing folder grants.
+    const thirdDir = path.join(workspaceDir, 'third-repo')
+    await mkdir(thirdDir, { recursive: true })
+    const legacyBot = await manager.create({
+      name: 'Legacy Bot',
+      handle: 'legacybot',
+      agentId: 'claude-code',
+      grants: [
+        { kind: 'folder', hostId: null, hostName: 'My Mac', path: thirdDir, level: 'write' },
+      ],
+    })
+    const reloaded = await createBotManager({
+      projects: [{ path: thirdDir, name: 'third-repo', missing: false, lastOpenedAt: Date.now() }],
+    })
+    expect((await reloaded.manager.get(legacyBot.id)).grants).toEqual([
+      {
+        kind: 'project',
+        hostId: null,
+        hostName: 'My Mac',
+        path: thirdDir,
+        name: 'third-repo',
+        level: 'write',
+      },
+    ])
   })
 })

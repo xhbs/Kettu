@@ -1,7 +1,7 @@
 // 侧边栏 Bots 分区：单机视图中独立置于项目列表上方，多机视图中置于每台电脑项目上方。
 // 每条 Bot 为与会话行一致的平铺两行结构，右键与 `...` 菜单完全对齐 ProjectMenuItems 视觉规范。
 
-import { memo, useMemo, useState, type ReactNode } from 'react'
+import { lazy, memo, Suspense, useMemo, useState, type ReactNode } from 'react'
 import {
   Add01Icon,
   Archive01Icon,
@@ -41,7 +41,6 @@ import {
 } from '@renderer/components/ui/dropdown-menu'
 import { toast } from '@renderer/components/ui/toast'
 import { BotAvatar, type BotAvatarSize } from '@renderer/features/bots/bot-avatar'
-import { DeleteBotDialog } from '@renderer/features/bots/delete-bot-dialog'
 import { useBotChannels } from '@renderer/features/bots/bot-page-model'
 import { startOfDay } from '@renderer/features/bots/bot-tasks'
 import { ChannelMark } from '@renderer/features/bots/channel-mark'
@@ -56,8 +55,9 @@ import { optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
 import { agentName } from '@renderer/stores/agents'
 import { openBotColumn } from '@renderer/stores/bot-panel'
 import { botsOn, requestsOfBot, useBotsStore } from '@renderer/stores/bots'
-import { useOtherHost } from '@renderer/stores/hosts'
+import { useOtherHost, useResolvedHostLabel } from '@renderer/stores/hosts'
 import {
+  activeBotSessionsByBotId,
   botWorkTrees,
   sessionTitle,
   useSessionsStore,
@@ -81,10 +81,14 @@ import {
 import {
   countBotRunningSessions,
   countHostRunningBots,
-  resolveHostBotsSection,
+  shouldShowBotsSectionRunningBadge,
 } from './bot-group-model'
 import { BotMenuItems, BotSizeMenuItems, BotSubChatDialogs, BotSubChatMenuItems } from './bot-menu'
 import { startNewBotChat } from './bot-menu-model'
+
+const DeleteBotDialog = lazy(() =>
+  import('@renderer/features/bots/delete-bot-dialog').then((m) => ({ default: m.DeleteBotDialog })),
+)
 import {
   botIdleSummary,
   botLastActivityAt,
@@ -171,13 +175,15 @@ function useHostBotsRunningCount(hostId: string | null, away: boolean): number {
         sessionsById: s.byId,
         requestsById,
         away,
+        activeBotSessionsByBot: activeBotSessionsByBotId(s.byId),
       }).runningSessions,
   )
   return Math.max(sessionRunning, pendingCount)
 }
 
 /**
- * Bots 分区可折叠标题栏：单机与多机「全部电脑」视图共用同一套折叠按钮、样式、实时运行计数与右键/悬停行尺寸菜单。
+ * Collapsible Bots section header for single-host view: collapse toggle, running badge,
+ * hover/context row-size menu, and New Bot action.
  */
 function BotsSectionHeader({
   label,
@@ -187,7 +193,6 @@ function BotsSectionHeader({
   showAdd,
   density,
   hostId,
-  nested = false,
   onToggle,
 }: {
   label: string
@@ -197,7 +202,6 @@ function BotsSectionHeader({
   showAdd: boolean
   density: BotSidebarDensity
   hostId: string | null
-  nested?: boolean
   onToggle: () => void
 }) {
   const { t } = useTranslation('bots')
@@ -207,7 +211,8 @@ function BotsSectionHeader({
   const [ctxMounted, setCtxMounted] = useState(false)
   const sizeMenuItems =
     sizeMounted || ctxMounted ? <BotSizeMenuItems value={density} onChange={setBotDensity} /> : null
-  const runningLabel = runningCount > 0 ? t('sidebar.runningCount', { count: runningCount }) : ''
+  const showRunningBadge = shouldShowBotsSectionRunningBadge({ open, runningCount })
+  const runningLabel = showRunningBadge ? t('sidebar.runningCount', { count: runningCount }) : ''
 
   const headerButton = (
     <button
@@ -223,14 +228,15 @@ function BotsSectionHeader({
       }}
       className="ui-as-side__label kettu-host-label kettu-side-label"
     >
-      <span className={cn('kettu-host-label__name', nested && 'tabular-nums')}>{label}</span>
+      <span className="kettu-host-label__name">{label}</span>
       <span className="kettu-side-label__arrow" aria-hidden>
         <Glyph icon={ArrowRight01Icon} size={12} />
       </span>
-      {runningCount > 0 && (
+      {showRunningBadge && (
         <SidebarRunningPill
           count={runningCount}
           label={runningLabel}
+          tone="subtle"
           className="kettu-bot-section-running"
         />
       )}
@@ -238,10 +244,7 @@ function BotsSectionHeader({
   )
 
   return (
-    <div
-      className={cn('kettu-host-head', nested && 'kettu-host-bots__head')}
-      data-menu={sizeOpen || ctxOpen || undefined}
-    >
+    <div className="kettu-host-head kettu-bots-head" data-menu={sizeOpen || ctxOpen || undefined}>
       {showSizeControl ? (
         <ContextMenu
           onOpenChange={(next) => {
@@ -337,45 +340,12 @@ export function BotsGroup({
   )
 }
 
-/**
- * 多主机「全部电脑」视图下每台电脑顶部的可折叠 Bot 分区：展示「Bot (N)」分组标题，
- * 复用单主机视图的折叠组件、样式与按主机独立持久化状态；收起后压成单行释放项目与会话空间。
- */
+/** A host's Bots under its heading in the all-hosts view, with no heading of their own. */
 export function HostBots({ hostId, away }: { hostId: string | null; away: boolean }) {
-  const { t } = useTranslation('bots')
+  const loaded = useBotsStore((s) => s.loaded)
   const botCount = useBotsStore((s) => botsOn(s.byId, s.homes, hostId).length)
-  const runningCount = useHostBotsRunningCount(hostId, away)
-  const density = useViewStore((s) => s.botDensity)
-  const open = useViewStore((s) => isBotsGroupOpen(s.collapsedProjects, hostId))
-  const section = resolveHostBotsSection({
-    hostId,
-    botCount,
-    open,
-    formatTitle: (count) => t('sidebar.sectionWithCount', { count }),
-  })
-  if (!section.visible) return null
-
-  return (
-    <div className="kettu-host-bots" role="group" aria-label={section.title}>
-      <BotsSectionHeader
-        label={section.title}
-        open={section.open}
-        runningCount={runningCount}
-        showSizeControl
-        showAdd={false}
-        density={density}
-        hostId={hostId}
-        nested
-        onToggle={() => toggleBotsGroup(hostId)}
-      />
-      {section.showList && (
-        <>
-          <BotList hostId={hostId} away={away} />
-          <div aria-hidden className="kettu-bots-split" />
-        </>
-      )}
-    </div>
-  )
+  if (!loaded || botCount === 0) return null
+  return <BotList hostId={hostId} away={away} />
 }
 
 /** 单台电脑下的 Bot 列表，支持拖拽排序。 */
@@ -673,6 +643,7 @@ const BotRow = memo(function BotRow({
           </span>
         </span>
         <BotRowSub
+          home={home}
           line={line}
           idleSummary={idleSummary}
           away={away}
@@ -788,18 +759,20 @@ const BotRow = memo(function BotRow({
       )}
 
       {deleteOpen && (
-        <DeleteBotDialog
-          bot={bot}
-          open={deleteOpen}
-          onOpenChange={setDeleteOpen}
-          onDeleted={() => {
-            const main = useViewStore.getState().main
-            if ((main.kind === 'bot' || main.kind === 'bot-edit') && main.botId === bot.id) {
-              closeBotManage()
-              openNewSession(null, null)
-            }
-          }}
-        />
+        <Suspense fallback={null}>
+          <DeleteBotDialog
+            bot={bot}
+            open={deleteOpen}
+            onOpenChange={setDeleteOpen}
+            onDeleted={() => {
+              const main = useViewStore.getState().main
+              if ((main.kind === 'bot' || main.kind === 'bot-edit') && main.botId === bot.id) {
+                closeBotManage()
+                openNewSession(null, null)
+              }
+            }}
+          />
+        </Suspense>
       )}
     </div>
   )
@@ -807,6 +780,7 @@ const BotRow = memo(function BotRow({
 
 /** 卡片第二行：高可读实时状态、最新消息预览或职责摘要。 */
 function BotRowSub({
+  home,
   line,
   idleSummary,
   away,
@@ -814,6 +788,7 @@ function BotRowSub({
   unread,
   onOpenNeedsYou,
 }: {
+  home: string | null
   line: BotLine
   idleSummary: BotIdleSummary
   away: boolean
@@ -822,6 +797,9 @@ function BotRowSub({
   onOpenNeedsYou?: () => void
 }) {
   const { t } = useTranslation('bots')
+  const lineHost =
+    line.kind === 'working' ? line.host : line.kind === 'waiting-host' ? line.host : null
+  const resolvedLineHostName = useResolvedHostLabel(lineHost?.hostId, lineHost?.name, home)
   const hostMark = (host: BotLineHost) => <HostIcon platform={host.platform} className="size-3" />
 
   if (away && homeName) {
@@ -891,7 +869,7 @@ function BotRowSub({
           {line.host && (
             <span className="kettu-bot-row__host-chip">
               {hostMark(line.host)}
-              <span>{line.host.name}</span>
+              <span>{resolvedLineHostName}</span>
             </span>
           )}
         </>
@@ -902,7 +880,7 @@ function BotRowSub({
       content = (
         <span className="kettu-bot-row__host-chip">
           {hostMark(line.host)}
-          <span>{t('sidebar.line.waitingFor', { host: line.host.name })}</span>
+          <span>{t('sidebar.line.waitingFor', { host: resolvedLineHostName })}</span>
         </span>
       )
       break

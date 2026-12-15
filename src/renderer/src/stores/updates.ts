@@ -1,8 +1,11 @@
 import { create } from 'zustand'
+import type { FleetHarnessBatchEntry } from '@shared/fleet-harness-updates'
 import type { AgentId } from '@shared/thread'
 import {
   compareReleaseVersions,
   normalizeReleaseVersion,
+  type ReleaseHighlightLang,
+  type ReleaseHighlightTheme,
   type ReleaseNotes,
   type ReleaseNotesRange,
   type UpdateStatus,
@@ -48,6 +51,14 @@ interface UpdatesStore {
   harnessInstalling: AgentId | null
   /** The harness updates asked for since the card last settled, in the order asked. */
   harnessBatch: HarnessBatchEntry[]
+  /** Composite `(hostId, agentId)` keys waiting for running sessions on their host to end. */
+  fleetHarnessWaiting: string[]
+  /** Composite `(hostId, agentId)` keys queued behind another update on their host. */
+  fleetHarnessQueued: string[]
+  /** Composite `(hostId, agentId)` keys currently installing across all hosts. */
+  fleetHarnessInstalling: string[]
+  /** Cross-host harness updates asked for in the active or most recent fleet batch. */
+  fleetHarnessBatch: FleetHarnessBatchEntry[]
   /** The update card was closed on updates still to do, so Settings shows a dot until opened. */
   settingsDot: boolean
   /** Counts the asks from outside the window, such as the notch island, to show the update list. */
@@ -67,6 +78,10 @@ export const useUpdatesStore = create<UpdatesStore>()(() => ({
   harnessQueued: [],
   harnessInstalling: null,
   harnessBatch: [],
+  fleetHarnessWaiting: [],
+  fleetHarnessQueued: [],
+  fleetHarnessInstalling: [],
+  fleetHarnessBatch: [],
   settingsDot: readJson<unknown>(SETTINGS_DOT_KEY, false) === true,
   listAsked: 0,
 }))
@@ -94,9 +109,42 @@ export function closeReleaseNotes(): void {
 // Renderer-side memory cache so revisiting a release renders synchronously without flicker.
 const releaseNotesCache = new Map<string, ReleaseNotes>()
 const releaseNotesRangeCache = new Map<string, ReleaseNotesRange>()
+const releaseHighlightCache = new Map<string, string | null>()
 let releaseNotesRevalidatePending = false
 const revalidatedReleaseNotes = new Set<string>()
 const revalidatedReleaseNotesRanges = new Set<string>()
+
+export function releaseHighlightCacheKey(
+  version: string,
+  lang: ReleaseHighlightLang,
+  theme: ReleaseHighlightTheme,
+): string {
+  return `${releaseNotesCacheKey(version)}:${lang}:${theme}`
+}
+
+export function getCachedReleaseHighlight(
+  version: string,
+  lang: ReleaseHighlightLang,
+  theme: ReleaseHighlightTheme,
+): string | null | undefined {
+  return releaseHighlightCache.get(releaseHighlightCacheKey(version, lang, theme))
+}
+
+export function setCachedReleaseHighlight(
+  version: string,
+  lang: ReleaseHighlightLang,
+  theme: ReleaseHighlightTheme,
+  url: string | null,
+): void {
+  releaseHighlightCache.set(releaseHighlightCacheKey(version, lang, theme), url)
+}
+
+export function deleteCachedReleaseHighlights(version: string): void {
+  const prefix = `${releaseNotesCacheKey(version)}:`
+  for (const key of [...releaseHighlightCache.keys()]) {
+    if (key.startsWith(prefix)) releaseHighlightCache.delete(key)
+  }
+}
 
 export function releaseNotesCacheKey(version: string): string {
   return normalizeReleaseVersion(version) ?? version.replace(/^v/i, '')
@@ -157,6 +205,7 @@ export function deleteCachedReleaseNotesRange(
 export function clearReleaseNotesCache(): void {
   releaseNotesCache.clear()
   releaseNotesRangeCache.clear()
+  releaseHighlightCache.clear()
   releaseNotesRevalidatePending = false
   revalidatedReleaseNotes.clear()
   revalidatedReleaseNotesRanges.clear()

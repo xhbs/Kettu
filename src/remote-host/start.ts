@@ -59,6 +59,7 @@ import {
   parseRelayInfo,
   relayHostId,
   relayInfoPath,
+  relayOrigin,
   relayTokenFamily,
   type HostRelay,
 } from '@shared/remote/relay'
@@ -82,6 +83,10 @@ import type { LogFn } from '../agent-host/storage'
 import { ActivityLog } from './activity'
 import { HostClient } from './client'
 import { DataLaneRouter, type OpenDataStreamOptions } from './data-lane'
+import {
+  bridgeRemoteDesktopDataLane,
+  type OpenRemoteDesktopLanePort,
+} from './device-remote-desktop'
 import { DeviceStore } from './devices'
 import { DiscoveryRequests } from './discovery'
 import { DirectListener } from './direct'
@@ -169,6 +174,10 @@ export interface RemoteHostDeps {
   openTerminalPort(device: PortDevice): Promise<PortChannel | null>
   /** A port to the device host for a device's mobile devices, or null while it cannot run. */
   openDevicePort?(device: PortDevice): Promise<PortChannel | null>
+  /** A port to the Remote Desktop host service in main, or null where unsupported. */
+  openRemoteDesktopPort?(device: PortDevice, via: 'direct' | 'relay'): Promise<PortChannel | null>
+  /** A binary Data Lane bridge port to main for `sh.kettu.remote-desktop` (`rd/control`, `rd/video`). */
+  openRemoteDesktopLanePort?: OpenRemoteDesktopLanePort
   /** A port to main for a host's device session; only the desktop app has one. */
   openMainPort?(hostId: string): Promise<PortChannel | null>
   /** 可选覆盖：是否允许已配对设备使用受控端口转发与端口发现（默认开启）。 */
@@ -313,6 +322,7 @@ export function startRemoteHost(
   let regions: RemoteRegions | null = null
   // What serves devices now, for the regions to reach.
   let live: Serving | null = null
+  let hostRelayId: string | null = null
   // Serialized snapshot last sent in `remote-host:hosts`, to skip no-op relay-node broadcasts.
   let lastRelayNodesKey = ''
   /** Pushes an updated client relay-node snapshot when shared official relay RTTs changed. */
@@ -598,6 +608,9 @@ export function startRemoteHost(
   inbox.register(dataLaneRouter)
   fileTransfer.register(dataLaneRouter)
   syncRelay.register(dataLaneRouter)
+  if (deps.openRemoteDesktopLanePort) {
+    bridgeRemoteDesktopDataLane(dataLaneRouter, deps.openRemoteDesktopLanePort, log)
+  }
   const pluginStreamBus = attachPluginStreamBus(dataLaneRouter, {
     openDataStream,
     permissions: remoteBridge.permissions,
@@ -664,6 +677,7 @@ export function startRemoteHost(
       ? await importRelayKey(Buffer.from(options.relayKey, 'base64'))
       : null
     const relayId = relayKey ? await relayHostId(relayKey.publicKey) : null
+    hostRelayId = relayId
     // The host's relay while it uses it, for welcomes and pairing codes: the regions with a
     // domain alone, since only a signed list may bring one at an IP address; the owner's own
     // relay with its pin, which the code then carries.
@@ -760,6 +774,8 @@ export function startRemoteHost(
       terminal,
       openTerminalPort: (device) => deps.openTerminalPort(device),
       openDevicePort: (device) => deps.openDevicePort?.(device) ?? Promise.resolve(null),
+      openRemoteDesktopPort: (device, via) =>
+        deps.openRemoteDesktopPort?.(device, via) ?? Promise.resolve(null),
       admin,
       changed,
       log,
@@ -834,6 +850,7 @@ export function startRemoteHost(
     if (present !== null) notifications?.setPresent(present)
     const relay = new RelaySwitch(() => {
       if (!relayKey || !relayId || !relayUrl) return null
+      const mainRelayOrigin = relayOrigin(relayUrl)
       const host = new RelayHost({
         main: relayUrl,
         id: relayId,
@@ -842,11 +859,16 @@ export function startRemoteHost(
         fetchInfo: fetchRelayInfo,
         // Each device the relay joins is a connection like a direct one, which may also ask to be
         // added as a device of the account.
-        accepted: (socket) =>
+        accepted: (socket, origin) => {
+          const acceptedVia =
+            mainRelayOrigin !== null && relayOrigin(origin) === mainRelayOrigin
+              ? 'main-relay'
+              : 'relay'
           void webSocketTransport(socket, true).then(
-            (transport) => server.accept(transport, 'relay'),
+            (transport) => server.accept(transport, acceptedVia),
             () => {},
-          ),
+          )
+        },
         profile: () =>
           discovery.on
             ? hostProfile(staticKey.publicKey, server.options.host.name, platform)
@@ -1256,6 +1278,7 @@ export function startRemoteHost(
         timesChanged: (prefer) => client?.regionsChanged(prefer),
         selectedRegions: relayRegions,
         relayPreference,
+        hostId: () => hostRelayId ?? live?.relayId ?? null,
         hostLegRtt: (url) =>
           relayEnabled && relayCredential()
             ? (live?.relay.current?.legs().find((leg) => leg.url === url)?.hostRtt ?? null)
@@ -1903,15 +1926,35 @@ export function startRemoteHost(
         })
         withRunning(() => client?.resume())
         break
-      case 'remote-host:rename-device':
-        if (typeof message.id === 'string') {
-          withServing(async ({ server: s }) => {
-            if (!(await s.renameDevice(message.id, message.name, 'owner'))) {
-              log('warn', 'A device to rename was not there or its name was not one')
-            }
-          })
+      case 'remote-host:rename-device': {
+        const { requestId, id, name } = message
+        const reply = (renamed: boolean): void => {
+          if (typeof requestId === 'number' && Number.isSafeInteger(requestId)) {
+            send({ type: 'remote-host:device-renamed', requestId, renamed })
+          }
         }
+        if (typeof id !== 'string') {
+          reply(false)
+          break
+        }
+        const started = withServing(
+          async ({ server: s }) => {
+            try {
+              const renamed = await s.renameDevice(id, name, 'owner')
+              if (!renamed) {
+                log('warn', 'A device to rename was not there or its name was not one')
+              }
+              reply(renamed !== null)
+            } catch (error) {
+              log('warn', `Could not rename device ${id}: ${(error as Error).message}`)
+              reply(false)
+            }
+          },
+          () => reply(false),
+        )
+        if (!started) reply(false)
         break
+      }
       case 'remote-host:pair':
         if (Number.isSafeInteger(message.codeId)) {
           withServing(({ server: s }) => s.options.pairing.open(message.codeId))
