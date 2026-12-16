@@ -4407,29 +4407,23 @@ export class SessionTools {
           : await this.resolveWantedMode(target, rawWantedMode)
       wanted = resolvedWanted?.kind === 'ranked' ? resolvedWanted.mode : undefined
       const carried = external ? {} : this.deps.carried(caller.sessionId, target)
-      const botId = this.callerBot(caller)
-      const botModel = botId ? this.deps.botModel?.(botId, target) : null
-      const defaultPick = pick.model === undefined && botModel ? { ...pick, model: botModel } : pick
+      const resolveOptions = (requested: StartPick) =>
+        this.pickedOrCarried(target, carried, this.withBotDefaultModel(caller, target, requested))
       const wished =
         role !== null && (wantedAgent === undefined || suggested?.id === target)
           ? await this.wishedPick(target, role.suggests, pick)
           : null
-      let options: Record<string, string | boolean>
+      let options: Record<string, string | boolean> | undefined
       if (wished && (wished.pick.model !== pick.model || wished.pick.effort !== pick.effort)) {
         try {
-          options = await this.picked(target, carried, {
-            ...wished.pick,
-            model: wished.pick.model ?? defaultPick.model,
-          })
+          options = await resolveOptions(wished.pick)
           set.push(...wished.set)
         } catch (error) {
           if (!(error instanceof SessionToolError)) throw error
           left.push(...wished.set)
-          options = await this.pickedOrCarried(target, carried, defaultPick)
         }
-      } else {
-        options = await this.pickedOrCarried(target, carried, defaultPick)
       }
+      options ??= await resolveOptions(pick)
       if (resolvedWanted?.kind === 'unranked') {
         options = { ...options, [resolvedWanted.optionId]: resolvedWanted.value }
       }
@@ -5128,6 +5122,13 @@ export class SessionTools {
       }
     }
     return { pick: wished, set, left }
+  }
+
+  private withBotDefaultModel(caller: Caller, agentId: AgentId, pick: StartPick): StartPick {
+    if (pick.model !== undefined) return pick
+    const botId = this.callerBot(caller)
+    const model = botId ? this.deps.botModel?.(botId, agentId) : null
+    return model ? { ...pick, model } : pick
   }
 
   private pickedOrCarried(

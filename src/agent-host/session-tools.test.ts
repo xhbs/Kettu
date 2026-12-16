@@ -1667,6 +1667,20 @@ function role(ref: string, suggests: KettuRole['suggests'] = {}): KettuRole {
 }
 
 describe('start_session role', () => {
+  it.each([
+    { suggests: { model: 'gpt-big' }, options: { model: 'gpt-big' } },
+    { suggests: { effort: 'low' }, options: { model: 'gpt-mini', effort: 'low' } },
+    { suggests: { effort: 'high' }, options: { model: 'gpt-mini' } },
+  ])('resolves Bot models alongside role suggestions $suggests', async ({ suggests, options }) => {
+    const { tools: t, start } = starting({
+      botModel: () => 'gpt-mini',
+      roles: [role('reviewer', suggests)],
+    })
+    const out = await t.call(caller, 'start_session', { prompt: 'Review', role: 'reviewer' })
+    expect(out.isError).toBeUndefined()
+    expect(start.mock.calls[0]![1].options).toEqual(options)
+  })
+
   it('hands the role to the new session and applies what it suggests', async () => {
     const { tools: t, start } = starting({
       roles: [role('reviewer', { model: 'GPT-MINI', effort: 'low' })],

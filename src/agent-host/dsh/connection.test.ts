@@ -244,7 +244,7 @@ describe('dsh session configuration', () => {
     return { child, received, request, notify }
   }
 
-  it('changes model during a turn through the existing process restart path', async () => {
+  it('changes model after the active turn ends', async () => {
     const processes: ReturnType<typeof fakeDsh>[] = []
     const connection = new DshConnection({
       def: DEEPSEEK,
@@ -269,9 +269,9 @@ describe('dsh session configuration', () => {
       expect(opened.config?.find((option) => option.category === 'thought_level')?.idleOnly).toBe(
         true,
       )
-      const running = connection
-        .prompt(opened.sessionId, [{ type: 'text', text: 'Work on this task' }])
-        .catch((error: unknown) => error)
+      const running = connection.prompt(opened.sessionId, [
+        { type: 'text', text: 'Work on this task' },
+      ])
       await vi.waitFor(() => {
         expect(
           processes.some((proc) => proc.received.some((msg) => msg.method === 'session/prompt')),
@@ -283,10 +283,19 @@ describe('dsh session configuration', () => {
       await expect(connection.setConfigOption(opened.sessionId, 'effort', 'low')).rejects.toThrow(
         AgentRequestError,
       )
+      await expect(
+        connection.setConfigOption(opened.sessionId, 'model', 'deepseek-v4-pro'),
+      ).rejects.toThrow(AgentRequestError)
+      expect(current.received.some((msg) => msg.method === 'shutdown')).toBe(false)
+      current.notify('session.event', {
+        sessionId: opened.sessionId,
+        event: { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+      })
+      await running
+
       const config = await connection.setConfigOption(opened.sessionId, 'model', 'deepseek-v4-pro')
       expect(config.find((option) => option.category === 'model')?.value).toBe('deepseek-v4-pro')
       expect(current.received.some((msg) => msg.method === 'shutdown')).toBe(true)
-      await running
 
       const next = connection.prompt(opened.sessionId, [{ type: 'text', text: 'Continue' }])
       await vi.waitFor(() => {

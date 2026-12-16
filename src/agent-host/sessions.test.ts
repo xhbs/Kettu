@@ -6214,9 +6214,14 @@ describe('next-message suggestion clearing on send (#2903)', () => {
 })
 
 describe('SessionManager.setConfigOption serialization', () => {
-  it.each(['running', 'auth_required', 'failed'] as const)(
-    'allows a stored idle-only model to change while the session is %s',
-    async (state) => {
+  it.each([
+    { agentId: 'deepseek', state: 'running', allowed: true },
+    { agentId: 'deepseek', state: 'auth_required', allowed: true },
+    { agentId: 'deepseek', state: 'failed', allowed: true },
+    { agentId: 'claude-code', state: 'auth_required', allowed: false },
+  ] as const)(
+    'handles a stored idle-only model for $agentId while $state (allowed: $allowed)',
+    async ({ agentId, state, allowed }) => {
       const repo = path.join(dir, 'repo-model-switch')
       await mkdir(repo, { recursive: true })
       let config: ConfigOption[] = [
@@ -6265,7 +6270,7 @@ describe('SessionManager.setConfigOption serialization', () => {
         {},
         {
           agents: {
-            name: () => 'DeepSeek Harness',
+            name: () => agentId,
             status: () => ({ capabilities: {}, limits: [] }),
             runtime: () => runtime,
             ensureReady: async () => runtime,
@@ -6276,7 +6281,7 @@ describe('SessionManager.setConfigOption serialization', () => {
       )
       await sessions.load()
       const created = await sessions.create({
-        agentId: 'deepseek',
+        agentId,
         projectPath: repo,
         prompt: [{ type: 'text', text: 'Continue this task' }],
       })
@@ -6284,7 +6289,13 @@ describe('SessionManager.setConfigOption serialization', () => {
         await vi.waitFor(() => {
           expect(sessions.summary(created.id).status).toBe(state === 'failed' ? 'ready' : state)
         })
-        await sessions.setConfigOption(created.id, 'model', 'second')
+        const change = sessions.setConfigOption(created.id, 'model', 'second')
+        if (!allowed) {
+          await expect(change).rejects.toMatchObject({ code: 'busy' })
+          expect(setConfigOption).not.toHaveBeenCalled()
+          return
+        }
+        await change
         if (state === 'running') {
           const snapshot = await sessions.snapshot(created.id)
           expect(snapshot?.session.config.find((option) => option.id === 'model')?.pending).toEqual(

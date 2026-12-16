@@ -10671,8 +10671,9 @@ export class BotManager {
     request: BotRequest,
     options?: { fromDispatch?: boolean },
   ): Promise<BotRequest> {
-    if (request.inheritBotModel && request.agentId === (this.bots.get(bot.id) ?? bot).agentId) {
-      request.model = this.defaultWorkModel(bot.id, request.agentId)
+    const currentBot = this.bots.get(bot.id) ?? bot
+    if (request.inheritBotModel && request.agentId === currentBot.agentId) {
+      request.model = this.modelFor(currentBot, request.agentId, undefined)
     }
     if (!options?.fromDispatch) {
       this.resetRequestForRestart(request)

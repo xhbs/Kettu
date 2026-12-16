@@ -37063,10 +37063,13 @@ export class SessionManager {
       if (!live.connection && status !== 'closed' && status !== 'ready' && !canRecoverCodexModel) {
         throw busyError(status)
       }
+      // Older DeepSeek sessions may still have the model's former idleOnly flag saved.
+      const isLegacyDeepSeekModel =
+        option.category === 'model' && harnessOf(live.record.agentId) === 'deepseek'
       if (
-        option.category !== 'model' &&
         option.idleOnly &&
-        (live.turn || (status !== 'ready' && status !== 'closed'))
+        !isLegacyDeepSeekModel &&
+        (live.turn || (status !== 'ready' && status !== 'closed' && !canRecoverCodexModel))
       ) {
         throw new HostError('busy', t('session.configBetweenTurns', { option: option.name }))
       }
