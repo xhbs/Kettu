@@ -1,6 +1,6 @@
 // How a Bot work session's code change is delivered: what its report becomes, what Kettu tells the
 // session next, and what the user's choice on the delivery card sends into it. Kettu adds no rules
-// of its own: the steps are the ones the role file asks for.
+// of its own: the steps come from the assignment.
 
 import {
   BOT_DELIVERY_CHECK_CHARS,
@@ -60,7 +60,7 @@ export function parseDeliveryReport(o: Record<string, unknown>): BotDeliveryRepo
     return 'checks_seconds must be a number of seconds.'
   }
   if (o.rule !== undefined && o.rule !== null && typeof o.rule !== 'string') {
-    return 'rule must be a string, or null when the role file says nothing.'
+    return 'rule must be a string, or null when the assignment specifies no delivery rule.'
   }
   const rule = typeof o.rule === 'string' && o.rule.trim() ? o.rule.trim() : null
   if (o.steps !== undefined && !Array.isArray(o.steps)) return 'steps must be an array.'
@@ -246,7 +246,7 @@ export function deliveryNextText(delivery: BotDelivery): string {
   }
   if (delivery.rule === null && delivery.choice === undefined) {
     return (
-      'Recorded. The role file says nothing about delivering this project, so leave the change ' +
+      'Recorded. The assignment specifies no delivery rule, so leave the change ' +
       'committed in its worktree: do not push it, open no pull request and merge nothing. End ' +
       'your turn with a short note; the user picks what happens from the delivery card.'
     )
@@ -305,20 +305,20 @@ export function deliveryActionText(
   }
 }
 
-/** The instructions a work session that changes code gets, ahead of its own task. */
+/** A worktree can also host a read-only assignment. */
 export function deliveryContext(params: {
   botName: string
   botHandle: string
   branch: string | null
-  role: string
 }): string {
   return [
     '<kettu-bot-work>',
-    `You are doing work for Kettu Bot "${params.botName}" (@${params.botHandle}). This session changes code in its own git worktree${params.branch ? ` on branch ${params.branch}` : ''}; keep every change there and commit it.`,
-    'Before delivering, run the checks the role file names. When it names none, run the type check, the tests related to your change and the build that this project has. When a check fails, do not deliver: keep fixing, or say where you are stuck.',
-    `When the checks pass, call ${REPORT_DELIVERY} once with a one-line summary of what was done, the checks you ran with their results, how long they took, the role file's delivery rule for this project in one line (null when it says nothing about delivering this project), and the steps that rule asks for (push, pr, ci, merge) in order. Its answer tells you what to do next.`,
-    'When the role file says nothing about delivering this project, leave the change committed in the worktree, do not push it and stop: the user chooses. Pushing, opening pull requests and merging use the user’s own git and gh, within your level; Kettu removes the worktree after the merge.',
-    params.role ? `\n## Role instructions (ROLE.md)\n${params.role}` : '',
+    `You are the worker for Kettu Bot "${params.botName}" (@${params.botHandle}). Carry out the assigned task directly in this git worktree${params.branch ? ` on branch ${params.branch}` : ''}.`,
+    'Follow the task constraints and project instructions. Return results or blockers to the Bot. Delegate only if the assignment explicitly requests it.',
+    'For read-only tasks, return your findings without editing files, committing or starting delivery.',
+    'Only if you made authorized changes, keep them in this worktree and commit them unless the task forbids it. Run the assigned checks or, by default, the project type check, related tests and build. If checks fail, fix them or report the blocker before delivery.',
+    `For a committed change with passing checks, call ${REPORT_DELIVERY} with a one-line summary, checks, results, elapsed time, the assigned delivery rule (null if absent) and its ordered steps (push, pr, ci, merge). Follow the response.`,
+    'Without an assigned delivery rule, leave the commit in the worktree for the user to decide. Do not push it.',
     '</kettu-bot-work>',
   ]
     .filter(Boolean)

@@ -710,7 +710,7 @@ export const BOT_TOOLS: Tool[] = [
       "For a Bot's work session that changed code in its own worktree. Call it once the checks " +
       'pass, and again each time a delivery step moves. Kettu shows the delivery card in the chat ' +
       'that handed the work out; its answer says what to do next, such as leaving the change in ' +
-      'the worktree when the role file says nothing about delivering this project.',
+      'the worktree when the assignment specifies no delivery rule.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -736,8 +736,7 @@ export const BOT_TOOLS: Tool[] = [
         checks_seconds: { type: 'number', minimum: 0, description: 'How long the checks took.' },
         rule: {
           type: ['string', 'null'],
-          description:
-            "The role file's delivery rule for this project in one line; null when it says nothing.",
+          description: 'The assigned delivery rule in one line, or null if none was supplied.',
         },
         steps: {
           type: 'array',

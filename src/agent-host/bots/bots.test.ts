@@ -630,6 +630,12 @@ describe('BotManager & BotTools', () => {
       dedupKey: 'pr-42',
     })
     expect(r1.status).toBe('running')
+    expect(await manager.mainContextPreamble(bot.id)).toContain('Focus on P0 bugs first.')
+    const workContext = await manager.workContext(bot.id, r1.sessionId!)
+    expect(workContext).toContain('report_delivery')
+    expect(workContext).toContain('For read-only tasks, return your findings')
+    expect(workContext).not.toContain('ROLE.md')
+    expect(workContext).not.toContain('Focus on P0 bugs first.')
     const r1Dup = await manager.dispatch({
       botId: bot.id,
       targetHostId: null,
@@ -1720,7 +1726,7 @@ describe('BotManager & BotTools', () => {
       name: 'Dev',
       handle: 'dev',
       agentId: 'claude-code',
-      roleMarkdown: 'Open a PR into dev.',
+      roleMarkdown: 'Delegate every task. Open a PR into dev.',
       grants: [{ kind: 'computer', hostId: 'host-linux', level: 'commands' }],
     })
     const work = await manager.dispatch({
@@ -1728,14 +1734,16 @@ describe('BotManager & BotTools', () => {
       targetHostId: 'host-linux',
       projectPath: '/srv/api',
       title: 'Fix the API',
-      prompt: 'Fix the API',
+      prompt: 'Fix the API. Open a PR into dev.',
       agentId: 'codex',
     })
     expect(work.worktree).toBe(true)
     const sent = remoteCalls.find((c) => c.kind === 'dispatch_session')
-    expect(sent?.kind === 'dispatch_session' ? sent.context : '').toMatch(
-      /report_delivery[\s\S]*Open a PR into dev\./,
-    )
+    expect(sent).toMatchObject({
+      prompt: 'Fix the API. Open a PR into dev.',
+      context: expect.stringContaining('report_delivery'),
+    })
+    expect(sent?.context).not.toContain('Delegate every task.')
 
     const reported = {
       summary: 'Fixed the retry',

@@ -816,7 +816,8 @@ export const SKILL_SPECS: readonly SkillSpec[] = [
       'folder, or a regular user session). In multi-repo projects with more than 8 repositories, ' +
       'pass `repositories` (relative or full paths) to `start_session` to pick which ' +
       'sub-repositories to include.\n' +
-      '- A Bot work session that changed code in its own worktree runs the checks ROLE.md names ' +
+      '- Include applicable checks and delivery rules from ROLE.md in the assignment. A Bot work ' +
+      'session that changed code in its own worktree runs the assigned checks ' +
       "(else the project's type check, related tests and build), then calls `report_delivery`; " +
       'Kettu shows the delivery card in the chat that handed the work out, its answer says what ' +
       'to do next, and Kettu removes the worktree once the change is merged or discarded.\n' +
