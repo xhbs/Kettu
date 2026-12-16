@@ -379,54 +379,79 @@ html:not([data-print]) .kd-prose .tableWrapper:has(col:nth-child(4)) :is(th, td)
   font-variant-ligatures: none;
   letter-spacing: 0.01em;
 }
-.kd-code-fold {
+.kd-code-fold,
+.kd-code-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
-  padding: 2px 7px;
+  height: 22px;
+  padding: 0;
   border: 0;
   border-radius: var(--radius-tile);
-  background: transparent;
+  background: var(--bg-raised);
+  box-shadow:
+    0 0 0 1px var(--border-subtle),
+    0 1px 2px var(--border-default);
   color: var(--text-secondary);
-  font: 11px/18px var(--font-sans);
   cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+.kd-code-fold {
+  gap: 6px;
+  padding: 0 9px;
+  font: 500 11px/1 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+.kd-code-fold::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-1px) rotate(45deg);
+  transition: transform var(--duration-fast) var(--ease-standard);
+}
+.kd-code-fold[aria-expanded='true']::before {
+  transform: translateY(1px) rotate(225deg);
 }
 .kd-code-fold:hover,
-.kd-code-fold:focus-visible {
-  background: var(--bg-hover);
+.kd-code-wrap:hover {
+  background: var(--bg-surface);
+  box-shadow:
+    0 0 0 1px var(--border-strong),
+    0 1px 2px var(--border-default);
   color: var(--text-primary);
 }
-.kd-code-fold:focus-visible {
+.kd-code-fold:focus-visible,
+.kd-code-wrap:focus-visible {
   outline: 1.5px solid var(--focus-ring-color);
-  outline-offset: 1px;
+  outline-offset: 2px;
 }
 .kd-code-fold[hidden] {
   display: none;
 }
 .kd-code-wrap {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--radius-tile);
-  background: none;
-  color: var(--text-tertiary);
-  cursor: pointer;
+  width: 28px;
+}
+.kd-code-fold:not([hidden]) + .kd-code-wrap {
+  margin-left: -3px;
 }
 .kd-code-wrap svg {
   width: 14px;
   height: 14px;
 }
-.kd-code-wrap:hover,
-.kd-code-wrap:focus-visible,
 .kd-code-wrap[aria-pressed='true'] {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+  background: var(--control-on-tint);
+  color: var(--control-on);
+  box-shadow: 0 0 0 1px color-mix(in srgb, currentColor 28%, transparent);
 }
-.kd-code-wrap:focus-visible {
-  outline: 1.5px solid var(--focus-ring-color);
-  outline-offset: 2px;
+.kd-code-fold:active,
+.kd-code-wrap:active {
+  background: var(--bg-selected);
+  box-shadow: inset 0 1px 2px var(--border-default);
 }
 .kd-code-block[data-folded] > pre {
   max-height: calc(10 * 1.7em);
