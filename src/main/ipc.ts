@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
-import { basename, isAbsolute, join } from 'node:path'
+import { basename, join, posix, win32 } from 'node:path'
 import {
   app,
   BrowserWindow,
@@ -13,6 +13,8 @@ import {
   type WebContents,
 } from 'electron'
 import { ATTACHMENT_LIMIT } from '@shared/attachments'
+import type { Platform } from '@shared/platform'
+import { normalizeWindowsUrlPathname } from '@shared/windows-path'
 import { addressKey, parseDirectAddress } from '@shared/remote/address'
 import { DEVICE_ID } from '@shared/remote/device'
 import {
@@ -187,6 +189,7 @@ import { exportConversationFile } from './conversation-export'
 import { exportUsageFile } from './usage-export'
 import { exportBotFile, saveBotWorkspaceFile } from './bot-export'
 import type { ThemeStore } from './themes'
+import type { BetaVerificationService } from './beta-verification'
 import type { Updater } from './updater'
 import {
   isComputerOverlay,
@@ -248,6 +251,7 @@ export interface IpcDeps {
   /** The computer's model, read once per run. */
   computerModel(): Promise<string>
   updater: Updater
+  betaVerification: BetaVerificationService
   quit: QuitFlow
   reports: Reports
   storage: AdminStorage
@@ -708,13 +712,22 @@ function originDecision(value: unknown): BrowserOriginDecision {
 }
 
 /** A path to reveal in the file manager: untrusted input from the renderer. */
-function absolutePath(value: unknown): string {
+export function absolutePath(
+  value: unknown,
+  platform: Platform = process.platform as Platform,
+): string {
   if (typeof value !== 'string' || value.length === 0 || value.length > SHOW_ITEM_MAX_CHARS) {
     throw new Error(`A path must be a string of 1 to ${SHOW_ITEM_MAX_CHARS} characters`)
   }
   if (value.includes('\0')) throw new Error('A path must not contain a NUL character')
-  if (!isAbsolute(value)) throw new Error('A path must be absolute')
-  return value
+  const normalized = platform === 'win32' ? normalizeWindowsUrlPathname(value) : value
+  if (normalized.length === 0 || normalized.length > SHOW_ITEM_MAX_CHARS) {
+    throw new Error(`A path must be a string of 1 to ${SHOW_ITEM_MAX_CHARS} characters`)
+  }
+  if (normalized.includes('\0')) throw new Error('A path must not contain a NUL character')
+  const checkAbsolute = platform === 'win32' ? win32.isAbsolute : posix.isAbsolute
+  if (!checkAbsolute(normalized)) throw new Error('A path must be absolute')
+  return normalized
 }
 
 /** A project's path as the window names it: this computer's, absolute, or another host's. */
@@ -740,7 +753,7 @@ function attachmentPaths(value: unknown): string[] {
   if (!Array.isArray(value) || value.length > ATTACHMENT_LIMIT) {
     throw new Error(`Attachments take a list of at most ${ATTACHMENT_LIMIT} paths`)
   }
-  return value.map(absolutePath)
+  return value.map((item) => absolutePath(item))
 }
 
 // A few open files per project, so more than this many is not what the renderer sends.
@@ -869,6 +882,7 @@ export function registerIpcHandlers({
   hostsStatus,
   computerModel,
   updater,
+  betaVerification,
   quit,
   reports,
   storage,
@@ -1263,6 +1277,14 @@ export function registerIpcHandlers({
   handle('update:release-notes-highlight', 2, (_, version, options) =>
     updater.releaseNotesHighlight(version, releaseHighlightOptions(options)),
   )
+  handle('update:beta-status', 1, (_, revalidate) => {
+    if (revalidate !== undefined && typeof revalidate !== 'boolean') {
+      throw new Error('revalidate must be a boolean')
+    }
+    return betaVerification.getStatus(revalidate === true)
+  })
+  handle('update:beta-vote', 1, (_, input) => betaVerification.vote(input))
+  handle('update:dismiss-beta-prompt', 0, () => betaVerification.dismissPrompt())
 
   handle('agent-host:restart', 0, () => {
     agentHost.restart()

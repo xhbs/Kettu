@@ -18,7 +18,13 @@ import { FileTypeIcon } from '@renderer/features/files/file-type-icon'
 import { useSettingsStore } from '@renderer/stores/settings-store'
 import { TurnDots } from '../turn-dots'
 import { BlockAction, BlockCopy, BlockFrame, BlockSpacer } from './block-frame'
-import { fenceFileName, fenceLanguage, fenceStartLine, foldLines } from './code-meta'
+import {
+  FOLD_OVER,
+  fenceFileName,
+  fenceLanguage,
+  fenceStartLine,
+  inspectCodeLines,
+} from './code-meta'
 import { CommandBar } from './command-bar'
 import { isCommandLanguage, useSessionPlatform } from './command'
 import { ReplyContext, StreamGateContext } from './live'
@@ -148,10 +154,9 @@ export function CodeFrame({
   const file = fenceFileName(language, meta)
   const startLine = fenceStartLine(meta)
   // A block still being written shows every line, so it never shrinks under the reader.
-  const { shown, hidden } = foldLines(code, folded && !isIncomplete, foldOptions)
-  const foldable = !isIncomplete && foldLines(code, true, foldOptions).hidden > 0
-  const lineCount = code.replace(/\n$/, '').split('\n').length
-  const hasLongLine = code.split('\n').some((line) => line.length > 80)
+  const { lineCount, shown, hidden } = inspectCodeLines(code, folded && !isIncomplete, foldOptions)
+  const foldable = !isIncomplete && lineCount > (foldOptions?.foldOver ?? FOLD_OVER)
+  const hasLongLine = lineCount <= 3 && /[^\n]{81}/.test(code)
   const compact =
     !isIncomplete && !name && !file && !foldable && !isText && !hasLongLine && lineCount <= 3
   return (

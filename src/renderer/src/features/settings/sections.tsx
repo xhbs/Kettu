@@ -91,13 +91,17 @@ import { formatShortcut, isMac, isWeb } from '@renderer/lib/platform'
 import { useAppInfo } from '@renderer/lib/use-app-info'
 import { readFirstOptions } from '@renderer/features/session/new-session/prepared'
 import { agentKey, optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
-import { agentName, isInstalled, menuAgents, usableAgents } from '@renderer/stores/agents'
+import { agentName, menuAgents, usableAgents } from '@renderer/stores/agents'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { openSettingsRow } from '@renderer/stores/view'
 import { advancedProxyBrowserLinkage } from '@renderer/stores/browser-proxy-state'
 import { useOtherHost } from '@renderer/stores/hosts'
 import { moveBoardPlacement } from '@renderer/features/shell/open-surfaces'
-import { setNewSessionBoardMode, useViewStore } from '@renderer/stores/view'
+import {
+  resetNewSessionDefaultAgent,
+  setNewSessionBoardMode,
+  useViewStore,
+} from '@renderer/stores/view'
 import { homeStart } from '@renderer/web/host-path'
 import { askHostPath } from '@renderer/web/host-path-request'
 import { findProjectForPath, useProjectsStore } from '@renderer/stores/projects'
@@ -191,7 +195,7 @@ export function DefaultAgent() {
   const options = [
     { value: 'ask', label: t('general.defaultAgent.askEachTime') },
     ...agents.map((agent) => {
-      const reason = isInstalled(agent) ? null : harnessReason(agent)
+      const reason = harnessReason(agent)
       const off = agent.disabled === true
       return {
         value: agent.id as string,
@@ -209,7 +213,10 @@ export function DefaultAgent() {
         label={t('general.defaultAgent.name')}
         value={value ?? 'ask'}
         options={options}
-        onChange={(v) => apply({ general: { defaultAgent: v === 'ask' ? null : (v as AgentId) } })}
+        onChange={(v) => {
+          apply({ general: { defaultAgent: v === 'ask' ? null : (v as AgentId) } })
+          if (hostId !== null) resetNewSessionDefaultAgent(hostId)
+        }}
       />
     </>
   )
@@ -2502,19 +2509,35 @@ export function RememberedSitesList({ label }: { label: ReactNode }) {
 export function RemoveAll() {
   const { t } = useTranslation(['settings', 'common'])
   const { hostId, request } = useHostScope()
+  const [open, setOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [lastOpenCount, setLastOpenCount] = useState(0)
   const archivedStats = useArchivedStatsStore((s) => s.byHost[archivedHostKey(hostId)] ?? null)
-  const count = useSessionsStore((s) => {
+  const archivedTotal = archivedStats?.total ?? 0
+  const hasAny = useSessionsStore((s) => {
+    if (archivedTotal > 0) return true
+    for (const summary of Object.values(s.byId)) {
+      if (hostOfSession(summary) !== hostId) continue
+      if (archivedStats !== null && sessionArchived(s.byId, summary.id)) continue
+      return true
+    }
+    return false
+  })
+  const liveOpenCount = useSessionsStore((s) => {
+    if (!open) return null
     let total = 0
     for (const summary of Object.values(s.byId)) {
       if (hostOfSession(summary) !== hostId) continue
       if (archivedStats !== null && sessionArchived(s.byId, summary.id)) continue
       total += 1
     }
-    return total + (archivedStats?.total ?? 0)
+    return total + archivedTotal
   })
-  const [open, setOpen] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  if (open && liveOpenCount !== null && liveOpenCount !== lastOpenCount) {
+    setLastOpenCount(liveOpenCount)
+  }
+  const dialogCount = liveOpenCount ?? lastOpenCount
   useEffect(() => {
     void refreshArchivedStats(hostId)
   }, [hostId, open])
@@ -2534,14 +2557,14 @@ export function RemoveAll() {
   return (
     <>
       <ControlError error={error} />
-      <DangerButton busy={busy} disabled={count === 0} onClick={() => setOpen(true)}>
+      <DangerButton busy={busy} disabled={!hasAny} onClick={() => setOpen(true)}>
         {t('advanced.removeSessions.button')}
       </DangerButton>
       <AlertDialog open={open} onOpenChange={setOpen}>
         <AlertDialogContent className={CONFIRM}>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {t('advanced.removeSessions.dialogTitle', { count })}
+              {t('advanced.removeSessions.dialogTitle', { count: dialogCount })}
             </AlertDialogTitle>
             <AlertDialogDescription>
               {t('advanced.removeSessions.dialogDescription')}
