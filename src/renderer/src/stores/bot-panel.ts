@@ -356,6 +356,7 @@ export function openBotSpaceFile(botId: string, path: string, line: number | nul
       view: { ...s.view, [botId]: 'space' },
       overlay: botId,
       fileFocus: { botId, path: normalized, line, seq },
+      folderFocus: null,
       diffPreview: s.diffPreview?.botId === botId ? null : s.diffPreview,
       record: s.record === botId ? null : s.record,
       memoryDoc: s.memoryDoc?.botId === botId ? null : s.memoryDoc,

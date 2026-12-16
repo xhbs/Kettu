@@ -816,12 +816,22 @@ export function openFile(
   options: OpenDocOptions & { agent?: OpenFile['agent']; root?: string } = {},
 ): void {
   const botId = activeBotPageId(useViewStore.getState().main)
-  if (botId) {
+  const panel = panelIn(projectPath, options.fromPanel === true)
+  if (botId && !(panel && options.fromPanel)) {
     openFileOnBotPage(botId, projectPath, path, line, options, panelProjects)
     return
   }
-  const panel = panelIn(projectPath, options.fromPanel === true)
   if (!panel) return
+  openFileInPanel(panel, projectPath, path, line, options)
+}
+
+export function openFileInPanel(
+  panel: string,
+  projectPath: string,
+  path: string,
+  line: number | null,
+  options: OpenDocOptions & { agent?: OpenFile['agent']; root?: string } = {},
+): void {
   notePanel(panel, projectPath)
   const { agent, root, ...place } = options
   const externalRoot = root && root !== projectPath ? root : undefined
@@ -863,12 +873,21 @@ export function revealFolder(
   options: { fromPanel?: boolean; root?: string } = {},
 ): void {
   const botId = activeBotPageId(useViewStore.getState().main)
-  if (botId) {
+  const panel = panelIn(projectPath, options.fromPanel === true)
+  if (botId && !(panel && options.fromPanel)) {
     revealFolderOnBotPage(botId, projectPath, path, options, panelProjects)
     return
   }
-  const panel = panelIn(projectPath, options.fromPanel === true)
   if (!panel) return
+  revealFolderInPanel(panel, projectPath, path, options)
+}
+
+export function revealFolderInPanel(
+  panel: string,
+  projectPath: string,
+  path: string,
+  options: { fromPanel?: boolean; root?: string } = {},
+): void {
   const normalized = path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
   if (!normalized) return
   notePanel(panel, projectPath)

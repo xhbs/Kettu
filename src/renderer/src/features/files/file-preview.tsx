@@ -3,6 +3,7 @@ import {
   lazy,
   Suspense,
   useCallback,
+  useContext,
   useEffect,
   useEffectEvent,
   useId,
@@ -134,6 +135,7 @@ import { MarkdownModeToggle, PathCopy, PreviewEditToggle } from './file-header'
 import { FileCommentPop, type AnchorBox } from './file-comment-pop'
 import { clampRectToBounds, type AnchorRect } from './file-note-model'
 import { isHtmlFile, previewHtml, useHtmlPreview } from './html-preview'
+import { FilePassageTarget } from './file-passage-target'
 import { fileQuote, linesPassage, selectedPassage, type FilePassage } from './file-quote'
 import { mentionPaths, quoteInComposer, useComposerTarget } from './mention-lines'
 import { sendFileSelectionNote, useNoteSendAvailability } from './file-note-send'
@@ -1334,6 +1336,7 @@ function FileReader({
  * selected is kept for the pane's own reference button and shortcut.
  */
 function usePassageSend(projectPath: string, panel: string, file: OpenFile) {
+  const target = useContext(FilePassageTarget)
   const { t } = useTranslation(['files', 'composer'])
   const path = displayPathOf(file)
   const sessionId = panelSession(panel)
@@ -1355,12 +1358,13 @@ function usePassageSend(projectPath: string, panel: string, file: OpenFile) {
     sessionId,
     actions: {
       path,
-      agent,
-      canComment: availability.canSend && !file.agent,
-      queued: availability.canSend && availability.mode === 'queue',
+      agent: target ? target.agent : agent,
+      canComment: target ? target.canComment : availability.canSend && !file.agent,
+      queued: target ? target.queued : availability.canSend && availability.mode === 'queue',
       onSelect: (passage: FilePassage | null) =>
         passage ? readerPassages.set(key, passage) : readerPassages.delete(key),
       onComment: async (passage: FilePassage, note: string) => {
+        if (target) return target.onComment(path, passage, note)
         if (!sessionId) throw new Error(t('note.disabled.noSession'))
         const result = await sendFileSelectionNote({
           sessionId,
@@ -1372,6 +1376,7 @@ function usePassageSend(projectPath: string, panel: string, file: OpenFile) {
         if (result.outcome === 'queued') toast(t('note.queuedToast'))
       },
       onAsk: (passage: FilePassage) => {
+        if (target) return target.onAsk(path, passage)
         if (floatingChat.active && floatingChat.sessionId) {
           const { limitReached } = addPreviewChatContext(
             floatingChat.sessionId,

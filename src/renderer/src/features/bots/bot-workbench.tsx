@@ -539,9 +539,11 @@ export default function BotWorkbench({ botId }: { botId: string }) {
   }, [homeHostId, offline, refreshTargets])
 
   const panel = chatSessionId ?? bot?.mainSessionId ?? botPanel(botId)
+  // An empty sibling chat must not open files or send reviews in the main chat.
+  const filesPanel = chatSessionId ?? botPanel(botId)
   useEffect(() => {
-    setBotPagePanel(botId, panel)
-  }, [botId, panel])
+    setBotPagePanel(botId, filesPanel)
+  }, [botId, filesPanel])
 
   const needsFolder = !!bot && !hasPlaceSummary && !offline
   useEffect(() => {
@@ -880,6 +882,8 @@ export default function BotWorkbench({ botId }: { botId: string }) {
                 />
                 <BotProfileColumn
                   bot={bot}
+                  panel={filesPanel}
+                  projectPath={projectPath}
                   previewChat={previewChat}
                   hostName={hostName}
                   offlineHost={offline ? hostName : null}
@@ -910,6 +914,8 @@ export default function BotWorkbench({ botId }: { botId: string }) {
             >
               <BotProfileColumn
                 bot={bot}
+                panel={filesPanel}
+                projectPath={projectPath}
                 previewChat={previewChat}
                 hostName={hostName}
                 offlineHost={offline ? hostName : null}
