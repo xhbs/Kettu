@@ -252,6 +252,7 @@ import {
 import { FORM_FIELDS, FORM_KEY_CHARS } from './elicitation'
 import { invalidParams } from './errors'
 import { t } from './i18n'
+import { THEME_PACKAGE_MAX_BYTES } from '@shared/themes'
 import { bundleToken } from './marketplace/bundles'
 import { TASK_ID } from './workflow/model'
 import { isCompletablePath } from './path-completion'
@@ -1579,6 +1580,7 @@ function routineDraft(value: unknown, platform: Platform): RoutineDraft {
     }
   }
   const allowSubsessions = optionalFlag(o, 'allowSubsessions')
+  const inheritBotAgent = optionalFlag(o, 'inheritBotAgent')
   const readRoots = o.readRoots === undefined ? undefined : routineReadRoots(o.readRoots, platform)
   return {
     name,
@@ -1591,6 +1593,7 @@ function routineDraft(value: unknown, platform: Platform): RoutineDraft {
       : {
           botId: o.botId === null || o.botId === '' ? null : string(o, 'botId', ID_CHARS),
         }),
+    ...(inheritBotAgent === undefined ? {} : { inheritBotAgent }),
     options: routineOptions(o.options),
     trigger: routineTrigger(o.trigger),
     scope: routineScope(o.scope),
@@ -1615,6 +1618,7 @@ function routineChanges(value: unknown, platform: Platform): RoutineChanges {
     'projectPath',
     'readRoots',
     'botId',
+    'inheritBotAgent',
     'options',
     'trigger',
     'scope',
@@ -1645,6 +1649,9 @@ function routineChanges(value: unknown, platform: Platform): RoutineChanges {
   if (o.readRoots !== undefined) changes.readRoots = routineReadRoots(o.readRoots, platform)
   if (o.botId !== undefined) {
     changes.botId = o.botId === null || o.botId === '' ? null : string(o, 'botId', ID_CHARS)
+  }
+  if (o.inheritBotAgent !== undefined) {
+    changes.inheritBotAgent = flag(o, 'inheritBotAgent')
   }
   if (o.options !== undefined) changes.options = routineOptions(o.options)
   if (o.trigger !== undefined) changes.trigger = routineTrigger(o.trigger)
@@ -3740,6 +3747,66 @@ export function createValidators(platform: Platform): Validators {
         ...(draftId !== undefined ? { draftId } : {}),
       }
     },
+    'market.inspectGithub': (params) => {
+      const o = fields(params)
+      const url = string(o, 'url', URL_CHARS)
+      if (url.includes('\0')) throw invalidParams('url contains a NUL character')
+      return { url }
+    },
+    'market.inspectLocal': (params) => ({ path: absolutePath(fields(params), 'path', platform) }),
+    'market.installGithubTheme': (params) => {
+      const o = fields(params)
+      const url = string(o, 'url', URL_CHARS)
+      if (url.includes('\0')) throw invalidParams('url contains a NUL character')
+      if (o.use !== undefined && typeof o.use !== 'boolean') {
+        throw invalidParams('use must be a boolean')
+      }
+      return { url, ...(o.use !== undefined ? { use: o.use } : {}) }
+    },
+    'market.installLocalTheme': (params) => {
+      const o = fields(params)
+      if (o.use !== undefined && typeof o.use !== 'boolean') {
+        throw invalidParams('use must be a boolean')
+      }
+      return {
+        path: absolutePath(o, 'path', platform),
+        ...(o.use !== undefined ? { use: o.use } : {}),
+      }
+    },
+    'market.localThemes': none,
+    'market.checkGithubPublish': (params) => {
+      const o = fields(params)
+      const url = string(o, 'url', URL_CHARS)
+      if (url.includes('\0')) throw invalidParams('url contains a NUL character')
+      let subpath: string | undefined
+      if (o.subpath !== undefined) {
+        if (typeof o.subpath !== 'string' || o.subpath.length > 512) {
+          throw invalidParams('subpath must be a string of at most 512 characters')
+        }
+        if (
+          o.subpath.includes('\0') ||
+          o.subpath.includes('\\') ||
+          o.subpath.startsWith('/') ||
+          o.subpath.split('/').some((part) => part === '..')
+        ) {
+          throw invalidParams('subpath contains an unsafe path segment')
+        }
+        subpath = o.subpath
+      }
+      return { url, ...(subpath !== undefined ? { subpath } : {}) }
+    },
+    'market.checkZipPublish': (params) => {
+      const o = fields(params)
+      const fileName = string(o, 'fileName', 256)
+      if (fileName.includes('\0') || fileName.includes('/') || fileName.includes('\\')) {
+        throw invalidParams('fileName must be a plain file name')
+      }
+      const dataBase64 = string(o, 'dataBase64', sentBytes(THEME_PACKAGE_MAX_BYTES))
+      return { fileName, dataBase64 }
+    },
+    'market.discardPublishStaging': (params) => ({
+      path: absolutePath(fields(params), 'path', platform),
+    }),
     'market.convertFolder': (params) => ({ path: absolutePath(fields(params), 'path', platform) }),
     'market.convertListing': (params) => ({ id: listingId(fields(params)) }),
     'market.publishFolder': (params) => {
@@ -4203,6 +4270,7 @@ export function createValidators(platform: Platform): Validators {
           ...(o.bot.botName !== undefined ? { botName: o.bot.botName } : {}),
           ...(o.bot.botHandle !== undefined ? { botHandle: o.bot.botHandle } : {}),
           ...(o.bot.sourceKind !== undefined ? { sourceKind: o.bot.sourceKind } : {}),
+          ...(o.bot.visibility !== undefined ? { visibility: o.bot.visibility } : {}),
         }
       }
       let from: FromSession | undefined
@@ -5309,7 +5377,12 @@ export function createValidators(platform: Platform): Validators {
       if (params === undefined || params === null) return undefined
       const o = fields(params)
       const botId = optionalString(o, 'botId', ID_CHARS)
-      return botId === undefined ? undefined : { botId }
+      const force = optionalFlag(o, 'force')
+      if (botId === undefined && force === undefined) return undefined
+      return {
+        ...(botId !== undefined ? { botId } : {}),
+        ...(force !== undefined ? { force } : {}),
+      }
     },
     'bots.checkFolder': (params) => {
       const o = fields(params)
@@ -5620,6 +5693,8 @@ export function createValidators(platform: Platform): Validators {
       return { kind }
     },
     'plugins.templates': none,
+    'plugins.logs': installedPlugin,
+    'plugins.clearLogs': installedPlugin,
     'commands.list': none,
     'roles.list': none,
     'roles.listEditable': none,

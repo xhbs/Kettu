@@ -266,6 +266,8 @@ const onHostPairing = subscribe('hosts:pairing')
 const onBrowserState = subscribe('browser:state')
 const onBrowserExternalState = subscribe('browser:external-state')
 const onBrowserExternalNotice = subscribe('browser:external-notice')
+const onBrowserExtensionUpdateChanged = subscribe('browser:extension-update-changed')
+const onBrowserOpenExtensionUpdateDialog = subscribe('browser:open-extension-update-dialog')
 const onBrowserOpened = subscribe('browser:opened')
 const onBrowserAnnotated = subscribe('browser:annotated')
 const onBrowserFindResult = subscribe('browser:find-result')
@@ -568,6 +570,8 @@ const api: KettuApi = {
     chooseAgentBinary: (harnessId) => invoke('dialog:choose-agent-binary', harnessId),
     chooseAgentFolder: () => invoke('dialog:choose-agent-folder'),
     chooseMcpbFile: () => invoke('dialog:choose-mcpb-file'),
+    chooseExtensionFile: () => invoke('dialog:choose-extension-file'),
+    choosePublishZip: () => invoke('dialog:choose-publish-zip'),
     chooseShell: () => invoke('dialog:choose-shell'),
     exportConversation: (title, markdown) => invoke('dialog:export-conversation', title, markdown),
     exportUsage: (name, format, content) => invoke('dialog:export-usage', name, format, content),
@@ -619,7 +623,8 @@ const api: KettuApi = {
   },
   notifications: {
     test: () => invoke('notifications:test'),
-    previewSound: (sound) => invoke('notifications:preview-sound', sound),
+    previewSound: (sound, scenario) =>
+      invoke('notifications:preview-sound', sound, scenario ?? null),
   },
   island: {
     status: () => invoke('island:status'),
@@ -716,6 +721,14 @@ const api: KettuApi = {
     setActiveSession: (active) => send('browser:active-session', active),
     onExternalState: onBrowserExternalState,
     onExternalNotice: onBrowserExternalNotice,
+    extensionUpdateStatus: () => invoke('browser:extension-update-status'),
+    checkExtensionUpdates: () => invoke('browser:check-extension-updates'),
+    downloadExtensionUpdate: (target) =>
+      invoke('browser:download-extension-update', target ?? null),
+    revealExtensionDownload: () => invoke('browser:reveal-extension-download'),
+    dismissExtensionUpdate: (version) => invoke('browser:dismiss-extension-update', version),
+    onExtensionUpdateChanged: onBrowserExtensionUpdateChanged,
+    onOpenExtensionUpdateDialog: onBrowserOpenExtensionUpdateDialog,
   },
   signIns: {
     sources: () => invoke('sign-ins:sources'),

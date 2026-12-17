@@ -619,6 +619,8 @@ describe('createValidators', () => {
       'plugins.applyUpdate',
       'plugins.declineUpdate',
       'plugins.rollBack',
+      'plugins.logs',
+      'plugins.clearLogs',
     ] as const) {
       expect(posix[method]({ pluginId })).toEqual({ pluginId })
       rejects(() => posix[method]({ pluginId: '../p0123456789ab' }))
@@ -826,6 +828,40 @@ describe('createValidators', () => {
     rejects(() => publish({ notes: 'x'.repeat(4001) }))
     rejects(() => publish({ handle: 'Not A Handle' }))
     rejects(() => posix['market.publishFolder']({ path: 'relative' }))
+
+    // Smart inspect, GitHub theme install, and staging publish validators.
+    expect(posix['market.inspectGithub']({ url: 'acme/repo' })).toEqual({ url: 'acme/repo' })
+    rejects(() => posix['market.inspectGithub']({ url: '' }))
+    rejects(() => posix['market.inspectGithub']({ url: 'acme/repo\0x' }))
+    expect(posix['market.inspectLocal']({ path: '/home/me/ext' })).toEqual({ path: '/home/me/ext' })
+    rejects(() => posix['market.inspectLocal']({ path: 'relative/ext' }))
+    expect(posix['market.installGithubTheme']({ url: 'acme/theme', use: false })).toEqual({
+      url: 'acme/theme',
+      use: false,
+    })
+    rejects(() => posix['market.installGithubTheme']({ url: 'acme/theme', use: 'yes' }))
+    expect(posix['market.installLocalTheme']({ path: '/home/me/theme.json', use: true })).toEqual({
+      path: '/home/me/theme.json',
+      use: true,
+    })
+    expect(posix['market.localThemes'](undefined)).toBeUndefined()
+    expect(
+      posix['market.checkGithubPublish']({ url: 'acme/repo', subpath: 'themes/nordic' }),
+    ).toEqual({
+      url: 'acme/repo',
+      subpath: 'themes/nordic',
+    })
+    rejects(() => posix['market.checkGithubPublish']({ url: 'acme/repo', subpath: '../escape' }))
+    rejects(() => posix['market.checkGithubPublish']({ url: 'acme/repo', subpath: '/abs' }))
+    expect(posix['market.checkZipPublish']({ fileName: 'theme.zip', dataBase64: 'UEs=' })).toEqual({
+      fileName: 'theme.zip',
+      dataBase64: 'UEs=',
+    })
+    rejects(() => posix['market.checkZipPublish']({ fileName: '../bad.zip', dataBase64: 'UEs=' }))
+    expect(posix['market.discardPublishStaging']({ path: '/tmp/staged' })).toEqual({
+      path: '/tmp/staged',
+    })
+    rejects(() => posix['market.discardPublishStaging']({ path: 'relative' }))
   })
 
   it('validates provider actions without accepting unrelated credentials', () => {
@@ -1790,6 +1826,23 @@ describe('routine requests', () => {
       changes: { name: 'Daily' },
     })
     rejects(() => posix['routines.update']({ routineId, changes: { botId: 123 } }))
+
+    expect(posix['routines.create']({ ...draft, inheritBotAgent: true })).toMatchObject({
+      inheritBotAgent: true,
+    })
+    expect(posix['routines.create']({ ...draft, inheritBotAgent: false })).toMatchObject({
+      inheritBotAgent: false,
+    })
+    rejects(() => posix['routines.create']({ ...draft, inheritBotAgent: 'yes' }))
+    expect(posix['routines.update']({ routineId, changes: { inheritBotAgent: true } })).toEqual({
+      routineId,
+      changes: { inheritBotAgent: true },
+    })
+    expect(posix['routines.update']({ routineId, changes: { inheritBotAgent: false } })).toEqual({
+      routineId,
+      changes: { inheritBotAgent: false },
+    })
+    rejects(() => posix['routines.update']({ routineId, changes: { inheritBotAgent: 1 } }))
   })
 
   it('validates optional schedule.timeZone on routine create and update (#5979)', () => {
@@ -4390,13 +4443,19 @@ describe('worktree requests', () => {
       }),
     )
 
-    // bots.listTargets accepts omitted params or a bounded botId
+    // bots.listTargets accepts omitted params, a bounded botId, and/or optional force flag
     expect(posix['bots.listTargets'](undefined)).toBeUndefined()
     expect(posix['bots.listTargets']({})).toBeUndefined()
     expect(posix['bots.listTargets']({ botId: 'bot-aabbcc112233' })).toEqual({
       botId: 'bot-aabbcc112233',
     })
+    expect(posix['bots.listTargets']({ force: true })).toEqual({ force: true })
+    expect(posix['bots.listTargets']({ botId: 'bot-aabbcc112233', force: false })).toEqual({
+      botId: 'bot-aabbcc112233',
+      force: false,
+    })
     rejects(() => posix['bots.listTargets']({ botId: '' }))
+    rejects(() => posix['bots.listTargets']({ force: 'yes' }))
 
     // sessions.create validates title, scope, and bot work metadata strictly
     const botMeta = {
@@ -4424,7 +4483,29 @@ describe('worktree requests', () => {
       bot: botMeta,
     })
 
-    // Rejects invalid scope, bot.role !== 'work', extra unknown bot fields, or bot + parentId
+    // sessions.create preserves bot.visibility for both project and bot_private (#6511)
+    for (const visibility of ['project', 'bot_private'] as const) {
+      expect(
+        posix['sessions.create']({
+          agentId: 'codex',
+          projectPath: '/repo',
+          bot: { ...botMeta, visibility },
+        }),
+      ).toEqual({
+        agentId: 'codex',
+        projectPath: '/repo',
+        bot: { ...botMeta, visibility },
+      })
+    }
+
+    // Rejects invalid scope, bot.role !== 'work', invalid visibility, extra unknown bot fields, or bot + parentId
+    rejects(() =>
+      posix['sessions.create']({
+        agentId: 'codex',
+        projectPath: '/repo',
+        bot: { ...botMeta, visibility: 'public' },
+      }),
+    )
     rejects(() =>
       posix['sessions.create']({
         agentId: 'codex',
@@ -4874,9 +4955,10 @@ describe('worktree requests', () => {
     )
   })
 
-  it('validates bots.channelBind maxLevel and rejects invalid levels (#3752)', () => {
+  it('validates bots.channelBind and webhook maxLevel including full and rejects invalid levels (#3752, #6469)', () => {
     const botId = 'bot-aabbcc112233'
     const channelKey = 'plugin:telegram:main'
+    const webhookId = 'A'.repeat(24)
 
     for (const maxLevel of ['read', 'write', 'commands', 'full'] as const) {
       expect(
@@ -4889,6 +4971,26 @@ describe('worktree requests', () => {
         botId,
         channelKey,
         binding: { maxLevel },
+      })
+      expect(
+        posix['bots.webhookCreate']({
+          botId,
+          webhook: { name: 'CI', instruction: 'Run checks', maxLevel },
+        }),
+      ).toEqual({
+        botId,
+        webhook: { name: 'CI', instruction: 'Run checks', maxLevel },
+      })
+      expect(
+        posix['bots.webhookUpdate']({
+          botId,
+          webhookId,
+          changes: { maxLevel },
+        }),
+      ).toEqual({
+        botId,
+        webhookId,
+        changes: { maxLevel },
       })
     }
 
@@ -4945,6 +5047,19 @@ describe('worktree requests', () => {
           botId,
           channelKey,
           binding: { maxLevel: bad },
+        }),
+      )
+      rejects(() =>
+        posix['bots.webhookCreate']({
+          botId,
+          webhook: { name: 'CI', instruction: 'Run checks', maxLevel: bad },
+        }),
+      )
+      rejects(() =>
+        posix['bots.webhookUpdate']({
+          botId,
+          webhookId,
+          changes: { maxLevel: bad },
         }),
       )
     }

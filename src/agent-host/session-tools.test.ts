@@ -460,6 +460,98 @@ describe("send_message to a Bot's job", () => {
     expect(sideFrom?.sessionId).toBe('bot-side')
     expect(sideFrom?.report).toBeUndefined()
   })
+
+  it('preserves Bot identity on follow-up send_message calls to own local and remote bot_work sessions', async () => {
+    const send = vi.fn<SessionToolsDeps['send']>(async () => ({ delivered: 'sent' }))
+    const sendRemoteFromTool = vi.fn(async () => ({ delivered: 'sent' as const }))
+    const sessions: ToolSession[] = [
+      { ...session('bot-main', null), origin: 'bot_main', botId: 'bot-a', title: 'Issue #6594' },
+      { ...session('job-priv', null), origin: 'bot_work', botId: 'bot-a', projectPath: '/granted' },
+    ]
+    const remoteHost: HostBridgeTarget = {
+      hostId: 'devbox',
+      name: 'DevBox',
+      platform: 'linux',
+      online: true,
+      self: false,
+      projects: [{ path: '/granted', name: 'granted' }],
+      agents: [],
+      load: { cpuPct: 10, memPct: 20, workingSessions: 0 },
+    }
+    const avatar = { kind: 'preset' as const, preset: 'owl' as const, palette: 'indigo' as const }
+    const t = new SessionTools({
+      info: (sid: string) => sessions.find((item) => item.id === sid) ?? null,
+      name: (sid: string) => sessions.find((item) => item.id === sid)?.title ?? sid,
+      send,
+      starterRank: () => null,
+      botIdOfSession: (sid: string) => sessions.find((item) => item.id === sid)?.botId ?? null,
+      botUserSessionLevel: () => 'write',
+      botSender: () => ({ name: 'Github Issue', avatar }),
+      dispatcher: {
+        resolveHost: async (ref: string) => (ref === 'devbox' ? remoteHost : null),
+        inspectRemoteSession: async () => ({
+          summary: {
+            id: 'remote-own',
+            title: 'Remote job',
+            agentId: 'codex' as const,
+            status: 'ready' as const,
+            attention: 'none' as const,
+            permissionCount: 0,
+            createdAt: 0,
+            updatedAt: 0,
+            parentId: null,
+            origin: 'bot_work' as ToolSessionOrigin,
+            routine: null,
+            bot: { botId: 'bot-a', role: 'work' as const, requestId: 'req-r1', homeHostId: null },
+            description: null,
+            missing: false,
+            projectPath: '/granted',
+            archivedAt: null,
+            worktree: null,
+          },
+          mode: null,
+          choices: { model: null, effort: null },
+        }),
+        isRemoteStartedBy: () => false,
+        sendRemoteFromTool,
+      } as unknown as SessionDispatcher,
+    } as unknown as SessionToolsDeps)
+
+    const botCaller: Caller = { sessionId: 'bot-main', project: '/repo' }
+
+    const localRes = await t.call(botCaller, 'send_message', {
+      id: 'job-priv',
+      text: 'Continue locally',
+    })
+    expect(localRes.isError).toBeUndefined()
+    expect(send).toHaveBeenLastCalledWith(
+      'job-priv',
+      'Continue locally',
+      {
+        sessionId: 'bot-main',
+        title: 'Issue #6594',
+        bot: { id: 'bot-a', name: 'Github Issue', avatar, level: 'write' },
+      },
+      false,
+    )
+
+    const remoteRes = await t.call(botCaller, 'send_message', {
+      host: 'devbox',
+      id: 'remote-own',
+      text: 'Continue remotely',
+    })
+    expect(remoteRes.isError).toBeUndefined()
+    expect(sendRemoteFromTool).toHaveBeenLastCalledWith({
+      originSessionId: 'bot-main',
+      targetHost: remoteHost,
+      targetSessionId: 'remote-own',
+      text: 'Continue remotely',
+      now: false,
+      report: true,
+      bot: { id: 'bot-a', name: 'Github Issue', avatar, level: 'write' },
+      ownBotWork: true,
+    })
+  })
 })
 
 function work(sessionId: string, running: Partial<RunningWork> = {}): RunningWork {
@@ -2722,6 +2814,145 @@ describe('unified hop limit, cross-project listing, and Bot main dispatch', () =
       expect(refused.isError).toBe(true)
       expect(refused.structuredContent).toMatchObject({ code: 'not_allowed' })
     }
+    expect(botDispatch).not.toHaveBeenCalled()
+  })
+
+  it('routes Bot workspace Routine start_session and list_targets through Bot grants/dispatch while blocking cross-project hops from project Bot Routines (#6588)', async () => {
+    const startTool = sessionToolsForRole({
+      origin: 'routine',
+      isDerived: false,
+      routineAllowSubsessions: true,
+      isBotRoutine: true,
+    }).find((tool) => tool.name === 'start_session')
+    expect(startTool?.inputSchema.properties).toHaveProperty('visibility')
+    expect(startTool?.inputSchema.properties).toHaveProperty('after')
+
+    const botRoutineWorkspace = {
+      ...session('rt-ws', '/bots/b1/workspace'),
+      origin: 'routine' as const,
+      botId: 'bot-1',
+      routineAllowSubsessions: true,
+    }
+    const botRoutineProject = {
+      ...session('rt-proj', '/Users/dev/app'),
+      origin: 'routine' as const,
+      botId: 'bot-1',
+      routineAllowSubsessions: true,
+    }
+    const botDispatch = vi.fn<NonNullable<SessionToolsDeps['botDispatch']>>(async (params) => ({
+      requestId: 'req-rt-1',
+      sessionId: 'bw-child-1',
+      status: 'running',
+      targetHostName: 'This computer',
+      projectName: params.projectPath || 'Ops',
+      branch: 'kettu/fix',
+      error: null,
+    }))
+    const botTargets = vi.fn<NonNullable<SessionToolsDeps['botTargets']>>(async () => [
+      {
+        hostId: null,
+        name: 'MacBook',
+        platform: 'darwin',
+        online: true,
+        self: true,
+        load: null,
+        projects: [{ path: '/Users/dev/app', name: 'app' }],
+        agents: [{ id: 'claude-code', name: 'Claude Code', ready: true, mcp: true }],
+      },
+    ])
+    const start = vi.fn(async () => 'plain-local')
+    const byId = new Map([
+      [botRoutineWorkspace.id, botRoutineWorkspace],
+      [botRoutineProject.id, botRoutineProject],
+    ])
+    const t = new SessionTools({
+      list: () => [],
+      info: (id: string) => byId.get(id) ?? null,
+      messages: async () => [],
+      agentOf: () => 'claude-code',
+      start,
+      send: async () => ({ delivered: 'started' }),
+      botIdOfSession: (id: string) => byId.get(id)?.botId ?? null,
+      botFolderWork: (id: string) => id === botRoutineWorkspace.id,
+      botTargets,
+      botDispatch,
+      dispatcher: {
+        listTargets: async () => [
+          {
+            hostId: null,
+            name: 'MacBook',
+            platform: 'darwin',
+            online: true,
+            self: true,
+            projects: [
+              { path: '/Users/dev/app', name: 'app' },
+              { path: '/Users/dev/secret', name: 'secret' },
+            ],
+            agents: [],
+          },
+        ],
+        resolveProject: (host: { projects: { path: string; name: string }[] }, raw: string) => {
+          const hit = host.projects.find((p) => p.name === raw || p.path === raw)
+          return { path: hit?.path ?? raw, name: hit?.name ?? raw }
+        },
+      },
+    } as unknown as SessionToolsDeps)
+
+    // 1. list_targets inside Bot routine returns ONLY Bot-granted targets (never /Users/dev/secret).
+    const listed = await t.call(
+      { sessionId: 'rt-ws', project: '/bots/b1/workspace' },
+      'list_targets',
+      {},
+    )
+    expect(listed.isError).toBeUndefined()
+    expect(botTargets).toHaveBeenCalledWith('bot-1', 'rt-ws')
+    const targetText = (listed.content[0] as { text: string }).text
+    expect(targetText).toContain('/Users/dev/app')
+    expect(targetText).not.toContain('/Users/dev/secret')
+
+    // 2. Bot workspace routine dispatches granted project work via botDispatch with fromFolderWork: true.
+    const dispatched = await t.call(
+      { sessionId: 'rt-ws', project: '/bots/b1/workspace' },
+      'start_session',
+      { project: 'app', prompt: 'Fix failing test' },
+    )
+    expect(dispatched.isError).toBeUndefined()
+    expect(botDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        botId: 'bot-1',
+        hostId: null,
+        projectPath: '/Users/dev/app',
+        sourceSessionId: 'rt-ws',
+        fromFolderWork: true,
+      }),
+    )
+
+    // 3. Even without project, Bot workspace routine stays routed through botDispatch so Bot limits apply.
+    botDispatch.mockClear()
+    const wsChild = await t.call(
+      { sessionId: 'rt-ws', project: '/bots/b1/workspace' },
+      'start_session',
+      { prompt: 'Run workspace checklist' },
+    )
+    expect(wsChild.isError).toBeUndefined()
+    expect(botDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        botId: 'bot-1',
+        workspace: true,
+        fromFolderWork: true,
+      }),
+    )
+    expect(start).not.toHaveBeenCalled()
+
+    // 4. Bot project routine (not in Bot workspace) cannot hop to another project.
+    botDispatch.mockClear()
+    const refused = await t.call(
+      { sessionId: 'rt-proj', project: '/Users/dev/app' },
+      'start_session',
+      { project: '/Users/dev/secret', prompt: 'Escape project' },
+    )
+    expect(refused.isError).toBe(true)
+    expect(refused.structuredContent).toMatchObject({ code: 'not_allowed' })
     expect(botDispatch).not.toHaveBeenCalled()
   })
 
@@ -8146,5 +8377,235 @@ describe('unranked harness permission ceiling on local and remote start_session 
     expect(full.startRemoteFromTool).toHaveBeenCalledWith(
       expect.objectContaining({ agentId: 'pi', permissionMode: 'full-access' }),
     )
+  })
+})
+
+describe('cross-host start_session scratch dispatch and structured error propagation (#6529)', () => {
+  it('succeeds for cross-host project: null with codex read-only and surfaces real remote error code, reason, and host instead of not_allowed/[object Object]', async () => {
+    const windowsTarget: HostBridgeTarget = {
+      hostId: 'win-host-1',
+      name: 'Office Windows',
+      platform: 'win32',
+      online: true,
+      self: false,
+      projects: [{ path: 'C:\\Work\\repo', name: 'repo' }],
+      agents: [
+        {
+          id: 'codex',
+          name: 'Codex',
+          harnessId: 'codex',
+          harnessName: 'Codex',
+          ready: true,
+          status: 'ready',
+          mcp: true,
+        },
+      ],
+      load: { cpuPct: null, memPct: null, workingSessions: 0 },
+    }
+
+    const startRemoteFromTool = vi.fn(async (params: Record<string, unknown>) => ({
+      delegationId: 'rdisp-1',
+      summary: {
+        id: 'remote-scratch-1',
+        title: 'Windows Check',
+        agentId: params.agentId,
+        projectPath: 'C:\\Users\\dev\\AppData\\Roaming\\Kettu\\scratch\\s1',
+        scratch: true,
+        parentId: null,
+        origin: 'user',
+        routine: null,
+        bot: null,
+        description: null,
+        missing: false,
+        status: 'starting',
+        attention: 'none',
+        permissionCount: 0,
+        createdAt: 10,
+        updatedAt: 10,
+        branch: null,
+        pr: null,
+        cache: null,
+        model: null,
+        pinnedAt: null,
+        archivedAt: null,
+        acpSessionId: null,
+      },
+    }))
+
+    const tools = new SessionTools({
+      info: (id: string) =>
+        id === 'starter'
+          ? { ...session('starter', null), origin: 'user', agentId: 'claude-code' }
+          : null,
+      list: () => [],
+      lastReply: async () => null,
+      history: async () => ({ turns: [], total: 0, before: 0, hasMore: false }),
+      rename: () => {},
+      work: () => [],
+      archiveAfterTurn: () => {},
+      archiveNow: async () => {},
+      unarchive: async () => {},
+      markRead: () => ({ cleared: false, attention: 'none', when: 'now' }),
+      start: async () => 'local-unused',
+      carried: () => ({}),
+      agentOptions: () => null,
+      readOptions: async () => {},
+      choices: async () => ({ model: null, effort: null }),
+      held: () => false,
+      send: async () => ({ delivered: 'sent' }),
+      stop: async () => ({
+        title: 't',
+        status: 'ready',
+        stoppedTurn: false,
+        clearedQueue: 0,
+        stoppedSubagents: [],
+        stoppedSessions: [],
+        stoppedTasks: [],
+        alreadyIdle: true,
+      }),
+      started: () => [],
+      limits: () => ({ working: null, reports: null, unarchived: null }),
+      name: () => 'Starter',
+      agentName: () => 'Claude Code',
+      agentLabel: () => 'Codex',
+      agents: () => [],
+      roles: async () => [],
+      role: async () => null,
+      mode: async () => null,
+      starterRank: () => 4,
+      inheritanceScope: () => 'same-scope',
+      startMode: () => undefined,
+      dispatcher: {
+        resolveHost: async () => windowsTarget,
+        resolveProject: (
+          host: HostBridgeTarget,
+          projectRef: string | null | undefined,
+          fallback: string | null,
+        ) =>
+          SessionDispatcher.prototype.resolveProject.call(
+            undefined as unknown as SessionDispatcher,
+            host,
+            projectRef,
+            fallback,
+          ),
+        listRemoteAgents: async () => ({
+          agents: [
+            {
+              id: 'codex',
+              name: 'Codex',
+              harnessId: 'codex',
+              harnessName: 'Codex',
+              status: 'ready',
+              offersFullAccess: true,
+              models: null,
+              efforts: null,
+            },
+          ],
+          roles: [],
+        }),
+        remoteStartedCandidates: () => [],
+        startRemoteFromTool,
+      } as unknown as SessionDispatcher,
+    })
+
+    const schemaValidator = new AjvJsonSchemaValidator()
+    const startSchema = SESSION_TOOLS.find((t) => t.name === 'start_session')!.outputSchema!
+    const validateOutput = schemaValidator.getValidator(startSchema as Record<string, unknown>)
+
+    // 1. Legitimate top-level cross-host scratch dispatch (project: null, codex, read-only, report: true) succeeds.
+    const ok = await tools.call(caller, 'start_session', {
+      host: 'win-host-1',
+      project: null,
+      agent: 'codex',
+      mode: 'read-only',
+      report: true,
+      prompt: 'Check Windows toolchain',
+    })
+    expect(ok.isError).toBeUndefined()
+    expect(validateOutput(ok.structuredContent).valid).toBe(true)
+    expect(startRemoteFromTool).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetHost: windowsTarget,
+        targetProjectPath: null,
+        targetProjectName: null,
+        agentId: 'codex',
+        options: { mode: 'read-only' },
+        permissionMode: 'ask',
+        report: true,
+      }),
+    )
+
+    // 2. Remote failures preserve real code, reason, target host, and never degrade to [object Object] or spurious not_allowed.
+    const failureCases: Array<{
+      thrown: unknown
+      expectedCode: string
+      expectedRemoteCode: string
+      expectedReason: string
+    }> = [
+      {
+        thrown: new HostError('agent_error', 'Codex app-server crashed on startup', {
+          hostId: 'win-host-1',
+          hostName: 'Office Windows',
+          remoteCode: 'agent_error',
+        }),
+        expectedCode: 'failed',
+        expectedRemoteCode: 'agent_error',
+        expectedReason: 'Codex app-server crashed on startup',
+      },
+      {
+        thrown: new HostError('invalid_params', 'Unknown option value', {
+          hostId: 'win-host-1',
+          hostName: 'Office Windows',
+          remoteCode: 'invalid_params',
+        }),
+        expectedCode: 'invalid',
+        expectedRemoteCode: 'invalid_params',
+        expectedReason: 'Unknown option value',
+      },
+      {
+        thrown: new HostError('host_restarted', 'The connection to the host ended', {
+          hostId: 'win-host-1',
+          hostName: 'Office Windows',
+          remoteCode: 'host_restarted',
+        }),
+        expectedCode: 'unavailable',
+        expectedRemoteCode: 'host_restarted',
+        expectedReason: 'The connection to the host ended',
+      },
+      {
+        thrown: {
+          code: 'restricted',
+          message: 'Remote host policy rejected mode',
+        },
+        expectedCode: 'not_allowed',
+        expectedRemoteCode: 'restricted',
+        expectedReason: 'Remote host policy rejected mode',
+      },
+    ]
+
+    for (const item of failureCases) {
+      startRemoteFromTool.mockRejectedValueOnce(item.thrown)
+      const res = await tools.call(caller, 'start_session', {
+        host: 'win-host-1',
+        project: null,
+        agent: 'codex',
+        mode: 'read-only',
+        report: true,
+        prompt: 'Check Windows toolchain',
+      })
+      expect(res.isError).toBe(true)
+      expect(validateOutput(res.structuredContent).valid).toBe(true)
+      expect(res.structuredContent).toMatchObject({
+        code: item.expectedCode,
+        reason: item.expectedReason,
+        host_id: 'win-host-1',
+        host_name: 'Office Windows',
+        remote_code: item.expectedRemoteCode,
+      })
+      const message = (res.structuredContent as { message: string }).message
+      expect(message).toContain(item.expectedReason)
+      expect(message).toContain('Office Windows')
+      expect(message).not.toContain('[object Object]')
+    }
   })
 })

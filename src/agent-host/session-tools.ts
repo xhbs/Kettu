@@ -34,6 +34,7 @@ import type {
   RemoteToolUnarchiveResult,
 } from '@shared/host-dispatch'
 import type { Platform } from '@shared/platform'
+import { formatPortErrorMessage, isPortError } from '@shared/port-rpc'
 import { workflowPermissionForRank, type WorkflowPermissionMode } from '@shared/permission-modes'
 import {
   autoArchiveRefusalMessage,
@@ -626,7 +627,8 @@ export function startLimit(
   return null
 }
 
-export type SessionToolErrorCode = 'not_found' | 'not_allowed' | 'busy' | 'limit' | 'invalid'
+export type SessionToolErrorCode =
+  'not_found' | 'not_allowed' | 'busy' | 'limit' | 'invalid' | 'unavailable' | 'failed'
 
 /** A refusal, returned as a tool error whose text says what to do next. */
 export class SessionToolError extends Error {
@@ -651,7 +653,7 @@ const ID: Schema = {
   description: 'Session id from list_sessions.',
 }
 const HOST: Schema = {
-  type: ['string', 'null'],
+  type: 'string',
   maxLength: HOST_CHARS,
   description: 'Host id/name from list_targets; omit for local.',
 }
@@ -760,7 +762,8 @@ const VISIBILITY: Schema = {
 }
 // Kept short: start_session is a core tool under the tool-declaration budget; replacesArg checks it.
 const REPLACES: Schema = {
-  anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+  type: 'array',
+  items: { type: 'string' },
   description: 'Idle child id(s) to auto-archive.',
 }
 const REPORT: Schema = {
@@ -793,7 +796,15 @@ function object(properties: Record<string, Schema>, required: string[] = []): Ob
   return { type: 'object', properties, required, additionalProperties: false }
 }
 
-const ERROR_CODES: SessionToolErrorCode[] = ['not_found', 'not_allowed', 'busy', 'limit', 'invalid']
+const ERROR_CODES: SessionToolErrorCode[] = [
+  'not_found',
+  'not_allowed',
+  'busy',
+  'limit',
+  'invalid',
+  'unavailable',
+  'failed',
+]
 
 // The message too, since the agents give the model the structured value rather than the text.
 const ERROR = object(
@@ -801,6 +812,9 @@ const ERROR = object(
     code: { type: 'string', enum: ERROR_CODES },
     message: { type: 'string' },
     reason: { type: 'string' },
+    host_id: { type: 'string' },
+    host_name: { type: 'string' },
+    remote_code: { type: 'string' },
     worktree_gone: { type: 'boolean' },
   },
   ['code', 'message'],
@@ -1370,8 +1384,9 @@ export function sessionToolsForRole(params: {
   origin: ToolSessionOrigin | null
   isDerived: boolean
   routineAllowSubsessions?: boolean
+  isBotRoutine?: boolean
 }): Tool[] {
-  const { origin, isDerived, routineAllowSubsessions } = params
+  const { origin, isDerived, routineAllowSubsessions, isBotRoutine } = params
   // Leaf derived sub-sessions only expose self-management tools to prevent nested spawning.
   if (isDerived && origin !== 'bot_work' && origin !== 'bot_main') {
     return SESSION_TOOLS.filter((tool) => CHILD_SESSION_TOOL_NAMES.has(tool.name))
@@ -1382,13 +1397,15 @@ export function sessionToolsForRole(params: {
       (tool) => tool.name !== 'start_session' && !BOT_MAIN_ONLY_TOOLS.has(tool.name),
     )
   }
+  const botRoutineDispatch =
+    origin === 'routine' && routineAllowSubsessions === true && isBotRoutine === true
   // 来源未知时（如共享目录授权或 Marketplace 页面）保留完整声明。
-  if (origin !== null && origin !== 'bot_main' && origin !== 'bot_work') {
+  if (origin !== null && origin !== 'bot_main' && origin !== 'bot_work' && !botRoutineDispatch) {
     return SESSION_TOOLS.filter((tool) => !BOT_MAIN_ONLY_TOOLS.has(tool.name)).map((tool) =>
       tool.name === 'start_session' ? START_OUTSIDE_BOTS : tool,
     )
   }
-  if (origin === 'bot_work') {
+  if (origin === 'bot_work' || botRoutineDispatch) {
     return SESSION_TOOLS.filter((tool) => !BOT_MAIN_ONLY_TOOLS.has(tool.name))
   }
   return SESSION_TOOLS
@@ -1839,37 +1856,98 @@ function basenameOf(filePath: string): string {
 
 function mapHostError(
   error: unknown,
-  context?: { worktreeGone?: boolean; sessionError?: string | null },
+  context?: {
+    worktreeGone?: boolean
+    sessionError?: string | null
+    host?: { hostId: string | null; name: string }
+  },
 ): never {
   if (error instanceof SessionToolError) throw error
-  if (error instanceof HostError) {
+  if (error instanceof HostError || isPortError(error)) {
     const data =
-      error.data !== null && typeof error.data === 'object'
+      error.data !== null && typeof error.data === 'object' && !Array.isArray(error.data)
         ? (error.data as Record<string, unknown>)
         : null
     const worktreeGone = data?.worktreeGone === true || context?.worktreeGone === true
     const dataError =
-      typeof data?.error === 'string' && data.error.trim() !== '' ? data.error : null
+      typeof data?.error === 'string' && data.error.trim() !== '' ? data.error.trim() : null
+    const dataReason =
+      typeof data?.reason === 'string' && data.reason.trim() !== '' ? data.reason.trim() : null
     const fallbackError =
       context?.sessionError && context.sessionError.trim() !== ''
         ? context.sessionError.trim()
         : null
-    const extraError = dataError ?? fallbackError
+    const hostId =
+      (context?.host?.hostId && context.host.hostId.trim() !== '' ? context.host.hostId : null) ??
+      (typeof data?.hostId === 'string' && data.hostId.trim() !== '' ? data.hostId : null)
+    const hostName =
+      (context?.host?.name && context.host.name.trim() !== '' ? context.host.name : null) ??
+      (typeof data?.hostName === 'string' && data.hostName.trim() !== '' ? data.hostName : null)
+    const remoteCode =
+      typeof data?.remoteCode === 'string' && data.remoteCode.trim() !== ''
+        ? data.remoteCode
+        : hostId !== null
+          ? error.code
+          : null
+    const rawMessage = formatPortErrorMessage(error)
+    const baseMessage =
+      rawMessage.trim() === '' || rawMessage === '[object Object]'
+        ? (dataError ??
+          dataReason ??
+          fallbackError ??
+          (remoteCode ? `Remote request failed (${remoteCode}).` : 'Host request failed.'))
+        : rawMessage
+    const extraError = dataError ?? dataReason ?? fallbackError
+    const combinedMessage =
+      extraError && !baseMessage.includes(extraError)
+        ? `${baseMessage}: ${extraError}`
+        : baseMessage
+    const mentionsHost =
+      (hostName !== null && combinedMessage.toLowerCase().includes(hostName.toLowerCase())) ||
+      (hostId !== null && combinedMessage.toLowerCase().includes(hostId.toLowerCase()))
+    const hostLabel =
+      hostName && hostId && hostName !== hostId
+        ? `"${hostName}" (${hostId})`
+        : hostName || hostId
+          ? `"${hostName ?? hostId}"`
+          : null
     const message =
-      extraError && !error.message.includes(extraError)
-        ? `${error.message}: ${extraError}`
-        : error.message
+      hostLabel !== null && !mentionsHost
+        ? `Remote host ${hostLabel}: ${combinedMessage}`
+        : combinedMessage
+    const reason = extraError ?? (hostId !== null ? baseMessage : null)
     const details: Record<string, unknown> = {
-      ...(extraError ? { reason: extraError } : {}),
+      ...(reason ? { reason } : {}),
+      ...(hostId ? { host_id: hostId } : {}),
+      ...(hostName ? { host_name: hostName } : {}),
+      ...(remoteCode ? { remote_code: remoteCode } : {}),
       ...(worktreeGone ? { worktree_gone: true } : {}),
     }
     const extra = Object.keys(details).length > 0 ? details : undefined
     if (error.code === 'not_found') throw new SessionToolError('not_found', message, extra)
-    if (error.code === 'invalid_params') throw new SessionToolError('invalid', message, extra)
+    if (error.code === 'invalid_params' || error.code === 'git_error') {
+      throw new SessionToolError('invalid', message, extra)
+    }
     if (error.code === 'conflict' || error.code === 'busy') {
       throw new SessionToolError('busy', message, extra)
     }
-    throw new SessionToolError('not_allowed', message, extra)
+    if (
+      error.code === 'restricted' ||
+      error.code === 'forbidden' ||
+      error.code === 'terminal_not_allowed'
+    ) {
+      throw new SessionToolError('not_allowed', message, extra)
+    }
+    if (
+      error.code === 'unavailable' ||
+      error.code === 'host_offline' ||
+      error.code === 'host_restarted' ||
+      error.code === 'agent_unavailable' ||
+      error.code === 'timeout'
+    ) {
+      throw new SessionToolError('unavailable', message, extra)
+    }
+    throw new SessionToolError('failed', message, extra)
   }
   throw error
 }
@@ -2595,7 +2673,9 @@ export class SessionTools {
     const callerInfo = this.deps.info(caller.sessionId)
     // A Bot's sessions see only the computers, projects and folders it is granted.
     const botMainId =
-      (callerInfo?.origin === 'bot_main' || callerInfo?.origin === 'bot_work') &&
+      (callerInfo?.origin === 'bot_main' ||
+        callerInfo?.origin === 'bot_work' ||
+        callerInfo?.origin === 'routine') &&
       this.deps.botIdOfSession &&
       this.deps.botTargets
         ? this.deps.botIdOfSession(caller.sessionId)
@@ -3179,7 +3259,9 @@ export class SessionTools {
       (projectFilter === undefined && caller.external !== undefined && caller.project === '') ||
       (projectFilter === undefined &&
         !caller.external &&
-        this.deps.info(caller.sessionId)?.origin === 'bot_main')
+        (this.deps.info(caller.sessionId)?.origin === 'bot_main' ||
+          (this.deps.info(caller.sessionId)?.origin === 'routine' &&
+            this.deps.botFolderWork?.(caller.sessionId) === true)))
     ) {
       source = this.deps.listAll ? this.deps.listAll() : this.deps.list(caller.project)
       showProject = true
@@ -3547,7 +3629,7 @@ export class SessionTools {
           ok: false,
           id: session.id,
           title,
-          reason: error instanceof Error ? error.message : String(error),
+          reason: formatPortErrorMessage(error),
         }
       }
     }
@@ -3629,7 +3711,7 @@ export class SessionTools {
           skipped.push({
             id: check.session.id,
             title: titleOf(check.session),
-            reason: error instanceof Error ? error.message : String(error),
+            reason: formatPortErrorMessage(error),
           })
         }
         continue
@@ -3688,7 +3770,7 @@ export class SessionTools {
       } catch (error) {
         skipped.push({
           id: targetId,
-          reason: error instanceof Error ? error.message : String(error),
+          reason: formatPortErrorMessage(error),
         })
       }
     }
@@ -3791,7 +3873,7 @@ export class SessionTools {
           skipped.push({
             id: session.id,
             title,
-            reason: error instanceof Error ? error.message : String(error),
+            reason: formatPortErrorMessage(error),
           })
         }
       }
@@ -3822,7 +3904,7 @@ export class SessionTools {
           skipped.push({
             id: check.session.id,
             title: titleOf(check.session),
-            reason: error instanceof Error ? error.message : String(error),
+            reason: formatPortErrorMessage(error),
           })
         }
       }
@@ -4231,8 +4313,10 @@ export class SessionTools {
       callerInfo?.origin === 'bot_main' && this.deps.botDispatch && this.deps.botIdOfSession
         ? this.deps.botIdOfSession(caller.sessionId)
         : null
+    const isBotRoutineFolder =
+      callerInfo?.origin === 'routine' && callerInfo.routineAllowSubsessions === true
     const botFolderId =
-      callerInfo?.origin === 'bot_work' &&
+      (callerInfo?.origin === 'bot_work' || isBotRoutineFolder) &&
       this.deps.botDispatch &&
       this.deps.botIdOfSession &&
       this.deps.botFolderWork?.(caller.sessionId) === true
@@ -4243,11 +4327,14 @@ export class SessionTools {
       botMainId === null && botFolderId === null,
       caller,
     )
-    // Work in the Bot's own folder goes to a project through the same path as the main chat.
+    // Work in the Bot's own folder goes to a project through the same path as the main chat;
+    // a Bot workspace Routine always routes through botDispatch so Bot grants and limits apply.
     const hasExplicitProject = typeof projectParam === 'string' && projectParam.trim() !== ''
     const botDispatchId =
       botMainId ??
-      (botFolderId !== null && (remoteHost !== null || hasExplicitProject) ? botFolderId : null)
+      (botFolderId !== null && (isBotRoutineFolder || remoteHost !== null || hasExplicitProject)
+        ? botFolderId
+        : null)
 
     if (repositories && explicitWorktreeFalse) {
       throw new SessionToolError('invalid', 'repositories cannot be combined with worktree: false.')
@@ -4288,8 +4375,12 @@ export class SessionTools {
     const effectiveWorktree = useWorktree || repositories !== undefined
 
     // A started session may not start another, which rules out loops across hosts; a Bot work
-    // session may start only a local sub-session in its own project.
-    if (callerInfo?.origin === 'bot_work') {
+    // session (or Bot-bound Routine in a project) may start only a local sub-session in that project.
+    const isProjectBotRoutine =
+      callerInfo?.origin === 'routine' &&
+      this.deps.botIdOfSession?.(caller.sessionId) !== null &&
+      this.deps.botIdOfSession?.(caller.sessionId) !== undefined
+    if (callerInfo?.origin === 'bot_work' || isProjectBotRoutine) {
       if (remoteHost !== null || projectParam !== undefined) {
         throw new SessionToolError(
           'not_allowed',
@@ -4909,14 +5000,14 @@ export class SessionTools {
     try {
       resolvedProject = dispatcher.resolveProject(remoteHost, params.projectParam, null)
     } catch (error) {
-      mapHostError(error)
+      mapHostError(error, { host: remoteHost })
     }
 
     let catalog: Awaited<ReturnType<SessionDispatcher['listRemoteAgents']>>
     try {
       catalog = await dispatcher.listRemoteAgents(remoteHost.hostId!, params.askedAgent)
     } catch (error) {
-      mapHostError(error)
+      mapHostError(error, { host: remoteHost })
     }
     const usable = catalog.agents.filter((a) => a.status !== 'not_installed')
     let chosenAgent: RemoteAgentCatalogEntry | undefined
@@ -5077,7 +5168,7 @@ export class SessionTools {
       created = started.summary
       params.onStarted?.()
     } catch (error) {
-      mapHostError(error)
+      mapHostError(error, { host: remoteHost })
     }
 
     const session = summaryToToolSession(created, true, ownerId)
@@ -5300,6 +5391,7 @@ export class SessionTools {
         'send messages to',
       )
       let bot: FromBot | undefined
+      let ownWorkBot: FromBot | undefined
       let remoteBotSession: ToolSession | null = null
       let remoteWantedLevel: BotGrantLevel = 'read'
       let remoteOrigin: ToolSessionOrigin | undefined
@@ -5324,7 +5416,14 @@ export class SessionTools {
           'send',
           remoteWantedLevel,
         )
-        if (level !== null) bot = this.fromBot(botId, level)
+        if (level !== null) {
+          bot = this.fromBot(botId, level)
+        } else if (session.origin === 'bot_work' && session.botId === botId) {
+          ownWorkBot = this.fromBot(
+            botId,
+            this.botLevelFor(caller, session, remoteHost) ?? 'commands',
+          )
+        }
       }
       const allowBotNow = Boolean(bot && ownerDirect && bot.level !== 'read')
       // 鉴权通过后、实际跨主机投递前，若目标可能是本机 Bot 派发的远端工作会话，显式重新武装任务状态。
@@ -5335,6 +5434,7 @@ export class SessionTools {
         const reportFlag =
           this.deps.botReportsWorkTo?.(remoteHost.hostId, sid, ownerId) === true ? false : reported
         const useNow = activeBot ? urgent && ownerDirect && activeBot.level !== 'read' : urgent
+        const attributedBot = activeBot ?? ownWorkBot
         try {
           return await this.deps.dispatcher!.sendRemoteFromTool({
             originSessionId: ownerId,
@@ -5343,7 +5443,8 @@ export class SessionTools {
             text: value,
             now: useNow,
             report: reportFlag,
-            ...(activeBot ? { bot: activeBot } : {}),
+            ...(attributedBot ? { bot: attributedBot } : {}),
+            ...(!activeBot && ownWorkBot ? { ownBotWork: true } : {}),
           })
         } catch (error) {
           await rearmed?.rollback().catch(() => {})
@@ -5534,6 +5635,10 @@ export class SessionTools {
       this.deps.botReportsWorkTo?.(null, session.id, ownerId) === true
         ? false
         : reported
+    const ownWorkBot =
+      botId && session.origin === 'bot_work' && session.botId === botId
+        ? this.fromBot(botId, this.botLevelFor(caller, session, null) ?? 'commands')
+        : undefined
     let delivery: ToolDelivery
     try {
       delivery = await this.deps.send(
@@ -5543,6 +5648,7 @@ export class SessionTools {
           sessionId: ownerId,
           title: caller.external ? caller.external.label : this.deps.name(caller.sessionId),
           ...(localReportFlag ? {} : { report: false }),
+          ...(ownWorkBot ? { bot: ownWorkBot } : {}),
         },
         urgent,
       )

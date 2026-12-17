@@ -1,5 +1,5 @@
 import type { HostEvent } from '@shared/agent-host'
-import type { AgentId } from '@shared/agents'
+import { hasValidAgentId, type AgentId } from '@shared/agents'
 import { botChats } from '@shared/bots'
 import { FrontSessionsTracker } from '@shared/front-sessions'
 import { hostDisplayName, type HostStatus } from '@shared/remote/hosts'
@@ -188,6 +188,7 @@ import {
 } from '@renderer/stores/session-browser-tabs'
 import { forgetViewers, receiveViewers } from '@renderer/stores/viewers'
 import { initUpdates } from '@renderer/stores/updates'
+import { initBrowserExtensionUpdates } from '@renderer/stores/browser-extension-updates'
 import { initDebug } from '@renderer/stores/debug'
 import {
   followUsageHosts,
@@ -333,6 +334,7 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
       receiveAutoFixWatch(hostId, event.watch)
       return
     case 'agent.status':
+      if (!hasValidAgentId(event.status)) return
       if (hostId === null) useAgentsStore.getState().setOne(event.status)
       else {
         hostAgentChanged(hostId, event.status)
@@ -948,6 +950,7 @@ export function bootstrap(): Promise<unknown> {
     followRemoteHosts(knowsRemoteHost)
     followBotHosts(knowsRemoteHost)
     initFleetUpdates()
+    initBrowserExtensionUpdates()
     void loadHosts()
     initHostSessions({
       event: (hostId, event) => onHostEvent(event, hostId),
@@ -993,6 +996,7 @@ export function bootstrap(): Promise<unknown> {
         rewatchAll((sessionId) => sessionHost(sessionId) === hostId)
         showFront(true)
         rewatchGit(hostId)
+        rewatchFiles(hostId)
       },
     })
     useHostsStore.subscribe((state, previous) => {

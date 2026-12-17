@@ -28,6 +28,8 @@ import type { MemoryEntry } from '@shared/memory'
 import { BUILTIN_MEMORY_BACKEND_ID } from '@shared/plugin-memory'
 import { emitAppEvent } from '@renderer/app/events'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { Badge } from '@renderer/components/ui/badge'
+import { Button } from '@renderer/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
 import { toast } from '@renderer/components/ui/toast'
 import {
@@ -153,7 +155,7 @@ function ColumnSearch({
   badge?: string
 }) {
   return (
-    <label className="kbp-search-box">
+    <label className="kbp-search kbp-search--panel">
       <Glyph icon={Search01Icon} size={14} />
       <input
         type="search"
@@ -165,7 +167,7 @@ function ColumnSearch({
       {value && (
         <button
           type="button"
-          className="kbp-search-box__clear"
+          className="kbp-search__clear"
           aria-label={clearLabel}
           onClick={() => onChange('')}
         >
@@ -173,9 +175,9 @@ function ColumnSearch({
         </button>
       )}
       {badge && (
-        <span className="kbp-search-box__badge" aria-hidden>
+        <Badge variant="neutral" className="h-4.5 px-1.5" aria-hidden>
           {badge}
-        </span>
+        </Badge>
       )}
     </label>
   )
@@ -232,7 +234,7 @@ export function BotMemorySection({
 
   useEffect(() => {
     if (isExternal && !isReady) return
-    void refreshBotMemory(bot.id).catch(() => {
+    void refreshBotMemory(bot.id, { home }).catch(() => {
       if (useBotMemoryStore.getState().entries[bot.id] === undefined) {
         useBotMemoryStore.setState((s) => ({
           entries: { ...s.entries, [bot.id]: [] as MemoryEntry[] },
@@ -372,7 +374,7 @@ export function BotMemorySection({
   }
 
   const reload = async () => {
-    await refreshBotMemory(bot.id).catch(() => entries ?? [])
+    await refreshBotMemory(bot.id, { home, force: true }).catch(() => entries ?? [])
     await useBotsStore
       .getState()
       .load(home)
@@ -434,16 +436,15 @@ export function BotMemorySection({
     <>
       {isExternal && (
         <div className="kbp-mem-source">
-          <button
-            type="button"
-            className="kbp-mem-source__pill"
-            title={providerName}
-            onClick={openSourceTarget}
+          <Badge
+            variant="outline"
+            className="max-w-full min-w-0 cursor-pointer gap-1.25 font-medium text-secondary hover:border-strong hover:bg-hover hover:text-primary"
+            render={<button type="button" title={providerName} onClick={openSourceTarget} />}
           >
             <span className="ks-dot" data-tone={backendDotTone(botStatus.state)} aria-hidden />
             <span className="truncate">{providerName}</span>
             <Glyph icon={ArrowUpRight01Icon} size={11} />
-          </button>
+          </Badge>
           <button
             type="button"
             className="kbp-mem-source__link"
@@ -467,10 +468,9 @@ export function BotMemorySection({
             <span className="kbp-empty-card__detail">{botStatus.error}</span>
           )}
           <div className="kbp-empty-card__acts">
-            <button
+            <Button
               type="button"
-              className="kbp-btn"
-              data-variant="primary"
+              size="sm"
               onClick={() =>
                 botStatus.state === 'missing'
                   ? openMemoryPluginsInMarketplace(home)
@@ -482,16 +482,16 @@ export function BotMemorySection({
               {botStatus.state === 'missing'
                 ? t('settings:memory.providers.browsePlugins')
                 : t('settings:memory.degraded.openPluginSettings')}
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
-              className="kbp-btn"
-              data-variant="ghost"
+              variant="ghost"
+              size="sm"
               disabled={resetting}
               onClick={() => void switchBotLayerToBuiltin()}
             >
               {t('settings:memory.degraded.switchToBuiltin')}
-            </button>
+            </Button>
           </div>
         </div>
       ) : (
@@ -530,24 +530,23 @@ export function BotMemorySection({
                       </span>
                       <span className="kbp-it__d">{desc}</span>
                       <div className="kbp-ask__acts">
-                        <button
+                        <Button
                           type="button"
-                          className="kbp-btn"
-                          data-variant="primary"
+                          size="xs"
                           disabled={busy === proposal.entryId || !canWrite}
                           onClick={() => void decide(proposal, 'remember')}
                         >
                           {t('memory.remember')}
-                        </button>
-                        <button
+                        </Button>
+                        <Button
                           type="button"
-                          className="kbp-btn"
-                          data-variant="ghost"
+                          variant="ghost"
+                          size="xs"
                           disabled={busy === proposal.entryId}
                           onClick={() => void decide(proposal, 'skip')}
                         >
                           {t('memory.skip')}
-                        </button>
+                        </Button>
                       </div>
                     </div>
                   </div>
@@ -562,15 +561,10 @@ export function BotMemorySection({
               <b>{t('memory.emptyTitle')}</b>
               <span>{t('memory.empty')}</span>
               {canWrite && (
-                <button
-                  type="button"
-                  className="kbp-btn mt-2"
-                  data-variant="primary"
-                  onClick={openCreateDoc}
-                >
-                  <Glyph icon={Add01Icon} size={13} />
+                <Button type="button" size="sm" className="mt-2" onClick={openCreateDoc}>
+                  <Glyph icon={Add01Icon} size={14} data-icon="inline-start" />
                   {t('memory.addFirst')}
-                </button>
+                </Button>
               )}
             </div>
           ) : loaded ? (
@@ -601,14 +595,9 @@ export function BotMemorySection({
               {!searching && !activeSearchResult?.error && shown.length === 0 && trimmedQuery && (
                 <div className="kbp-none-v">
                   <p>{t('memory.noMatchQuery', { query: trimmedQuery })}</p>
-                  <button
-                    type="button"
-                    className="kbp-btn"
-                    data-variant="ghost"
-                    onClick={() => setQuery('')}
-                  >
+                  <Button type="button" variant="ghost" size="sm" onClick={() => setQuery('')}>
                     {t('memory.clearSearch')}
-                  </button>
+                  </Button>
                 </div>
               )}
 

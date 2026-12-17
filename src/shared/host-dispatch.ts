@@ -11,6 +11,7 @@ import type {
   RemoteComputerControlAction,
 } from './computer-use'
 import type { Platform } from './platform'
+import type { PortErrorCode } from './port-rpc'
 import type { WorkflowPermissionMode } from './permission-modes'
 import type { FromSession, SessionStatus, UserContent } from './thread'
 
@@ -210,6 +211,8 @@ export type HostBridgeCall =
       text: string
       from?: FromSession
       now?: boolean
+      /** True when attributing a Bot's follow-up to its own `bot_work` session via `sessions.toolSend`. */
+      ownBotWork?: boolean
     }
   | { kind: 'stop_session'; hostId: string; sessionId: string; cascade: boolean }
   | { kind: 'archive_session'; hostId: string; sessionId: string; byAgent?: string }
@@ -254,7 +257,15 @@ export type HostBridgeCall =
 /** The answer to a cross-host bridge call. */
 export type HostBridgeAnswer =
   | { ok: true; data: unknown }
-  | { ok: false; code: 'offline' | 'not_found' | 'conflict' | 'failed'; message: string }
+  | {
+      ok: false
+      code: 'offline' | 'not_found' | 'conflict' | 'invalid' | 'failed'
+      message: string
+      /** Original remote RPC / PortError code when the failure came from a peer host. */
+      remoteCode?: PortErrorCode
+      /** Optional structured error metadata forwarded from the remote RPC error. */
+      data?: unknown
+    }
 
 /** Remote host lifecycle and session events pushed to the agent host. */
 export type HostBridgeEvent =
