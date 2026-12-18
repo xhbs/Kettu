@@ -4538,6 +4538,10 @@ describe('fast mode', () => {
 
     const switched = await connection.setConfigOption(opened.sessionId, 'model', 'gpt-5.6-luna')
     expect(switched.find((o) => o.id === 'fast-mode')).toBeUndefined()
+    expect(server.sent('thread/settings/update').at(-1)).toMatchObject({
+      threadId: opened.sessionId,
+      model: 'gpt-5.6-luna',
+    })
 
     const first = connection.prompt(opened.sessionId, [{ type: 'text', text: 'on luna' }])
     await until(() => server.sent('turn/start').length === 1)
@@ -4550,6 +4554,10 @@ describe('fast mode', () => {
 
     const back = await connection.setConfigOption(opened.sessionId, 'model', 'gpt-6.1-sol')
     expect(back.find((o) => o.id === 'fast-mode')?.value).toBe(true)
+    expect(server.sent('thread/settings/update').at(-1)).toMatchObject({
+      threadId: opened.sessionId,
+      model: 'gpt-6.1-sol',
+    })
 
     const second = connection.prompt(opened.sessionId, [{ type: 'text', text: 'on sol' }])
     await until(() => server.sent('turn/start').length === 2)

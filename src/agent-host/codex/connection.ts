@@ -3782,8 +3782,8 @@ export class CodexConnection implements AgentConnection {
       if (record.skills !== null) this.emitCommands(record, models)
       else if (record.skillsSeq === 0) void this.publishCommands(sessionId)
     }
-    if (optionId === MODE_ID) {
-      // 同步新权限模式给 Codex app-server 及已存在的原生子代理线程；若当前正卡在审批回调上，
+    if (optionId === MODE_ID || record.settings.model !== previousModel) {
+      // 同步新的线程模型和权限设置给 Codex app-server 及已存在的原生子代理线程；若当前正卡在审批回调上，
       // 异步发送以避免 app-server 等待审批回复而与 setConfigOption 互相阻塞。
       const syncing = this.syncModeSettings(record)
       if (this.hasOpenApprovals(record.id)) {
