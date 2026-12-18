@@ -2310,6 +2310,44 @@ describe('multi-computer sidebar pin placement', () => {
   })
 })
 
+describe('sidebar project sort preference', () => {
+  it('defaults to manual and keeps a stored choice on load', async () => {
+    expect((await SettingsStore.load(dir)).get().appearance.projectSort).toBe('manual')
+    await save({ version: 1, appearance: { projectSort: 'activity' } })
+    expect((await SettingsStore.load(dir)).get().appearance.projectSort).toBe('activity')
+    await save({ version: 1, appearance: { projectSort: 'manual' } })
+    expect((await SettingsStore.load(dir)).get().appearance.projectSort).toBe('manual')
+    for (const bad of ['recent', true, null, {}]) {
+      await save({ version: 1, appearance: { projectSort: bad } })
+      expect((await SettingsStore.load(dir)).get().appearance.projectSort).toBe('manual')
+    }
+  })
+
+  it('validates, merges, persists and keeps the setting on the client', async () => {
+    const patch = validateSettingsPatch({ appearance: { projectSort: 'activity' } })
+    expect(patch).toEqual({ appearance: { projectSort: 'activity' } })
+    const next = mergeSettings(DEFAULT_SETTINGS, patch)
+    expect(next.appearance.projectSort).toBe('activity')
+    expect(splitSettingsPatch(patch)).toEqual({ host: null, client: patch })
+    expect(withHostSettings(next, hostSettingsPart(DEFAULT_SETTINGS)).appearance.projectSort).toBe(
+      'activity',
+    )
+
+    const store = await SettingsStore.load(dir)
+    store.update(patch)
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().appearance.projectSort).toBe('activity')
+
+    store.update(validateSettingsPatch({ appearance: { projectSort: 'manual' } }))
+    await store.flush()
+    expect((await SettingsStore.load(dir)).get().appearance.projectSort).toBe('manual')
+
+    for (const bad of ['recent', 1, null, []]) {
+      expect(() => validateSettingsPatch({ appearance: { projectSort: bad } })).toThrow()
+    }
+  })
+})
+
 describe('window always on top', () => {
   it('defaults to false and keeps a stored boolean on load', async () => {
     expect((await SettingsStore.load(dir)).get().appearance.alwaysOnTop).toBe(false)
@@ -5381,6 +5419,33 @@ describe('notifications.botWork setting (#5503)', () => {
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+
+  it('scopes bots settings and autoArchiveFinishedBotWork to the remote host (#6429)', () => {
+    const patch = {
+      bots: { maxConcurrent: 4, allowAgentHandoff: false },
+      general: { autoArchiveFinishedBotWork: true },
+    }
+    expect(splitSettingsPatch(patch)).toEqual({ host: patch, client: null })
+
+    const remote = mergeSettings(DEFAULT_SETTINGS, patch)
+    const part = hostSettingsPart(remote)
+    expect(part.bots).toEqual({ maxConcurrent: 4, allowAgentHandoff: false })
+    expect(part.general.autoArchiveFinishedBotWork).toBe(true)
+
+    const merged = withHostSettings(DEFAULT_SETTINGS, part)
+    expect(merged.bots).toEqual({ maxConcurrent: 4, allowAgentHandoff: false })
+    expect(merged.general.autoArchiveFinishedBotWork).toBe(true)
+
+    // Older hosts omitting part.bots or autoArchiveFinishedBotWork fall back to defaults instead of leaking local settings.
+    const olderPart = hostSettingsPart(DEFAULT_SETTINGS)
+    delete olderPart.bots
+    delete olderPart.general.autoArchiveFinishedBotWork
+    const fromOlder = withHostSettings(remote, olderPart)
+    expect(fromOlder.bots).toEqual(DEFAULT_SETTINGS.bots)
+    expect(fromOlder.general.autoArchiveFinishedBotWork).toBe(
+      DEFAULT_SETTINGS.general.autoArchiveFinishedBotWork,
+    )
   })
 })
 

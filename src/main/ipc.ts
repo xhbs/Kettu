@@ -231,6 +231,7 @@ export interface IpcDeps {
   genUiFrames: GenUiFrames
   browserViews: BrowserViews
   externalBrowser: ExternalBrowserManager
+  onLocalBrowserBound?(sessionId: string): void
   browserExtensionUpdater: BrowserExtensionUpdater
   siteIcons: SiteIcons
   mediaGrants: MediaGrants
@@ -910,6 +911,7 @@ export function registerIpcHandlers({
   genUiFrames,
   browserViews,
   externalBrowser,
+  onLocalBrowserBound,
   browserExtensionUpdater,
   siteIcons,
   mediaGrants,
@@ -1310,6 +1312,7 @@ export function registerIpcHandlers({
   const editors = new Editors({ file: join(app.getPath('userData'), 'editors.json') })
   handle('editors:list', 0, () => editors.list())
   handle('editors:open', 2, (_, editorId, target) => editors.open(editorId, target))
+  handle('editors:open-default', 1, ({ window }, target) => editors.openDefault(window, target))
   handle('editors:choose', 1, ({ window }, target) => editors.choose(window, target))
 
   handle('media:copy-image', 1, (_, source) => copyImage(source, mediaGrants, hostMedia))
@@ -1366,6 +1369,7 @@ export function registerIpcHandlers({
   })
   handle('update:beta-vote', 1, (_, input) => betaVerification.vote(input))
   handle('update:dismiss-beta-prompt', 0, () => betaVerification.dismissPrompt())
+  handle('update:snooze-beta-prompt', 0, () => betaVerification.snoozePrompt())
 
   handle('agent-host:restart', 0, () => {
     agentHost.restart()
@@ -1965,9 +1969,12 @@ export function registerIpcHandlers({
     if (browserViews.paneControl(page)) browserViews.navigate(page, address)
   })
   // Opening a link from the thread selects a matching tab or opens a tab without disturbing the agent's.
-  handle('browser:open-link', 2, (_, id, url) =>
-    openSessionBrowserLink(id, url, { browserViews, externalBrowser }),
-  )
+  handle('browser:open-link', 2, async (_, id, url) => {
+    const page = sessionId(id)
+    const outcome = await openSessionBrowserLink(page, url, { browserViews, externalBrowser })
+    if (outcome === 'external' || outcome === 'builtin') onLocalBrowserBound?.(page)
+    return outcome
+  })
   handle('browser:back', 1, (_, id) => {
     if (browserViews.paneControl(sessionId(id))) browserViews.back(sessionId(id))
   })
@@ -2016,6 +2023,8 @@ export function registerIpcHandlers({
   )
   handle('browser:freeze', 1, (_, id) => browserViews.freeze(sessionId(id)))
   handle('browser:thaw', 1, (_, id) => browserViews.thaw(sessionId(id)))
+  handle('browser:freeze-devtools', 1, (_, id) => browserViews.freezeDevTools(sessionId(id)))
+  handle('browser:thaw-devtools', 1, (_, id) => browserViews.thawDevTools(sessionId(id)))
   handle('browser:capture', 1, (_, id) => browserViews.capture(sessionId(id)))
   handle('browser:take-over', 1, (_, id) =>
     browserViews.controlRequest(sessionId(id), { type: 'take-over' }),
@@ -2036,6 +2045,7 @@ export function registerIpcHandlers({
     const resolvedProject = projectPath === null ? null : projectPathArg(projectPath)
     const movedBuiltIn = browserViews.transferSession(source, target, resolvedProject)
     const movedExternal = externalBrowser.transferSession(source, target)
+    if (movedBuiltIn || movedExternal) onLocalBrowserBound?.(target)
     return movedBuiltIn || movedExternal
   })
   handle('browser:answer-ask', 2, (_, id, outcome) => {
@@ -2091,6 +2101,7 @@ export function registerIpcHandlers({
     if (state.engine === 'builtin') {
       browserViews.reattachVisibleWindow(page)
     }
+    onLocalBrowserBound?.(page)
     return state
   })
   handle('browser:set-session-extension-instance', 2, (_, id, instanceId) => {
@@ -2098,15 +2109,21 @@ export function registerIpcHandlers({
     if (browserViews.isReadOnly(page)) {
       throw new Error('Isolated Bot sessions must use Kettu built-in browser')
     }
-    return externalBrowser.setSessionExtensionInstance(page, externalInstanceId(instanceId))
+    const state = externalBrowser.setSessionExtensionInstance(page, externalInstanceId(instanceId))
+    onLocalBrowserBound?.(page)
+    return state
   })
   handle('browser:external-chrome-tabs', 1, (_, id) =>
     externalBrowser.listUserChromeTabs(sessionId(id)),
   )
-  handle('browser:external-share-tab', 2, (_, id, targetId) => {
+  handle('browser:external-share-tab', 2, async (_, id, targetId) => {
     const page = sessionId(id)
     if (browserViews.isReadOnly(page)) return externalBrowser.sessionState(page)
-    return externalBrowser.shareTab(page, externalTargetId(targetId), { makeActive: true })
+    const state = await externalBrowser.shareTab(page, externalTargetId(targetId), {
+      makeActive: true,
+    })
+    onLocalBrowserBound?.(page)
+    return state
   })
   handle('browser:external-revoke-tab', 2, (_, id, targetId) => {
     const page = sessionId(id)

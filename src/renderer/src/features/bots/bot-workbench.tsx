@@ -199,6 +199,7 @@ import {
   trackTerminalOpen,
 } from '@renderer/stores/terminals'
 import { useWebHostStore } from '@renderer/stores/web-host'
+import { guardMainNavigation } from '@renderer/stores/unsaved-guard'
 import {
   botPanel,
   closeBotManage,
@@ -979,10 +980,12 @@ export function BotTopBar({
   const newChat = useNewChat(bot.id)
 
   const toggleSettings = () => {
-    closeBotMemoryDoc()
-    setBotRecord(bot.id, false)
-    if (settingsShown) closeBotManage()
-    else openBotManage(bot.id, 'brain')
+    guardMainNavigation(() => {
+      closeBotMemoryDoc()
+      setBotRecord(bot.id, false)
+      if (settingsShown) closeBotManage()
+      else openBotManage(bot.id, 'brain')
+    })
   }
 
   const inChat = !settingsShown && !memoryDocShown && !recordShown
@@ -1204,13 +1207,15 @@ function useNewChat(botId: string): { busy: boolean; open: () => void } {
   const [busy, setBusy] = useState(false)
   const open = () => {
     if (busy) return
-    setBusy(true)
-    closeBotManage()
-    closeBotMemoryDoc()
-    setBotRecord(botId, false)
-    newChat(botId)
-      .catch((error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' }))
-      .finally(() => setBusy(false))
+    guardMainNavigation(() => {
+      setBusy(true)
+      closeBotManage()
+      closeBotMemoryDoc()
+      setBotRecord(botId, false)
+      newChat(botId)
+        .catch((error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' }))
+        .finally(() => setBusy(false))
+    })
   }
   return { busy, open }
 }

@@ -631,6 +631,18 @@ describe('createValidators', () => {
     rejects(() => posix['plugins.checkUpdates']({ pluginId: 'x' }))
     expect(posix['plugins.resources']({ kind: 'roles' })).toEqual({ kind: 'roles' })
     rejects(() => posix['plugins.resources']({ kind: 'scripts' }))
+    expect(posix['plugins.pendingProjectAdds'](undefined)).toBeUndefined()
+    expect(posix['plugins.answerProjectAdd']({ requestId: 'req_1', allow: true })).toEqual({
+      requestId: 'req_1',
+      allow: true,
+    })
+    expect(posix['plugins.answerProjectAdd']({ requestId: 'req_2', allow: false })).toEqual({
+      requestId: 'req_2',
+      allow: false,
+    })
+    rejects(() => posix['plugins.answerProjectAdd']({ requestId: '', allow: true }))
+    rejects(() => posix['plugins.answerProjectAdd']({ requestId: 'req_1' }))
+    rejects(() => posix['plugins.answerProjectAdd']({ requestId: 'req_1', allow: 'yes' }))
   })
 
   it('checks which plugin view is opened and what an action sends', () => {
@@ -1544,6 +1556,24 @@ describe('createValidators', () => {
     rejects(() => listFolder({ projectPath: '/p', path: 'a\0b' }))
     rejects(() => listFolder({ projectPath: 'p', path: 'dist' }))
     rejects(() => windows['files.listFolder']({ projectPath: 'C:\\p', path: 'C:\\Windows' }))
+
+    const stat = posix['files.stat']
+    expect(stat({ projectPath: '/p', path: 'docs/报告.md', extra: 1 })).toEqual({
+      projectPath: '/p',
+      path: 'docs/报告.md',
+    })
+    rejects(() => stat({ projectPath: '/p' }))
+    rejects(() => stat({ projectPath: '/p', path: '' }))
+    rejects(() => stat({ projectPath: '/p', path: '/etc/passwd' }))
+    rejects(() => stat({ projectPath: '/p', path: 'a\0b' }))
+    rejects(() => stat({ projectPath: 'p', path: 'docs/报告.md' }))
+    rejects(() => windows['files.stat']({ projectPath: 'C:\\p', path: 'C:\\Windows\\a.ini' }))
+    rejects(() => windows['files.stat']({ projectPath: 'C:\\p', path: '\\\\server\\share\\a' }))
+    rejects(() => windows['files.stat']({ projectPath: 'C:\\p', path: '\\Windows\\a.ini' }))
+    expect(windows['files.stat']({ projectPath: 'C:\\p', path: 'docs/报告.md' })).toEqual({
+      projectPath: 'C:\\p',
+      path: 'docs/报告.md',
+    })
 
     const read = posix['files.read']
     expect(read({ projectPath: '/p', path: 'src/a.ts', extra: 1 })).toEqual({
@@ -3079,6 +3109,10 @@ describe('memory requests', () => {
     )
     rejects(() => posix['memory.import']({ sources, global: [7] }))
     rejects(() => posix['memory.setEnabled']({ enabled: 'yes' }))
+    expect(posix['memory.setBotEnabled']({ enabled: true })).toEqual({ enabled: true })
+    expect(posix['memory.setBotEnabled']({ enabled: false })).toEqual({ enabled: false })
+    rejects(() => posix['memory.setBotEnabled']({ enabled: 'yes' }))
+    rejects(() => posix['memory.setBotEnabled']({}))
   })
 })
 
@@ -3868,6 +3902,7 @@ describe('worktree requests', () => {
     rejects(() => posix['workflows.save']({ text: 123 }))
     expect(
       posix['workflows.plan']({
+        planId: 'wfplan-1',
         prompt: 'Plan a 3-step release workflow',
         currentYaml: 'format: 2\nname: Demo\nsteps: []\n',
         history: [{ role: 'user', text: 'Add review' }],
@@ -3877,6 +3912,7 @@ describe('worktree requests', () => {
         agentId: 'codex',
       }),
     ).toEqual({
+      planId: 'wfplan-1',
       prompt: 'Plan a 3-step release workflow',
       currentYaml: 'format: 2\nname: Demo\nsteps: []\n',
       history: [{ role: 'user', text: 'Add review' }],
@@ -3886,9 +3922,12 @@ describe('worktree requests', () => {
       agentId: 'codex',
     })
     rejects(() => posix['workflows.plan']({ prompt: '   ' }))
+    rejects(() => posix['workflows.plan']({ prompt: 'Plan', planId: '   ' }))
     rejects(() =>
       posix['workflows.plan']({ prompt: 'Plan', history: [{ role: 'system', text: 'x' }] }),
     )
+    expect(posix['workflows.cancelPlan']({ planId: 'wfplan-1' })).toEqual({ planId: 'wfplan-1' })
+    rejects(() => posix['workflows.cancelPlan']({ planId: '   ' }))
 
     const started = posix['tasks.start']({
       projectPath: '/repo',
@@ -4433,6 +4472,62 @@ describe('worktree requests', () => {
         projectMode: 'selected_projects',
         projectPaths: ['/tmp/new-repo'],
         registerProject: 'yes',
+      }),
+    )
+    expect(
+      posix['sessions.answerBotTargetAccess']({
+        sessionId: 's1',
+        entryId: 'e:1',
+        decision: 'allow_permanent',
+        projectMode: 'selected_projects',
+        projectPaths: ['/tmp/old-repo'],
+        unregisterProject: true,
+      }),
+    ).toEqual({
+      sessionId: 's1',
+      entryId: 'e:1',
+      decision: 'allow_permanent',
+      projectMode: 'selected_projects',
+      projectPaths: ['/tmp/old-repo'],
+      unregisterProject: true,
+    })
+    rejects(() =>
+      posix['sessions.answerBotTargetAccess']({
+        sessionId: 's1',
+        entryId: 'e:1',
+        decision: 'allow_once',
+        projectMode: 'selected_projects',
+        projectPaths: ['/tmp/old-repo'],
+        unregisterProject: true,
+      }),
+    )
+    rejects(() =>
+      posix['sessions.answerBotTargetAccess']({
+        sessionId: 's1',
+        entryId: 'e:1',
+        decision: 'decline',
+        unregisterProject: true,
+      }),
+    )
+    rejects(() =>
+      posix['sessions.answerBotTargetAccess']({
+        sessionId: 's1',
+        entryId: 'e:1',
+        decision: 'allow_permanent',
+        projectMode: 'selected_projects',
+        projectPaths: ['/tmp/old-repo'],
+        registerProject: true,
+        unregisterProject: true,
+      }),
+    )
+    rejects(() =>
+      posix['sessions.answerBotTargetAccess']({
+        sessionId: 's1',
+        entryId: 'e:1',
+        decision: 'allow_permanent',
+        projectMode: 'selected_projects',
+        projectPaths: ['/tmp/old-repo'],
+        unregisterProject: 'yes',
       }),
     )
     rejects(() =>
@@ -5721,5 +5816,26 @@ describe('static model provider requests', () => {
     rejects(() => del({ slug: '../evil' }))
     rejects(() => del({ slug: '' }))
     rejects(() => del({}))
+  })
+
+  it('validates sessions.pageWindow', () => {
+    const win = posix['sessions.pageWindow']
+    expect(win({ sessionId: 'sess-1', before: 80000, from: 0 })).toEqual({
+      sessionId: 'sess-1',
+      before: 80000,
+      from: 0,
+    })
+    expect(
+      win({ sessionId: 'sess-1', before: 80000, entryId: 'e:1', alignTurn: false, extra: 1 }),
+    ).toEqual({
+      sessionId: 'sess-1',
+      before: 80000,
+      entryId: 'e:1',
+      alignTurn: false,
+    })
+    rejects(() => win({ sessionId: 'sess-1', before: 80000 }))
+    rejects(() => win({ sessionId: 'sess-1', before: -1, from: 0 }))
+    rejects(() => win({ sessionId: 'sess-1', before: 100, from: -1 }))
+    rejects(() => win({ sessionId: 'sess-1', before: 100, from: 0, alignTurn: 'yes' }))
   })
 })

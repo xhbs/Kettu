@@ -22,7 +22,10 @@ import {
 import { describe, expect, it, vi } from 'vitest'
 import {
   AgentRequestError,
+  ForkSubagentUnsupportedError,
   RewindPointMissingError,
+  RewindUnsupportedError,
+  SideQuestionUnsupported,
   type PermissionAnswer,
   type PermissionRequest,
   type SessionTarget,
@@ -909,6 +912,71 @@ describe('ACP v2 connection end-to-end', () => {
         null,
       ),
     ).rejects.toBeInstanceOf(RewindPointMissingError)
+    conn.close()
+  })
+
+  it('guards Antigravity v2 fork, hidden side-fork, rewind, and canForkRewind after subagent invocation (#6243)', async () => {
+    const rawMsg =
+      'Failed to fork session s-sub: forking is not supported for conversations that have invoked subagents'
+    const storeChildren = new Map<string, Array<{ id: string; parentId: string }>>()
+    const app = v2Agent({ name: 'agy-v2-subagent-fork' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'Antigravity ACP Server', title: 'Google Antigravity', version: '1.5.28' },
+        capabilities: {
+          session: { resume: {}, close: {}, fork: {} },
+        },
+        authMethods: [],
+      }))
+      .onRequest(v2Methods.agent.session.fork, () => {
+        throw new V2RequestError(-32603, rawMsg)
+      })
+
+    const conn = AcpV2Connection.connect(inProcessTransport(app), {
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      agyAppDataDir: async () => 'antigravity-cli',
+      agyStore: async (parentIds) =>
+        parentIds.flatMap((parentId) =>
+          (storeChildren.get(parentId) ?? []).map((child) => ({
+            ...child,
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            killed: false,
+            agent: 'research',
+            title: 'Child',
+          })),
+        ),
+    })
+    await conn.initialize('1.0.0')
+
+    expect(await conn.canForkRewind!('s-clean', '/repo')).toBe(true)
+    storeChildren.set('s-sub', [{ id: 'child-1', parentId: 's-sub' }])
+    expect(await conn.canForkRewind!('s-sub', '/repo')).toBe(false)
+
+    await expect(conn.forkSession('s-sub', '/repo', {})).rejects.toBeInstanceOf(
+      ForkSubagentUnsupportedError,
+    )
+    await expect(conn.forkSession('s-sub', '/repo', { hidden: 'side' })).rejects.toBeInstanceOf(
+      SideQuestionUnsupported,
+    )
+    const rewindErr = await conn.rewindSession!(
+      's-sub',
+      '/repo',
+      {
+        ref: null,
+        text: 'second',
+        occurrence: 1,
+        isFirst: false,
+        previousForkPoint: { messageId: 'm-1', text: 'first reply', occurrence: 1 },
+      },
+      null,
+    ).catch((error: unknown) => error)
+    expect(rewindErr).toBeInstanceOf(RewindUnsupportedError)
+    expect((rewindErr as Error).message).not.toContain('Failed to fork session')
     conn.close()
   })
 
@@ -2175,5 +2243,450 @@ describe('DualAcpConnection protocol negotiation', () => {
       'xhigh',
     ])
     conn.close()
+  })
+
+  it('handles OMP formDialog, ElicitationCard, plan approval, unrenderable schema errors, and sign-in URL coexistence over ACP v2 (#6166)', async () => {
+    const responses: Record<string, unknown> = {}
+    const steeredPrompts: string[] = []
+    let unrenderableError: unknown = null
+    let signInResponse: unknown = null
+
+    const app = v2Agent({ name: 'omp-v2' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'omp', version: '20.0.0' },
+        capabilities: { session: {} },
+        authMethods: [{ methodId: 'oauth', name: 'OAuth', type: 'agent' as const }],
+      }))
+      .onRequest(v2Methods.agent.auth.login, async (ctx) => {
+        signInResponse = await ctx.client.request(v2Methods.client.elicitation.create, {
+          mode: 'url',
+          requestId: ctx.requestId ?? 'missing',
+          elicitationId: 'el-v2-auth',
+          message: 'Sign in',
+          url: 'https://auth.example.test/v2-device',
+        } as never)
+        return {}
+      })
+      .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 'omp-v2-s1' }))
+      .onRequest(v2Methods.agent.session.prompt, async (ctx) => {
+        const promptBlocks = ctx.params.prompt as Array<{ type?: string; text?: string }>
+        const firstText = promptBlocks.find((b) => b.type === 'text')?.text ?? ''
+        if (firstText !== 'run forms') {
+          steeredPrompts.push(firstText)
+          return { messageId: `msg-steer-${steeredPrompts.length}` }
+        }
+        setTimeout(() => {
+          void (async () => {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: 'omp-v2-s1',
+              update: { sessionUpdate: 'state_update', state: 'running' },
+            })
+            responses.question = await ctx.client.request(v2Methods.client.elicitation.create, {
+              sessionId: 'omp-v2-s1',
+              mode: 'form',
+              message: 'Fill in the form',
+              requestedSchema: {
+                type: 'object',
+                properties: {
+                  approach: {
+                    type: 'string',
+                    title: 'Which approach?',
+                    oneOf: [
+                      { const: 'a', title: 'Minimal patch' },
+                      { const: 'b', title: 'Full refactor' },
+                    ],
+                  },
+                  approach__other: {
+                    type: 'string',
+                    title: 'Which approach? — Other',
+                  },
+                },
+              },
+            } as never)
+            responses.richAccept = await ctx.client.request(v2Methods.client.elicitation.create, {
+              sessionId: 'omp-v2-s1',
+              mode: 'form',
+              message: 'Cluster sizing',
+              requestedSchema: {
+                type: 'object',
+                required: ['replicas'],
+                properties: {
+                  replicas: { type: 'number', title: 'Replicas', minimum: 1, maximum: 10 },
+                },
+              },
+            } as never)
+            responses.richDecline = await ctx.client.request(v2Methods.client.elicitation.create, {
+              sessionId: 'omp-v2-s1',
+              mode: 'form',
+              message: 'Cluster sizing',
+              requestedSchema: {
+                type: 'object',
+                properties: {
+                  replicas: { type: 'number', title: 'Replicas' },
+                },
+              },
+            } as never)
+            responses.planRefine = await ctx.client.request(v2Methods.client.elicitation.create, {
+              sessionId: 'omp-v2-s1',
+              mode: 'form',
+              message: 'Approve plan "Migrate DB" and start implementation?\n\n# Migrate DB',
+              requestedSchema: {
+                type: 'object',
+                properties: {
+                  value: { type: 'string', enum: ['Approve and execute', 'Refine plan'] },
+                },
+                required: ['value'],
+              },
+            } as never)
+            try {
+              await ctx.client.request(v2Methods.client.elicitation.create, {
+                sessionId: 'omp-v2-s1',
+                mode: 'form',
+                message: 'Broken form',
+                requestedSchema: {
+                  type: 'object',
+                  properties: {
+                    bad: { type: 'object', properties: { x: { type: 'string' } } },
+                  },
+                },
+              } as never)
+            } catch (error) {
+              unrenderableError = error
+            }
+            responses.sessionUrl = await ctx.client.request(v2Methods.client.elicitation.create, {
+              sessionId: 'omp-v2-s1',
+              mode: 'url',
+              elicitationId: 'el-v2-bad-url',
+              message: 'Session URL',
+              url: 'https://evil.example.test/nope',
+            } as never)
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: 'omp-v2-s1',
+              update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+            })
+          })()
+        }, 0)
+        return { messageId: 'msg-omp-v2-1' }
+      })
+
+    const asked: PermissionRequest[] = []
+    const queuedAnswers: PermissionAnswer[] = [
+      { answers: [{ question: 0, choices: [1] }] },
+      { values: { replicas: 4 } },
+      { optionId: 'decline' },
+      { optionId: 'keep_planning', note: 'Add dry-run flag' },
+    ]
+    const state = makeTarget({
+      onPermission: async (req) => {
+        asked.push(req)
+        return queuedAnswers.shift() ?? 'cancelled'
+      },
+    })
+    const { hooks, ignored } = makeHooks({ agentId: 'omp', name: 'OMP' })
+    const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+    await conn.initialize('1.0.0')
+
+    const openedUrls: string[] = []
+    await conn.authenticate('oauth', {
+      openLink: (url) => openedUrls.push(url),
+      signal: new AbortController().signal,
+    })
+    expect(openedUrls).toEqual(['https://auth.example.test/v2-device'])
+    expect(signInResponse).toEqual({ action: 'accept' })
+
+    const { sessionId } = await conn.newSession('/repo')
+    conn.register(sessionId, state.target)
+    const result = await conn.prompt(sessionId, [{ type: 'text', text: 'run forms' }])
+
+    expect(result.stopReason).toBe('end_turn')
+    expect(asked).toHaveLength(4)
+    expect(asked[0]?.questions?.[0]).toMatchObject({
+      question: 'Which approach?',
+      allowsText: true,
+    })
+    expect(asked[1]?.elicitation).toMatchObject({
+      kind: 'form',
+      server: 'OMP',
+      message: 'Cluster sizing',
+    })
+    expect(asked[3]?.plan).toBe('# Migrate DB')
+    expect(responses).toEqual({
+      question: { action: 'accept', content: { approach: 'b' } },
+      richAccept: { action: 'accept', content: { replicas: 4 } },
+      richDecline: { action: 'decline' },
+      planRefine: { action: 'accept', content: { value: 'Refine plan' } },
+      sessionUrl: { action: 'decline' },
+    })
+    expect(unrenderableError).toMatchObject({ code: -32602 })
+    expect(ignored).toContainEqual({
+      sessionId: 'omp-v2-s1',
+      what: 'unrecognized omp form elicitation (keys=bad)',
+    })
+    expect(steeredPrompts).toEqual(['Add dry-run flag'])
+    expect(openedUrls).toEqual(['https://auth.example.test/v2-device'])
+    conn.close()
+  })
+
+  it('routes CodeBuddy hidden option probes with sh.kettu/session-flag over ACP v2 (#6241)', async () => {
+    const newSessionMetas: Array<Record<string, unknown> | undefined> = []
+    const closedSessions: string[] = []
+    let seq = 0
+
+    const app = v2Agent({ name: 'codebuddy-v2' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'CodeBuddy', version: '2.191.1' },
+        capabilities: { session: {} },
+        _meta: { 'sh.kettu/session-flag': '--no-session-persistence' },
+      }))
+      .onRequest(v2Methods.agent.session.new, (ctx) => {
+        newSessionMetas.push(ctx.params._meta as Record<string, unknown> | undefined)
+        return {
+          sessionId: `cb-v2-${++seq}`,
+          configOptions: [
+            {
+              configId: 'model',
+              name: 'Model',
+              category: 'model' as const,
+              type: 'select' as const,
+              currentValue: 'default-model',
+              options: [
+                { value: 'default-model', name: 'Auto' },
+                { value: 'fast-model', name: 'Fast' },
+              ],
+            },
+          ],
+        }
+      })
+      .onRequest(v2Methods.agent.session.close, (ctx) => {
+        closedSessions.push(ctx.params.sessionId)
+        return {}
+      })
+
+    const conn = AcpV2Connection.connect(inProcessTransport(app), {
+      agentId: 'codebuddy',
+      name: 'Codebuddy Code',
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+    })
+    try {
+      await conn.initialize('0.1.80')
+      expect(conn.unpromptedSessions).toBe(true)
+      expect(conn.hiddenSessions).toBe(false)
+
+      const hidden = await conn.newSession('/tmp/reports', { hidden: 'options' })
+      expect(newSessionMetas[0]).toEqual({ 'sh.kettu/session-flag': true })
+      expect(hidden.config.find((o) => o.category === 'model')?.choices).toEqual([
+        { value: 'default-model', name: 'Auto' },
+        { value: 'fast-model', name: 'Fast' },
+      ])
+      await conn.removeHidden(hidden.sessionId, () => {})
+      expect(closedSessions).toEqual([hidden.sessionId])
+
+      await conn.newSession('/repo')
+      expect(newSessionMetas[1]).toBeUndefined()
+    } finally {
+      conn.close()
+    }
+  })
+
+  it('enables unprompted option probing for Devin over ACP v2 when session.delete is advertised (#6684)', async () => {
+    const deletedSessions: string[] = []
+    const closedSessions: string[] = []
+    let seq = 0
+
+    const app = v2Agent({ name: 'affogato-v2' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'affogato', title: 'Devin Agent', version: '3000.17.21' },
+        capabilities: {
+          session: { delete: {} },
+        },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => ({
+        sessionId: `devin-v2-${++seq}`,
+        configOptions: [
+          {
+            configId: 'model',
+            name: 'Model',
+            category: 'model' as const,
+            type: 'select' as const,
+            currentValue: 'swe-2-1-max',
+            options: [
+              { value: 'swe-2-1-max', name: 'SWE-2.1 Max' },
+              { value: 'gpt-6-3-astra-medium', name: 'GPT-6.3 Astra' },
+            ],
+          },
+        ],
+      }))
+      .onRequest(v2Methods.agent.session.delete, (ctx) => {
+        deletedSessions.push(ctx.params.sessionId)
+        return {}
+      })
+      .onRequest(v2Methods.agent.session.close, (ctx) => {
+        closedSessions.push(ctx.params.sessionId)
+        return {}
+      })
+
+    const conn = AcpV2Connection.connect(inProcessTransport(app), {
+      agentId: 'devin',
+      name: 'Devin',
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+    })
+    try {
+      await conn.initialize('0.1.82')
+      expect(conn.unpromptedSessions).toBe(true)
+      expect(conn.hiddenSessions).toBe(false)
+
+      const hidden = await conn.newSession('/tmp/reports', { hidden: 'options' })
+      expect(hidden.config.find((o) => o.category === 'model')?.choices).toEqual([
+        { value: 'swe-2-1-max', name: 'SWE-2.1 Max' },
+        { value: 'gpt-6-3-astra-medium', name: 'GPT-6.3 Astra' },
+      ])
+      await conn.removeHidden(hidden.sessionId, () => {})
+      expect(deletedSessions).toEqual([hidden.sessionId])
+      expect(closedSessions).toEqual([])
+    } finally {
+      conn.close()
+    }
+  })
+
+  it('syncs CodeBuddy initial model once before prompt and context_window over ACP v2 (#6629)', async () => {
+    const events: string[] = []
+    const runtimeModels = new Map<string, string>()
+    let seq = 0
+
+    const modelConfig = (value: string, cw = '300000') => [
+      {
+        configId: 'model',
+        name: 'Model',
+        category: 'model' as const,
+        type: 'select' as const,
+        currentValue: value,
+        options: [
+          { value: 'hy4std', name: 'Hy4' },
+          { value: 'glm-5.3-flash', name: 'GLM-5.3 Flash' },
+        ],
+      },
+      {
+        configId: 'context_window',
+        name: 'Context',
+        category: 'context_window',
+        type: 'select' as const,
+        currentValue: cw,
+        options: [
+          { value: '300000', name: '300K' },
+          { value: '1000000', name: '1M' },
+        ],
+      },
+    ]
+
+    const app = v2Agent({ name: 'codebuddy-v2-hy4' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'CodeBuddy', version: '2.191.3' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => {
+        const sessionId = `cb-v2-hy4-${++seq}`
+        runtimeModels.delete(sessionId)
+        return { sessionId, configOptions: modelConfig('hy4std') }
+      })
+      .onRequest(v2Methods.agent.session.resume, (ctx) => {
+        runtimeModels.delete(ctx.params.sessionId)
+        return { configOptions: modelConfig('hy4std') }
+      })
+      .onRequest(v2Methods.agent.session.setConfigOption, (ctx) => {
+        events.push(
+          `set:${ctx.params.sessionId}:${ctx.params.configId}=${String(ctx.params.value)}`,
+        )
+        if (ctx.params.configId === 'model') {
+          runtimeModels.set(ctx.params.sessionId, String(ctx.params.value))
+        }
+        return {
+          configOptions: modelConfig(
+            runtimeModels.get(ctx.params.sessionId) ?? 'hy4std',
+            ctx.params.configId === 'context_window' ? String(ctx.params.value) : '300000',
+          ),
+        }
+      })
+      .onRequest(v2Methods.agent.session.prompt, (ctx) => {
+        const sid = ctx.params.sessionId
+        const resolved = runtimeModels.get(sid) ?? 'hy4flash-free'
+        events.push(`prompt:${sid}:${resolved}`)
+        queueMicrotask(() => {
+          void (async () => {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'running' },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+            })
+          })()
+        })
+        return { messageId: `u-cb-${events.length}` }
+      })
+
+    const conn = AcpV2Connection.connect(inProcessTransport(app), {
+      agentId: 'codebuddy',
+      name: 'Codebuddy Code',
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+    })
+    try {
+      await conn.initialize('0.1.82')
+
+      // New session: syncs once before first prompt, does not repeat on second prompt.
+      const created = await conn.newSession('/repo')
+      await conn.prompt(created.sessionId, [{ type: 'text', text: 'first' }])
+      await conn.prompt(created.sessionId, [{ type: 'text', text: 'second' }])
+      expect(events).toEqual([
+        `set:${created.sessionId}:model=hy4std`,
+        `prompt:${created.sessionId}:hy4std`,
+        `prompt:${created.sessionId}:hy4std`,
+      ])
+
+      // Resumed session: re-syncs once before next prompt.
+      events.length = 0
+      await conn.resumeSession(created.sessionId, '/repo')
+      await conn.prompt(created.sessionId, [{ type: 'text', text: 'resumed' }])
+      expect(events).toEqual([
+        `set:${created.sessionId}:model=hy4std`,
+        `prompt:${created.sessionId}:hy4std`,
+      ])
+
+      // Model-dependent option before first prompt pins model first, then avoids duplicate on prompt.
+      events.length = 0
+      const withWindow = await conn.newSession('/repo')
+      await conn.setConfigOption(withWindow.sessionId, 'context_window', '1000000')
+      await conn.prompt(withWindow.sessionId, [{ type: 'text', text: 'after window' }])
+      expect(events).toEqual([
+        `set:${withWindow.sessionId}:model=hy4std`,
+        `set:${withWindow.sessionId}:context_window=1000000`,
+        `prompt:${withWindow.sessionId}:hy4std`,
+      ])
+
+      // Explicit model switch before first prompt skips any extra initial model sync.
+      events.length = 0
+      const switched = await conn.newSession('/repo')
+      await conn.setConfigOption(switched.sessionId, 'model', 'glm-5.3-flash')
+      await conn.prompt(switched.sessionId, [{ type: 'text', text: 'switched' }])
+      expect(events).toEqual([
+        `set:${switched.sessionId}:model=glm-5.3-flash`,
+        `prompt:${switched.sessionId}:glm-5.3-flash`,
+      ])
+    } finally {
+      conn.close()
+    }
   })
 })

@@ -858,6 +858,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
     editors: {
       list: async () => ({ editors: [], last: null }),
       open: () => unsupported('open files in another app'),
+      openDefault: () => unsupported('open files in another app'),
       choose: () => unsupported('open files in another app'),
     },
     media: {
@@ -1009,6 +1010,16 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
         version: '',
         activeMinutes: 0,
         dismissedPrompt: true,
+        snoozedUntilMinutes: null,
+        signedIn: false,
+        cloudEnabled: false,
+        status: null,
+      }),
+      snoozeBetaPrompt: async () => ({
+        version: '',
+        activeMinutes: 0,
+        dismissedPrompt: false,
+        snoozedUntilMinutes: null,
         signedIn: false,
         cloudEnabled: false,
         status: null,
@@ -1056,6 +1067,8 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       freeze: async () => null,
       capture: async () => null,
       thaw: async () => {},
+      freezeDevTools: async () => null,
+      thawDevTools: async () => {},
       takeOver: () => unsupported('show the browser'),
       handBack: () => unsupported('show the browser'),
       releaseTakeover: async () => {},

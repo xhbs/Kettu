@@ -102,6 +102,7 @@ import { useRoutinesStore } from '@renderer/stores/routines'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { useThreadsStore } from '@renderer/stores/threads'
+import { guardMainNavigation } from '@renderer/stores/unsaved-guard'
 import { openBotManage, openSession, openTask } from '@renderer/stores/view'
 import { CancelTaskDialog } from '@renderer/features/tasks/task-menu'
 import { BotAvatar } from './bot-avatar'
@@ -121,13 +122,7 @@ import {
   useBotTaskExtras,
   type BotTaskExtra,
 } from './bot-task-extras'
-import {
-  ChatWaitingRow,
-  GrantAskRow,
-  NeedsYouBadge,
-  NeedsYouDismissibleRow,
-  WorkflowRow,
-} from './bot-task-rows'
+import { ChatWaitingRow, GrantAskRow, NeedsYouBadge, WorkflowRow } from './bot-task-rows'
 import { GroupRow, ReplyRow } from './channel-waits'
 import {
   approvalMinutesLeft,
@@ -253,9 +248,8 @@ export const BotProfileColumn = memo(function BotProfileColumn({
         channels,
         sessionsById: chatSummaries,
         workflowTasks,
-        now,
       }),
-    [bot, channels, chatSummaries, now, requests, workflowTasks],
+    [bot, channels, chatSummaries, requests, workflowTasks],
   )
 
   useEffect(() => {
@@ -293,9 +287,11 @@ export const BotProfileColumn = memo(function BotProfileColumn({
   }
 
   const openSettings = () => {
-    closeBotMemoryDoc()
-    setBotRecord(bot.id, false)
-    openBotManage(bot.id, 'brain')
+    guardMainNavigation(() => {
+      closeBotMemoryDoc()
+      setBotRecord(bot.id, false)
+      openBotManage(bot.id, 'brain')
+    })
   }
 
   const handleSpaceDrop = async (event: DragEvent) => {
@@ -384,13 +380,7 @@ export const BotProfileColumn = memo(function BotProfileColumn({
   }
 
   const roleLine = firstRoleSentence(bot.description || bot.roleMarkdown)
-  const visibleNotDone = useMemo(() => {
-    const shownInNeedsYou = new Set<string>()
-    for (const item of needsYou.items) {
-      if ('requestId' in item) shownInNeedsYou.add(item.requestId)
-    }
-    return lists.notDone.filter((req) => !shownInNeedsYou.has(req.id))
-  }, [lists.notDone, needsYou.items])
+  const visibleNotDone = lists.notDone
   const sheetOpen =
     view === 'tasks' && tasksPage.kind === 'list' && dockOpen && visibleNotDone.length >= 2
 
@@ -678,7 +668,7 @@ function chatName(chat: Pick<BotChat, 'kind' | 'title'>, t: T): string {
   return chat.kind === 'main' ? t('chats.main') : t('chats.untitled')
 }
 
-type DismissUndoKind = 'notDone' | 'needsYou' | 'single'
+type DismissUndoKind = 'notDone' | 'single'
 
 function CopyDialog({
   bot,
@@ -711,7 +701,6 @@ interface TaskActions {
   move(request: BotRequest, hostId: string | null): void
   moveTargets(request: BotRequest): BotHostTarget[]
   archive(requests: readonly BotRequest[], kind?: DismissUndoKind): void
-  archiveIds(requestIds: readonly string[], kind?: DismissUndoKind): void
   deliver(request: BotRequest, action: BotDeliveryAction): void
   open(request: BotRequest): void
   openChat(request: BotRequest): void
@@ -741,11 +730,9 @@ function useTaskActions(bot: BotView, setCopy: (request: BotRequest) => void): T
   }
   const showDismissUndoToast = (ids: string[], kind: DismissUndoKind) => {
     const message =
-      kind === 'needsYou'
-        ? t('needsYou.clearedUndo', { count: ids.length })
-        : kind === 'notDone' && ids.length > 1
-          ? t('tasks.dismissedNotDone', { count: ids.length })
-          : t('tasks.dismissedOne')
+      kind === 'notDone' && ids.length > 1
+        ? t('tasks.dismissedNotDone', { count: ids.length })
+        : t('tasks.dismissedOne')
     toast(message, {
       label: t('tasks.undo'),
       icon: Undo02Icon,
@@ -788,24 +775,6 @@ function useTaskActions(bot: BotView, setCopy: (request: BotRequest) => void): T
           showDismissUndoToast(
             archived.map((item) => item.id),
             kind ?? (archived.length > 1 ? 'notDone' : 'single'),
-          )
-        }
-      })
-    },
-    archiveIds: (requestIds, kind) => {
-      const byId = useBotsStore.getState().requestsById
-      const safeIds = requestIds.filter((id) => {
-        const req = byId[id]
-        return Boolean(req && req.botId === bot.id && canArchiveBotRequest(req))
-      })
-      if (safeIds.length === 0) return
-      const key = safeIds.length === 1 ? safeIds[0]! : 'archive-all'
-      act(key, async () => {
-        const archived = await archiveRequests(bot.id, safeIds)
-        if (archived.length > 0) {
-          showDismissUndoToast(
-            archived.map((item) => item.id),
-            kind ?? (archived.length > 1 ? 'needsYou' : 'single'),
           )
         }
       })
@@ -916,7 +885,6 @@ function TaskGroups({
     paused: bot.paused,
     status: bot.status,
   })
-  const busyAll = actions.busy === 'archive-all'
 
   return (
     <>
@@ -945,17 +913,6 @@ function TaskGroups({
           <div className="kbp-grp-v__h" data-tone="fox">
             <span>{t('tasks.groups.you')}</span>
             <em>{needsYou.total}</em>
-            {!offline && needsYou.dismissibleRequestIds.length > 0 && (
-              <button
-                type="button"
-                className="kbp-grp-v__link kbp-needs-clear"
-                disabled={busyAll}
-                title={t('needsYou.clearDismissibleHint')}
-                onClick={() => actions.archiveIds(needsYou.dismissibleRequestIds, 'needsYou')}
-              >
-                {t('needsYou.clearDismissible')}
-              </button>
-            )}
           </div>
           {needsYou.items.map((item) => {
             switch (item.kind) {
@@ -970,23 +927,6 @@ function TaskGroups({
                       offline={offline}
                       onOpen={() => onOpen(item.requestId)}
                       actions={actions}
-                    />
-                  </div>
-                )
-              case 'request_approval_timeout':
-              case 'request_failed':
-                return (
-                  <div key={item.key}>
-                    <NeedsYouDismissibleRow
-                      bot={bot}
-                      request={item.request}
-                      now={now}
-                      offline={offline}
-                      busy={actions.busy === item.requestId || busyAll}
-                      onOpen={() => onOpen(item.requestId)}
-                      onOpenSession={() => actions.open(item.request)}
-                      onRetry={() => actions.restart(item.request)}
-                      onDismiss={() => actions.archive([item.request], 'single')}
                     />
                   </div>
                 )
@@ -2185,12 +2125,12 @@ function deliverySteps(delivery: BotDelivery, project: string, t: T): TimelineSt
     title: t('tasks.steps.deliver'),
     detail: discarded
       ? t('delivery.outcome.discarded')
-      : delivery.rule !== null
-        ? delivery.rule
-        : delivery.choice === 'merge'
-          ? t('delivery.merge', { base: delivery.base ?? '' })
-          : delivery.choice === 'push_pr'
-            ? t('delivery.pushPr')
+      : delivery.choice === 'merge'
+        ? t('delivery.merge', { base: delivery.base ?? '' })
+        : delivery.choice === 'push_pr'
+          ? t('delivery.pushPr')
+          : delivery.rule !== null
+            ? delivery.rule
             : t('delivery.noRule', { project }),
   })
   const cleanup = delivery.steps.some((step) => step.kind === 'cleanup')
