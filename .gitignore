@@ -11,3 +11,9 @@ dist
 
 # Cua Driver for computer use, fetched by tools/install/cua-driver.mjs
 resources/cua-driver/
+
+# Local IDE, verification, task metadata, and release output
+.idea/
+.local-file-reader-verify/
+.trellis/
+release/
