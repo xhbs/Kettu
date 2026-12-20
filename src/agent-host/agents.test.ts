@@ -43,7 +43,8 @@ import {
   type DetectContext,
   type Detection,
 } from './catalog'
-import { preferredProtocol } from './drivers'
+import type { AgentDriver } from './driver'
+import { preferredProtocol, type DriverOverrides } from './drivers'
 import { hostSettings, mergeSettings, withAgentBinary } from '../main/settings-schema'
 import { BUNDLED } from './harness-versions'
 import { Diagnostics } from './diagnostics'
@@ -152,6 +153,11 @@ async function createManager(options: {
       : {}),
   })
   return { agents, program, emitted, rememberedSnapshots }
+}
+
+/** The fake that stands in for ACP also stands in for the ACP driver that wraps it. */
+function acpFake(driver: AgentDriver): NonNullable<DriverOverrides['drivers']> {
+  return { acp: driver, 'acp-providers': driver }
 }
 
 describe('AgentManager 能力缓存防闪烁与跨目录降级持久化 (#4778)', () => {
@@ -608,37 +614,35 @@ describe('AgentManager per-agent proxy lifecycle (#3108)', () => {
           return spawned
         },
       },
-      drivers: {
-        acp: {
-          kind: 'process',
-          connect: () =>
-            ({
-              initialize: async (): Promise<AgentInit> => ({
-                name: 'fake',
-                version: '1.0.0',
-                authMethods: [],
-                raw: {},
-                capabilities: {
-                  loadSession: true,
-                  listSessions: false,
-                  resumeSession: true,
-                  closeSession: false,
-                  deleteSession: false,
-                  forkSession: false,
-                  forkAtMessage: false,
-                  ownTitles: null,
-                  logout: false,
-                  steering: false,
-                  mcpHttp: false,
-                  mcpSse: false,
-                  mcpStdio: false,
-                  prompt: { image: false, audio: false, embeddedContext: false },
-                },
-              }),
-              close: () => {},
-            }) as unknown as AgentConnection,
-        },
-      },
+      drivers: acpFake({
+        kind: 'process',
+        connect: () =>
+          ({
+            initialize: async (): Promise<AgentInit> => ({
+              name: 'fake',
+              version: '1.0.0',
+              authMethods: [],
+              raw: {},
+              capabilities: {
+                loadSession: true,
+                listSessions: false,
+                resumeSession: true,
+                closeSession: false,
+                deleteSession: false,
+                forkSession: false,
+                forkAtMessage: false,
+                ownTitles: null,
+                logout: false,
+                steering: false,
+                mcpHttp: false,
+                mcpSse: false,
+                mcpStdio: false,
+                prompt: { image: false, audio: false, embeddedContext: false },
+              },
+            }),
+            close: () => {},
+          }) as unknown as AgentConnection,
+      }),
       settings: () => currentSettings,
       reportsDir: path.join(root, 'reports'),
       adaptersDir: root,
@@ -4941,94 +4945,92 @@ describe('CodeBuddy model probing and caching (#6241)', () => {
           } as unknown as SpawnedAgent
         },
       },
-      drivers: {
-        acp: {
-          kind: 'process',
-          connect: () =>
-            ({
-              closed: new Promise<void>(() => {}),
-              isClosed: false,
-              unpromptedSessions: true,
-              initialize: async (): Promise<AgentInit> => ({
-                protocolVersion: 1,
-                name: null,
-                version: null,
-                capabilities: {
-                  loadSession: true,
-                  listSessions: false,
-                  listAllSessions: false,
-                  resumeSession: false,
-                  closeSession: true,
-                  deleteSession: false,
-                  forkSession: false,
-                  forkAtMessage: false,
-                  ownTitles: null,
-                  logout: false,
-                  authStatus: false,
-                  steering: false,
-                  additionalDirectories: false,
-                  mcpHttp: true,
-                  mcpSse: true,
-                  mcpStdio: true,
-                  prompt: { image: true, audio: false, embeddedContext: true },
+      drivers: acpFake({
+        kind: 'process',
+        connect: () =>
+          ({
+            closed: new Promise<void>(() => {}),
+            isClosed: false,
+            unpromptedSessions: true,
+            initialize: async (): Promise<AgentInit> => ({
+              protocolVersion: 1,
+              name: null,
+              version: null,
+              capabilities: {
+                loadSession: true,
+                listSessions: false,
+                listAllSessions: false,
+                resumeSession: false,
+                closeSession: true,
+                deleteSession: false,
+                forkSession: false,
+                forkAtMessage: false,
+                ownTitles: null,
+                logout: false,
+                authStatus: false,
+                steering: false,
+                additionalDirectories: false,
+                mcpHttp: true,
+                mcpSse: true,
+                mcpStdio: true,
+                prompt: { image: true, audio: false, embeddedContext: true },
+              },
+              authMethods: [
+                {
+                  id: 'external',
+                  name: 'Login with Google/Github',
+                  type: 'agent',
+                  args: [],
+                  env: {},
                 },
-                authMethods: [
+              ],
+              raw: {},
+            }),
+            authenticate: async () => {
+              currentUser = {
+                userId: 'u-2',
+                userName: 'pro@example.com',
+                userNickname: 'Pro',
+              }
+            },
+            logout: async () => {},
+            close: () => {},
+            request: async <T>(method: string): Promise<T> => {
+              if (method === '_codebuddy.ai/getUserInfo') {
+                return (currentUser ? { userInfo: currentUser } : {}) as T
+              }
+              throw new Error(`unexpected ${method}`)
+            },
+            newSession: async (_cwd: string, opts?: SessionOptions) => {
+              if (opts?.hidden === 'options') hiddenProbes++
+              return {
+                sessionId: `cb-hidden-${hiddenProbes}`,
+                config: [
                   {
-                    id: 'external',
-                    name: 'Login with Google/Github',
-                    type: 'agent',
-                    args: [],
-                    env: {},
+                    id: 'mode',
+                    name: 'Permission Mode',
+                    category: 'mode' as const,
+                    type: 'select' as const,
+                    value: 'default',
+                    choices: [{ value: 'default', name: 'Always Ask' }],
+                  },
+                  {
+                    id: 'model',
+                    name: 'Model',
+                    category: 'model' as const,
+                    type: 'select' as const,
+                    value: serverChoices[0]!.value,
+                    choices: [...serverChoices],
                   },
                 ],
-                raw: {},
-              }),
-              authenticate: async () => {
-                currentUser = {
-                  userId: 'u-2',
-                  userName: 'pro@example.com',
-                  userNickname: 'Pro',
-                }
-              },
-              logout: async () => {},
-              close: () => {},
-              request: async <T>(method: string): Promise<T> => {
-                if (method === '_codebuddy.ai/getUserInfo') {
-                  return (currentUser ? { userInfo: currentUser } : {}) as T
-                }
-                throw new Error(`unexpected ${method}`)
-              },
-              newSession: async (_cwd: string, opts?: SessionOptions) => {
-                if (opts?.hidden === 'options') hiddenProbes++
-                return {
-                  sessionId: `cb-hidden-${hiddenProbes}`,
-                  config: [
-                    {
-                      id: 'mode',
-                      name: 'Permission Mode',
-                      category: 'mode' as const,
-                      type: 'select' as const,
-                      value: 'default',
-                      choices: [{ value: 'default', name: 'Always Ask' }],
-                    },
-                    {
-                      id: 'model',
-                      name: 'Model',
-                      category: 'model' as const,
-                      type: 'select' as const,
-                      value: serverChoices[0]!.value,
-                      choices: [...serverChoices],
-                    },
-                  ],
-                }
-              },
-              closeSession: async () => {},
-              removeHidden: async () => {
-                removedHidden++
-              },
-            }) as unknown as AgentConnection,
-        },
-      },
+              }
+            },
+            closeSession: async () => {},
+            removeHidden: async () => {
+              removedHidden++
+            },
+          }) as unknown as AgentConnection,
+      }),
       settings: () => makeSettings({ agents: { codebuddy: { enabled: true } } }),
       reportsDir: path.join(dir, 'reports'),
       adaptersDir: dir,
@@ -5865,5 +5867,142 @@ describe('AgentManager officialDisabled limit clearing (#6702)', () => {
     const recovered = agents.status('codex').limits.find((l) => l.window === 'seven_day')
     expect(recovered).toMatchObject({ usedPercent: 3, state: 'ok' })
     expect(recovered?.extraUsage).toBeUndefined()
+  })
+
+  it('detects Homebrew claude-code@latest cask for version check, update, and uninstall (#6829)', async () => {
+    if (process.platform === 'win32') return
+    const rawRoot = await tempFolder('kettu-claude-brew-latest-')
+    const root = await realpath(rawRoot)
+    const home = path.join(root, 'home')
+    const binDir = path.join(root, 'homebrew', 'bin')
+    const caskBin = path.join(
+      root,
+      'homebrew',
+      'Caskroom',
+      'claude-code@latest',
+      '2.1.350',
+      'claude',
+    )
+    const symlinkBin = path.join(binDir, 'claude')
+    const brewBin = path.join(binDir, 'brew')
+    await mkdir(path.dirname(caskBin), { recursive: true })
+    await mkdir(binDir, { recursive: true })
+    await mkdir(home, { recursive: true })
+    await writeFile(caskBin, '#!/bin/sh\necho "2.1.350 (Claude Code)"\n', 'utf8')
+    await chmod(caskBin, 0o755)
+    await symlink(caskBin, symlinkBin)
+    await writeFile(brewBin, '#!/bin/sh\nexit 0\n', 'utf8')
+    await chmod(brewBin, 0o755)
+
+    const nodeRuntime = { command: process.execPath, env: {} }
+    let installedVersion = '2.1.350'
+    const brewCalls: { program: string; args: readonly string[] }[] = []
+
+    const cliVersions = new CliVersions({
+      platform: 'darwin',
+      isDesktopApp: async () => false,
+      run: async () => ({
+        code: 0,
+        signal: null,
+        output: new TextRing(1024),
+        stdout: `${installedVersion} (Claude Code)\n`,
+        timedOut: false,
+        aborted: false,
+      }),
+    })
+
+    const agents = new AgentManager({
+      catalog: [CLAUDE_CODE],
+      platform: 'darwin',
+      nodeRuntime,
+      appVersion: '0.0.0-test',
+      env: new EnvironmentService({
+        platform: 'darwin',
+        nodeRuntime,
+        baseEnv: { PATH: binDir, HOME: home },
+        resolve: async ({ baseEnv }) => ({
+          env: baseEnv,
+          source: 'inherited',
+          shell: null,
+          durationMs: 0,
+          warning: null,
+        }),
+        probe: async () => ({
+          nodeVersion: '22.19.0',
+          npmPath: '/usr/local/bin/npm',
+          nodePath: process.execPath,
+        }),
+      }),
+      diagnostics: new Diagnostics(),
+      launcher: {
+        launch: () => {
+          throw new Error('should not launch real agent')
+        },
+      },
+      settings: () => makeSettings({ agents: { 'claude-code': { enabled: true } } }),
+      reportsDir: path.join(root, 'reports'),
+      adaptersDir: root,
+      cliVersions,
+      isDesktopApp: async () => false,
+      fetchLatest: async () => ({ adapterVersion: '0.3.314', cliVersion: null }),
+      runProgram: async (run) => {
+        brewCalls.push({ program: run.program, args: run.args })
+        if (run.args[0] === 'info') {
+          return {
+            code: 0,
+            signal: null,
+            output: new TextRing(4096),
+            stdout: JSON.stringify({
+              casks: [{ token: 'claude-code@latest', version: '2.1.351' }],
+            }),
+            timedOut: false,
+            aborted: false,
+          }
+        }
+        if (run.args[0] === 'upgrade') {
+          installedVersion = '2.1.351'
+        }
+        return {
+          code: 0,
+          signal: null,
+          output: new TextRing(4096),
+          stdout: '',
+          timedOut: false,
+          aborted: false,
+        }
+      },
+      status: () => {},
+      processes: () => {},
+      authCommands: () => {},
+    })
+
+    try {
+      await agents.list()
+      const initial = agents.status('claude-code')
+      expect(initial.cli?.method).toBe('brew')
+      expect(initial.uninstallCommand).toBe('brew uninstall --cask claude-code@latest')
+
+      await agents.checkUpdates()
+      expect(brewCalls).toContainEqual({
+        program: brewBin,
+        args: ['info', '--json=v2', '--cask', 'claude-code@latest'],
+      })
+
+      // Allow refreshCliCommand microtask to resolve the update command.
+      await vi.waitFor(() => {
+        expect(agents.status('claude-code').cli?.update).toEqual({
+          version: '2.1.351',
+          command: 'brew upgrade --cask claude-code@latest',
+        })
+      })
+
+      await agents.updateCli('claude-code')
+      expect(brewCalls).toContainEqual({
+        program: brewBin,
+        args: ['upgrade', '--cask', 'claude-code@latest'],
+      })
+    } finally {
+      await agents.stopAll()
+    }
   })
 })

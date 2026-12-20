@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -43,6 +44,7 @@ import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { BotDelivery, BotDeliveryAction } from '@shared/bot-delivery'
+import { effectiveBotRequestLevel } from '@shared/bot-grants'
 import { aggregateBotNeedsYou, type BotNeedsYouAggregation } from '@shared/bot-needs-you'
 import { resolveBotPanelStatus, resolveBotTasksEmptyState } from '@shared/bot-sidebar-state'
 import {
@@ -221,14 +223,46 @@ export const BotProfileColumn = memo(function BotProfileColumn({
     if (focus) takeBotTaskFocus()
   }, [focus])
 
-  const [scrolled, setScrolled] = useState(false)
+  const fileFocus = useBotPanelStore((s) => (s.fileFocus?.botId === bot.id ? s.fileFocus : null))
+  const folderFocus = useBotPanelStore((s) =>
+    s.folderFocus?.botId === bot.id ? s.folderFocus : null,
+  )
+  const [spaceFolder, setSpaceFolder] = useState<string | null>(() => folderFocus?.path ?? null)
+  const [spaceRefreshSeq, setSpaceRefreshSeq] = useState(0)
+  const [previewFile, setPreviewFile] = useState<BotWorkspaceEntry | null>(() =>
+    focusSpaceEntry(bot.id, fileFocus),
+  )
+  const [seenFileFocus, setSeenFileFocus] = useState(fileFocus)
+  const [seenFolderFocus, setSeenFolderFocus] = useState(folderFocus)
+  if (fileFocus !== seenFileFocus) {
+    setSeenFileFocus(fileFocus)
+    const next = focusSpaceEntry(bot.id, fileFocus)
+    if (next) setPreviewFile(next)
+  }
+  if (folderFocus !== seenFolderFocus) {
+    setSeenFolderFocus(folderFocus)
+    if (folderFocus) {
+      setSpaceFolder(folderFocus.path)
+      setPreviewFile(null)
+    }
+  }
+  useEffect(() => {
+    if (fileFocus) takeBotFileFocus()
+  }, [fileFocus])
+  useEffect(() => {
+    if (folderFocus) takeBotFolderFocus()
+  }, [folderFocus])
+  const [compact, setCompact] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const [copy, setCopy] = useState<BotRequest | null>(null)
   const [todayOpen, setTodayOpen] = useState(true)
   const [dockOpen, setDockOpen] = useState(false)
 
+  const miniRef = useRef<HTMLDivElement>(null)
+  const segRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const idRef = useRef<HTMLDivElement>(null)
+  const scrollFrame = useRef(0)
 
   const home = useBotsStore((s) => s.homes?.[bot.id] ?? null)
   const requests = useBotsStore(useShallow((s) => requestsOfBot(s.requestsById, bot.id)))
@@ -265,25 +299,54 @@ export const BotProfileColumn = memo(function BotProfileColumn({
   const workingSlots = requests.filter(holdsBotSlot).length
   const workingTotal = Math.max(runningCount, workingSlots)
   const totalWaiting = waitingTasks + waitingMemory
-  const isSubpage = view === 'tasks' && tasksPage.kind !== 'list'
-  const isScrolled = view === 'space' || (!isSubpage && scrolled)
+  const isSubpage =
+    (view === 'tasks' && tasksPage.kind !== 'list') || (view === 'space' && previewFile !== null)
 
-  const syncScrolled = useCallback(() => {
+  // The collapsing header follows the scroll through CSS variables only: a class toggled at the
+  // threshold that changed the switcher's padding moved everything below it by 4px each time the
+  // scroll crossed it, and the profile showed through the bar while it faded in.
+  const syncScroll = useCallback(() => {
+    scrollFrame.current = 0
     const el = scrollRef.current
     const idEl = idRef.current
     if (!el || !idEl) {
-      setScrolled(false)
+      setCompact(false)
       return
     }
+    const y = el.scrollTop
     const threshold = Math.max(40, idEl.offsetHeight - 52)
-    setScrolled(el.scrollTop >= threshold)
+    // Set on the two small elements that read them, not the list's ancestor, so a scroll frame
+    // never restyles every row.
+    for (const node of [miniRef.current, segRef.current]) {
+      node?.style.setProperty('--kbp-y', String(y))
+      node?.style.setProperty('--kbp-th', String(threshold))
+    }
+    setCompact((was) => (was ? y > threshold - 8 : y >= threshold))
   }, [])
+
+  const onListScroll = useCallback(() => {
+    if (!scrollFrame.current) scrollFrame.current = requestAnimationFrame(syncScroll)
+  }, [syncScroll])
+
+  useEffect(() => () => cancelAnimationFrame(scrollFrame.current), [])
+
+  // The list remounts after a subpage at the top; the profile's height changes with its role line
+  // and the column's width.
+  useLayoutEffect(() => {
+    if (isSubpage) return
+    syncScroll()
+    const idEl = idRef.current
+    if (!idEl) return
+    const observer = new ResizeObserver(() => syncScroll())
+    observer.observe(idEl)
+    return () => observer.disconnect()
+  }, [isSubpage, syncScroll])
 
   const handleViewChange = (next: BotPanelView) => {
     setBotPanelView(bot.id, next)
     if (next === 'tasks') setTasksPage({ kind: 'list' })
     if (scrollRef.current) scrollRef.current.scrollTop = 0
-    setScrolled(false)
+    syncScroll()
   }
 
   const openSettings = () => {
@@ -518,9 +581,10 @@ export const BotProfileColumn = memo(function BotProfileColumn({
       ) : (
         <div className="kbp-body" data-sheet={sheetOpen ? 'open' : 'closed'}>
           <div
+            ref={miniRef}
             className="kbp-mini"
-            data-shown={isScrolled ? '' : undefined}
-            aria-hidden={!isScrolled}
+            data-shown={compact ? '' : undefined}
+            aria-hidden={!compact}
           >
             <BotAvatar
               avatar={bot.avatar}
@@ -534,11 +598,7 @@ export const BotProfileColumn = memo(function BotProfileColumn({
           </div>
 
           <div className="kbp-main-area">
-            <div
-              ref={scrollRef}
-              className={cn('kbp-scroll-main', view === 'space' && 'kbp-files')}
-              onScroll={syncScrolled}
-            >
+            <div ref={scrollRef} className="kbp-scroll-main" onScroll={onListScroll}>
               <div ref={idRef} className="kbp-id">
                 <BotAvatar
                   avatar={bot.avatar}
@@ -556,7 +616,7 @@ export const BotProfileColumn = memo(function BotProfileColumn({
                 {roleLine && <div className="kbp-id__role">{roleLine}</div>}
               </div>
 
-              <div className={cn('kbp-seg', isScrolled && 'kbp-seg--sticky')}>
+              <div ref={segRef} className="kbp-seg">
                 <SegmentedControl
                   variant="tray"
                   size="lg"
@@ -1025,7 +1085,7 @@ function minutesSince(from: number, now: number, t: T): string {
 }
 
 function levelLabel(request: BotRequest, t: T): string | null {
-  return request.level ? t(`grants.levels.${request.level}`) : null
+  return request.level ? t(`grants.levels.${effectiveBotRequestLevel(request)}`) : null
 }
 
 function ThanLastRun({

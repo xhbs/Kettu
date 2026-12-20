@@ -20,7 +20,7 @@ import {
   type MessagePortMain,
 } from 'electron'
 import { ATTENTION_SETTING } from '@shared/attention'
-import { electronApp, optimizer } from '@electron-toolkit/utils'
+import { electronApp } from '@electron-toolkit/utils'
 import { ARTIFACT_ID, parseArtifactRef } from '@shared/artifacts'
 import { BROWSER_PARTITION, isDraftBrowserSession, sessionBrowserTabsOf } from '@shared/browser'
 import { inferExtensionDownloadTarget } from '@shared/browser-extension-updates'
@@ -33,6 +33,7 @@ import {
   ARTIFACT_RECORDS,
   type DiagnosticsStatus,
   type HostAttention,
+  type HostUpdatesUnavailableReason,
 } from '@shared/remote/host-admin'
 import { restartWaitsFor, type UpdateStatus } from '@shared/updates'
 import { deviceId } from '@shared/remote/device'
@@ -231,9 +232,9 @@ import { SshVault, sshVaultFile } from './ssh-vault'
 import { formatDisplayInboxDir } from '../remote-host/plugin-remote'
 import {
   ConfigSyncService,
+  createInstalledPluginSyncBackend,
   DesktopLocalSyncAdapter,
   KettuCloudSyncBackend,
-  PluginSyncStorageBackend,
   resolveOwnRelaySyncConfigs,
 } from './sync'
 import { installDiscoveredMcp } from './mcp-install'
@@ -317,6 +318,7 @@ import {
   watchWindowVisibility,
   WindowStateStore,
 } from './window'
+import { attachWindowShortcuts } from './window-shortcuts'
 
 // Outbound patch pace (ms) requested from remote hosts while all desktop windows are hidden/minimized.
 const HIDDEN_REMOTE_PACE_MS = 250
@@ -2211,6 +2213,7 @@ async function start(): Promise<void> {
     update: (patch: Parameters<typeof settings.updateOwnRelay>[0]) =>
       settings.updateOwnRelay(patch),
     remove: (id: string) => settings.removeOwnRelay(id),
+    flush: () => settings.flush(),
     changed: notifyOwnRelaysChanged,
     check: async (opts: Parameters<typeof checkRelayHere>[0]) => {
       const checked = await checkRelayHere(opts)
@@ -2611,8 +2614,9 @@ async function start(): Promise<void> {
         })
       }
       if (parsePluginSyncBackendId(backendId)) {
-        return new PluginSyncStorageBackend({
+        return createInstalledPluginSyncBackend({
           backendId,
+          availableBackends: agentHost.listPluginSyncBackends(),
           invoke: (call) => agentHost.invokePluginSyncBackend(call),
         })
       }
@@ -2995,36 +2999,47 @@ async function start(): Promise<void> {
     platform: process.platform,
     remote: remoteHost,
     remoteStatus,
-    info: async () => ({
-      ...(await appInfo()),
-      sharing: true,
-      updates: updater.getStatus().state.kind !== 'off',
-      remoteUpdateFlow: updater.getStatus().state.kind !== 'off',
-      remoteSwitch: true,
-      remotePair: false,
-      webRemoteAdmin: false,
-      remoteReset: true,
-      ownRelay: true,
-      dualRelay: true,
-      multiRelay: true,
-      relayMeasure: true,
-      thumbnails: true,
-      partThumbnails: true,
-      pinnedModels: true,
-      drives: true,
-      mkdir: true,
-      folderAttachments: true,
-      fileAttachments: true,
-      computerUse: true,
-      remoteDesktop: remoteDesktopSupported,
-      diagnostics: true,
-      artifactRecords: [...ARTIFACT_RECORDS],
-      sshVault: true,
-      avatars: true,
-      remoteDataControl: true,
-      configSync: true,
-      storage: true,
-    }),
+    info: async () => {
+      const updaterState = updater.getStatus().state
+      const canUpdate = updaterState.kind !== 'off'
+      const updatesUnavailableReason: HostUpdatesUnavailableReason | undefined =
+        updaterState.kind === 'off'
+          ? updaterState.reason === 'development'
+            ? 'development'
+            : 'package_manager'
+          : undefined
+      return {
+        ...(await appInfo()),
+        sharing: true,
+        updates: canUpdate,
+        ...(updatesUnavailableReason ? { updatesUnavailableReason } : {}),
+        remoteUpdateFlow: canUpdate,
+        remoteSwitch: true,
+        remotePair: false,
+        webRemoteAdmin: false,
+        remoteReset: true,
+        ownRelay: true,
+        dualRelay: true,
+        multiRelay: true,
+        relayMeasure: true,
+        thumbnails: true,
+        partThumbnails: true,
+        pinnedModels: true,
+        drives: true,
+        mkdir: true,
+        folderAttachments: true,
+        fileAttachments: true,
+        computerUse: true,
+        remoteDesktop: remoteDesktopSupported,
+        diagnostics: true,
+        artifactRecords: [...ARTIFACT_RECORDS],
+        sshVault: true,
+        avatars: true,
+        remoteDataControl: true,
+        configSync: true,
+        storage: true,
+      }
+    },
     restart: (which) => (which === 'agent' ? agentHost.restart() : terminalHost.restart()),
     sharing,
     updates: updater,
@@ -3470,27 +3485,19 @@ async function start(): Promise<void> {
     window.on('leave-html-full-screen', () => browserViews.setHtmlFullscreen(window, false))
     // A real app window receives Windows session-end directly, so the tray-only fallback is not needed.
     windowsSessionEnd?.dispose()
-    // Allow Mod+R (and F5 off macOS) to reload a revoked window even in packaged builds,
-    // before watchWindowShortcuts suppresses reload keys.
-    window.webContents.on('before-input-event', (event, input) => {
-      if (input.type !== 'keyDown' || !isRevoked(window.webContents)) return
-      const mod =
-        process.platform === 'darwin' ? input.meta && !input.control : input.control && !input.meta
-      const modReload = mod && !input.alt && input.code === 'KeyR'
-      const f5Reload =
-        process.platform !== 'darwin' &&
-        !input.control &&
-        !input.meta &&
-        !input.alt &&
-        input.key === 'F5'
-      if (!modReload && !f5Reload) return
-      event.preventDefault()
-      reloadAppWindow(window)
+    // Handle revoked-window recovery reloads and dev/debug DevTools shortcuts without globally
+    // suppressing Ctrl+R in packaged builds so terminals keep shell reverse history search (^R).
+    attachWindowShortcuts(window.webContents, {
+      isPackaged: app.isPackaged,
+      isDebugRun: isDebugRun(),
+      isRevoked: () => isRevoked(window.webContents),
+      reloadWindow: () => {
+        reloadAppWindow(window)
+      },
+      toggleDevTools: () => {
+        window.webContents.toggleDevTools()
+      },
     })
-    // F12 toggles DevTools in development; reload shortcuts are disabled in production. Without
-    // zoom: true it swallows Mod+- and Mod+Shift+=, which the menu and the renderer handle.
-    optimizer.watchWindowShortcuts(window, { zoom: true })
-    if (isDebugRun() && app.isPackaged) watchDevToolsKeys(window)
     watchConsole(window.webContents, 'renderer')
     quitFlow.watchWindow(window)
     // 在 quitFlow 之后监听 close：若最后一个主窗口真实关闭且应用留在后台，则先将活跃 Agent 浏览器迁入隐藏宿主
@@ -3669,21 +3676,6 @@ async function start(): Promise<void> {
     if (process.platform === 'win32' && quitFlow.staysInBackground && !quitFlow.quitting) {
       windowsSessionEnd?.ensureHiddenWatcher()
     }
-  })
-}
-
-/**
- * A debug run's developer tools keys where there is no menu to carry them: F12 and Ctrl+Shift+I,
- * as in Chrome. macOS has the View menu's item.
- */
-function watchDevToolsKeys(window: Electron.BrowserWindow): void {
-  if (process.platform === 'darwin') return
-  window.webContents.on('before-input-event', (event, input) => {
-    if (input.type !== 'keyDown') return
-    const inspect = input.control && input.shift && !input.alt && input.key.toLowerCase() === 'i'
-    if (input.key !== 'F12' && !inspect) return
-    event.preventDefault()
-    window.webContents.toggleDevTools()
   })
 }
 
