@@ -14,7 +14,6 @@ import {
   isWorkingSessionStatus,
   type BotAvatar as BotAvatarSpec,
 } from '@shared/bots'
-import type { SessionView } from '@shared/thread'
 import { emitAppEvent } from '@renderer/app/events'
 import { Badge, badgeVariants } from '@renderer/components/ui/badge'
 import { Button, buttonVariants } from '@renderer/components/ui/button'
@@ -48,7 +47,7 @@ import {
 } from '@shared/bot-work-bar-layout'
 import { addDraftQuote, quoteToken } from './composer/draft-quotes'
 import { botDraftId, flushDraft, readDraft, writeDraft } from './composer/drafts'
-import { shownChoice } from './composer/model-list'
+import { useSessionView } from './use-thread'
 
 /**
  * Replaces the composer inside a Bot-owned work session: the session is watch-only to the user
@@ -63,6 +62,7 @@ export function BotWorkBar({ summary }: { summary: SessionSummary }) {
   const canShowInProject = useProjectsStore((s) =>
     Boolean(!summary.scratch && findProjectForSession(s.projects, summary)),
   )
+  const session = useSessionView(summary.id)
   const [stopping, setStopping] = useState(false)
   const [promoting, setPromoting] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -81,28 +81,7 @@ export function BotWorkBar({ summary }: { summary: SessionSummary }) {
   const running = isWorkingSessionStatus(summary.status)
   const awaitingPermission = summary.status === 'awaiting_permission'
   const projectName = summary.scratch ? null : basename(summary.projectPath)
-  const modelOption = session?.config.find((option) => option.category === 'model')
-  const modelValue =
-    typeof modelOption?.value === 'string' && modelOption.value
-      ? modelOption.value
-      : summary.model || request?.model || null
-  const model = modelValue
-    ? (shownChoice(modelOption?.choices ?? [], modelValue)?.name ?? modelValue)
-    : t('work.notReported')
-  const modeOption = session?.config.find((option) => option.category === 'mode')
-  const mode =
-    typeof modeOption?.value === 'string' && modeOption.value
-      ? (modeOption.choices?.find((choice) => choice.value === modeOption.value)?.name ??
-        modeOption.value)
-      : null
-  const executionLevel =
-    !request?.level && request?.permissionMode === 'full-access'
-      ? 'full'
-      : botWorkExecutionLevel(summary.agentId, request, session?.config)
-  const permission =
-    executionLevel && (executionLevel !== 'full' || !mode)
-      ? t(`grants.levels.${executionLevel}`)
-      : (mode ?? t('work.notReported'))
+  const executionLevel = botWorkExecutionLevel(summary.agentId, request, session?.config)
 
   const statusKey = awaitingPermission
     ? 'work.barWaiting'
@@ -397,10 +376,6 @@ export function BotWorkBar({ summary }: { summary: SessionSummary }) {
               )}
             </TooltipContent>
           </Tooltip>
-        ) : (
-          <span className="text-xs text-secondary">
-            {t('work.executionPermission', { permission })}
-          </span>
         )}
         {awaitingPermission && botId && (
           <Button variant="default" size="dialog" onClick={reviewApproval}>

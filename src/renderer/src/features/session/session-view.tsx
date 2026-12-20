@@ -1106,7 +1106,7 @@ function SessionBody({
                         <SubagentBar summary={summary} session={session} />
                       )
                     ) : isBotWork ? (
-                      <BotWorkBar summary={summary} session={session} />
+                      <BotWorkBar summary={summary} />
                     ) : sessionIsArchived ? (
                       archivedBar !== undefined ? (
                         archivedBar

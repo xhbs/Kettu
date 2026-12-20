@@ -547,11 +547,9 @@ export default function BotWorkbench({ botId }: { botId: string }) {
   }, [homeHostId, offline, refreshTargets])
 
   const panel = chatSessionId ?? bot?.mainSessionId ?? botPanel(botId)
-  // An empty sibling chat must not open files or send reviews in the main chat.
-  const filesPanel = chatSessionId ?? botPanel(botId)
   useEffect(() => {
-    setBotPagePanel(botId, filesPanel)
-  }, [botId, filesPanel])
+    setBotPagePanel(botId, panel)
+  }, [botId, panel])
 
   const needsFolder = !!bot && !hasPlaceSummary && !offline
   useEffect(() => {
@@ -722,7 +720,6 @@ export default function BotWorkbench({ botId }: { botId: string }) {
       <BotLockedComposer placeholder={t('state.pausedComposer', { name: bot.name })} />
     ) : undefined
 
-  const previewChat = offline || bot.paused || (chatSessionId && !hasChatSummary) ? null : chat
   let content: ReactNode
   if (memoryDoc) {
     const docKey =
@@ -890,9 +887,6 @@ export default function BotWorkbench({ botId }: { botId: string }) {
                 />
                 <BotProfileColumn
                   bot={bot}
-                  panel={filesPanel}
-                  projectPath={projectPath}
-                  previewChat={previewChat}
                   hostName={hostName}
                   offlineHost={offline ? hostName : null}
                   floating={false}
@@ -922,9 +916,6 @@ export default function BotWorkbench({ botId }: { botId: string }) {
             >
               <BotProfileColumn
                 bot={bot}
-                panel={filesPanel}
-                projectPath={projectPath}
-                previewChat={previewChat}
                 hostName={hostName}
                 offlineHost={offline ? hostName : null}
                 floating
@@ -2298,8 +2289,7 @@ export function BotEmptyComposer({
       chat: shownChat,
       choices: rawMode.choices,
       explicitMode: start.mode,
-      agentStartMode:
-        (start.agentId === bot.agentId ? bot.chatMode : null) ?? startEntry?.startMode ?? null,
+      agentStartMode: startEntry?.startMode ?? null,
       fallbackValue: String(rawMode.value),
     })
     return { ...rawMode, value: chosen }
