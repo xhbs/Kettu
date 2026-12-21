@@ -31,7 +31,7 @@ export function parseUnifiedFileDiff(
   oldPath?: string | null,
 ): FileDiffMetadata | null {
   try {
-    const patches = parsePatchFiles(patch, undefined, true)
+    const patches = parsePatchFiles(patch, { throwOnError: true })
     const fileDiff = patches[0]?.files[0]
     if (!fileDiff || fileDiff.hunks.length === 0) return null
     // Override parsed paths so spaces, quotes, or non-ASCII characters never distort display or language detection.
