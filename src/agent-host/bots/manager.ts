@@ -12466,6 +12466,12 @@ export class BotManager {
     return bot ? { name: bot.name, avatar: bot.avatar } : null
   }
 
+  /** Returns the Bot's configured model when work runs on the Bot's own agent. */
+  defaultWorkModel(botId: string, agentId: AgentId): string | null {
+    const bot = this.bots.get(botId)
+    return bot ? this.modelFor(bot, agentId, undefined) : null
+  }
+
   /** Resolves authoritative `FromSession` metadata for prompts attributed to a Bot's work session. */
   workFrom(botRef: BotSessionRef, level?: BotGrantLevel): FromSession | null {
     const bot = this.bots.get(botRef.botId)
