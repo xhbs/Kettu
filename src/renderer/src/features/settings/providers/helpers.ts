@@ -21,6 +21,8 @@ import {
   type ProviderPreset,
   type ProviderPresetRoute,
   type ProviderProtocol,
+  type ProviderQuotaMode,
+  type ProviderQuotaSpec,
 } from '@shared/providers'
 import { brandKeyForModelFamily, resolveBrandKey } from '@renderer/components/providers/brand-icons'
 import { money } from '@renderer/lib/format'
@@ -60,6 +62,49 @@ export function presetDescription(
 export function presetBadge(preset: Pick<ProviderPreset, 'badge' | 'zhBadge'>): string | null {
   if (isZhLocale() && preset.zhBadge) return preset.zhBadge
   return preset.badge ?? null
+}
+
+export function presetEndpointHint(
+  preset: Pick<ProviderPreset, 'endpointHint' | 'zhEndpointHint'>,
+): string | null {
+  if (isZhLocale() && preset.zhEndpointHint) return preset.zhEndpointHint
+  return preset.endpointHint ?? null
+}
+
+/**
+ * Returns the preset's localized endpoint hint only when the active endpoint host still matches
+ * one of the preset's own endpoints or routes, so manual custom-domain overrides do not inherit
+ * an official-domain explanation.
+ */
+export function activePresetEndpointHint(
+  preset:
+    | Pick<ProviderPreset, 'endpoints' | 'routes' | 'endpointHint' | 'zhEndpointHint'>
+    | null
+    | undefined,
+  endpoints: ProviderEndpoints,
+): string | null {
+  if (!preset) return null
+  const hint = presetEndpointHint(preset)
+  if (!hint) return null
+  const currentHost = hostOfEndpoints(endpoints).toLowerCase()
+  if (!currentHost) return null
+  const presetHosts = new Set<string>()
+  const collect = (ep: ProviderEndpoints) => {
+    for (const proto of PROVIDER_PROTOCOLS) {
+      const value = ep[proto]?.trim()
+      if (!value) continue
+      try {
+        presetHosts.add(new URL(value).host.toLowerCase())
+      } catch {
+        // Ignore malformed URLs.
+      }
+    }
+  }
+  collect(preset.endpoints)
+  for (const route of preset.routes ?? []) {
+    collect(route.endpoints)
+  }
+  return presetHosts.has(currentHost) ? hint : null
 }
 
 export function presetConsoleName(
@@ -870,4 +915,39 @@ export function draftToBalanceSpec(draft: BalanceSpecDraft): ProviderBalanceSpec
     spec.scale = scale
   }
   return spec
+}
+
+export interface QuotaSpecDraft {
+  mode: '' | Exclude<ProviderQuotaMode, 'off'>
+  url: string
+}
+
+export function emptyQuotaSpecDraft(): QuotaSpecDraft {
+  return { mode: '', url: '' }
+}
+
+export function quotaSpecToDraft(spec: ProviderQuotaSpec | null | undefined): QuotaSpecDraft {
+  if (!spec || spec.mode === 'off') return emptyQuotaSpecDraft()
+  return {
+    mode: spec.mode,
+    url: spec.url ?? '',
+  }
+}
+
+export function isQuotaSpecDraftValid(draft: QuotaSpecDraft): boolean {
+  if (!draft.mode) return true
+  const url = draft.url.trim()
+  if (draft.mode === 'kettu-v1') {
+    return url.length > 0 && isValidBalanceHttpUrl(url)
+  }
+  return url === '' || isValidBalanceHttpUrl(url)
+}
+
+export function draftToQuotaSpec(draft: QuotaSpecDraft): ProviderQuotaSpec | null {
+  if (!draft.mode) return null
+  const url = draft.url.trim()
+  return {
+    mode: draft.mode,
+    ...(url ? { url } : {}),
+  }
 }

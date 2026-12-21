@@ -37,7 +37,21 @@ import type {
   SshLeaseDurationMinutes,
   SshServerTier,
 } from './ssh-vault'
+import {
+  isSessionFailureReason,
+  sanitizeRetryAt,
+  SESSION_FAILURE_REASONS,
+  type SessionEndedFailure,
+  type SessionFailureReason,
+} from './session-failure'
 import { isTurnUsage, type TurnModelUsage, type TurnUsage } from './turn-usage'
+
+export {
+  isSessionFailureReason,
+  SESSION_FAILURE_REASONS,
+  type SessionEndedFailure,
+  type SessionFailureReason,
+}
 import type { BrowserOriginAnswer } from './browser'
 import {
   isControlOutcome,
@@ -82,12 +96,14 @@ import type { PluginConversion } from './plugin-convert'
 import type { ProjectConfigSkippedView } from './project-config-consent'
 import {
   isPermissionScope,
+  isRoutineReportPolicy,
   isSchedule,
   isTimeLimit,
   ROUTINE_PATH_CHARS,
   ROUTINE_READ_ROOTS_LIMIT,
   type PermissionScope,
   type RoutineRef,
+  type RoutineReportPolicy,
   type Schedule,
   type TimeLimitMinutes,
 } from './routines'
@@ -579,6 +595,13 @@ export interface PendingInterSessionTask {
   sourceHostName?: string
 }
 
+/**
+ * Delivery semantics for an inter-session prompt:
+ * - `'notification'`: passive child completion report or non-directive notification
+ * - `'directive'`: active follow-up task instruction (e.g. `send_message`)
+ */
+export type InterSessionKind = 'notification' | 'directive'
+
 export interface QueuedPrompt {
   id: string
   content: UserContent[]
@@ -595,6 +618,12 @@ export interface QueuedPrompt {
   comments?: QueuedComments
   /** Set for a message the owner sent from a Bot's chat channel. */
   channel?: FromChannel
+  /**
+   * Explicit inter-session delivery semantics when queued on `pendingInterSession`:
+   * `'notification'` for passive completion reports and non-directive notifications,
+   * `'directive'` for active follow-up task instructions (e.g. `send_message`).
+   */
+  interSessionKind?: InterSessionKind
 }
 
 /** How a message of comments reads in the queue: how many, and the text or else the first one. */
@@ -631,6 +660,16 @@ export interface FromSessionEnded {
   entryId?: string
   /** Stored position of `entryId` in the child session, for paged loading on jump. */
   pos?: number
+  /**
+   * Allowlisted structured failure category when `stopReason === null` and the failure was reliably
+   * classified. Omitted for non-failed turns and unclassifiable errors.
+   */
+  failureReason?: SessionFailureReason
+  /**
+   * Explicit-source epoch ms when retrying is expected to succeed. Only set when
+   * `stopReason === null` and `failureReason` is present.
+   */
+  retryAt?: number
 }
 
 /** The session that started or messaged another one through the session tools. */
@@ -970,6 +1009,12 @@ export function parseFromSessionEnded(value: unknown): FromSessionEnded | undefi
     typeof raw.pos === 'number' && Number.isSafeInteger(raw.pos) && raw.pos >= 0
       ? raw.pos
       : undefined
+  const failureReason =
+    raw.stopReason === null && isSessionFailureReason(raw.failureReason)
+      ? raw.failureReason
+      : undefined
+  const retryAt =
+    failureReason !== undefined ? sanitizeRetryAt(raw.retryAt, completedAt) : undefined
   return {
     agent: raw.agent,
     stopReason: raw.stopReason,
@@ -977,6 +1022,8 @@ export function parseFromSessionEnded(value: unknown): FromSessionEnded | undefi
     ...(completedAt !== undefined ? { completedAt } : {}),
     ...(entryId !== undefined ? { entryId } : {}),
     ...(pos !== undefined ? { pos } : {}),
+    ...(failureReason !== undefined ? { failureReason } : {}),
+    ...(retryAt !== undefined ? { retryAt } : {}),
   }
 }
 
@@ -1092,6 +1139,8 @@ export interface SessionUsageCost {
 export interface SessionUsage {
   used: number // tokens in the context window now
   size: number // the context window
+  /** Auto-compact threshold in tokens when configured strictly below `size`. */
+  autoCompactWindow?: number
   cost: SessionUsageCost | null
   tokens: TokenTotals | null // session totals, when the agent reports them
   cache?: PromptCache // the main thread's prompt cache, from its first request on
@@ -1220,6 +1269,48 @@ export type CommandOrigin =
 /** What qualifies a command's name where two share it: `name:command`. */
 export function commandQualifier(origin: CommandOrigin): string {
   return origin.kind === 'plugin' ? origin.name : 'user'
+}
+
+/**
+ * The qualified invocation name of a Kettu file command: `qualifier:name`, or
+ * `qualifier:name#pluginId` when multiple commands share `qualifier:name`.
+ */
+export function qualifiedCommandName(
+  name: string,
+  origin: CommandOrigin,
+  disambiguate = false,
+): string {
+  const qualified = `${commandQualifier(origin)}:${name}`
+  return disambiguate && origin.kind === 'plugin' && origin.id !== ''
+    ? `${qualified}#${origin.id}`
+    : qualified
+}
+
+/** Parsed components of a typed slash command token (without its leading `/`). */
+export interface ParsedCommandInvocation {
+  qualifier: string | null
+  name: string
+  pluginId: string | null
+}
+
+/**
+ * Splits a slash command token (without its leading `/`) into optional qualifier, command name,
+ * and optional disambiguating plugin id (`qualifier:name#pluginId`).
+ */
+export function parseCommandInvocation(token: string): ParsedCommandInvocation {
+  const colon = token.indexOf(':')
+  if (colon <= 0) return { qualifier: null, name: token, pluginId: null }
+  const qualifier = token.slice(0, colon)
+  const rest = token.slice(colon + 1)
+  const hash = rest.indexOf('#')
+  if (hash > 0 && hash < rest.length - 1) {
+    return {
+      qualifier,
+      name: rest.slice(0, hash),
+      pluginId: rest.slice(hash + 1),
+    }
+  }
+  return { qualifier, name: rest, pluginId: null }
 }
 
 /** Where a command in the slash list comes from; `kettu` is one the app itself provides. */
@@ -2000,7 +2091,7 @@ export interface RemoteDelegationEntry {
   /** Shared id linking the `'started'` notice and its `'report'` outcome in this thread. */
   delegationId: string
   phase: RemoteDelegationPhase
-  /** Target computer id, or null when targeting the local host from a remote origin session. */
+  /** Target computer id in the origin host's perspective, or null when targeting the origin host itself. */
   targetHostId: string | null
   targetHostName: string
   targetHostPlatform?: string
@@ -2102,6 +2193,7 @@ export interface RoutineCardFields {
   scope: PermissionScope
   permissionMode?: WorkflowPermissionMode | null
   allowSubsessions?: boolean
+  reportPolicy?: RoutineReportPolicy
   timeLimitMinutes: TimeLimitMinutes
   enabled: boolean
 }
@@ -5145,6 +5237,7 @@ function isRoutineCardFields(value: unknown): value is RoutineCardFields {
       value.permissionMode === 'auto' ||
       value.permissionMode === 'full-access') &&
     (value.allowSubsessions === undefined || typeof value.allowSubsessions === 'boolean') &&
+    (value.reportPolicy === undefined || isRoutineReportPolicy(value.reportPolicy)) &&
     isTimeLimit(value.timeLimitMinutes) &&
     typeof value.enabled === 'boolean'
   )
@@ -5528,6 +5621,7 @@ export function toPendingInterSessionTasks(
   const out: PendingInterSessionTask[] = []
   for (const item of items) {
     if (
+      item.interSessionKind === 'notification' ||
       item.from?.ended !== undefined ||
       item.from?.handoff !== undefined ||
       item.from?.event !== undefined ||

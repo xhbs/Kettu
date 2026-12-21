@@ -14,7 +14,7 @@ import type { UsageScope } from '@shared/usage'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { useTokenUnit } from '@renderer/hooks/use-token-unit'
-import { clockTime, percent, tokens, usd } from '@renderer/lib/format'
+import { clockTime, exactTurnCost, percent, tokens, usd } from '@renderer/lib/format'
 import type { UsagePage as PageData } from '@renderer/stores/usage'
 import { ChartTip, TipRow } from './chart'
 import { Count } from './count'
@@ -55,6 +55,8 @@ export function FigureCards({
   begun,
   agent,
   scope,
+  metric,
+  onMetricChange,
 }: {
   page: PageData
   /** The page's days for the agents the filter keeps. */
@@ -64,6 +66,8 @@ export function FigureCards({
   begun: number
   agent: AgentFilter
   scope: UsageScope
+  metric: Metric
+  onMetricChange: (next: Metric) => void
 }) {
   const { t } = useTranslation('usage')
   const tokenUnit = useTokenUnit()
@@ -155,11 +159,13 @@ export function FigureCards({
   const average = perPeriod(facts.tokens)
   const requestAverage = perPeriod(requests)
   return (
-    <section className="k-u-figs k-u-span-12" aria-label={t('figures.label')}>
+    <section className="k-u-card k-u-figs k-u-span-12" aria-label={t('figures.label')}>
       <Figure
         icon={Activity01Icon}
         label={t('figures.tokens')}
         caption={caption}
+        selected={metric === 'tokens'}
+        onSelect={() => onMetricChange('tokens')}
         value={used ? <Count value={facts.tokens} /> : null}
         side={
           <MiniBars
@@ -190,6 +196,8 @@ export function FigureCards({
         icon={ArrowUpRight01Icon}
         label={t(`metrics.${requestKind}`)}
         caption={caption}
+        selected={metric === 'requests'}
+        onSelect={() => onMetricChange('requests')}
         value={used ? <Count value={requests} /> : null}
         side={
           <MiniBars
@@ -219,7 +227,18 @@ export function FigureCards({
         icon={Coins01Icon}
         label={t('figures.cost')}
         caption={caption}
-        value={cost === null ? null : usd(cost)}
+        selected={metric === 'cost'}
+        onSelect={() => onMetricChange('cost')}
+        value={
+          cost === null ? null : (
+            <Tooltip>
+              <TooltipTrigger render={<span className="tabular-nums" />}>
+                {usd(cost)}
+              </TooltipTrigger>
+              <TooltipContent>{exactTurnCost(cost)}</TooltipContent>
+            </Tooltip>
+          )
+        }
         side={<MiniBars values={periods.cost.map((p) => p.total)} labels={labels} format={usd} />}
         change={costChange}
         second={
@@ -297,7 +316,7 @@ export function FigureCards({
 /** A line that sets a figure against the period before, and that period for its tooltip. */
 type Versus = { line: ReactNode; when: string | null }
 
-/** A figure's card: its name and the bars' period, the value beside the bars, two lines under. */
+/** A figure's cell: its name and the bars' period, the value beside the bars, two lines under. */
 function Figure({
   icon,
   label,
@@ -307,6 +326,8 @@ function Figure({
   change,
   first,
   second,
+  selected,
+  onSelect,
 }: {
   icon: Parameters<typeof Icon>[0]['icon']
   label: string
@@ -317,9 +338,11 @@ function Figure({
   change?: Versus | null
   first?: ReactNode
   second: ReactNode
+  selected?: boolean
+  onSelect?: () => void
 }) {
-  return (
-    <div className="k-u-card k-u-fig">
+  const inner = (
+    <>
       <span className="k-u-fig__top">
         <span className="k-u-fig__name">
           <Icon icon={icon} size={13} />
@@ -346,8 +369,16 @@ function Figure({
         )}
       </span>
       <span className="k-u-fig__line">{second}</span>
-    </div>
+    </>
   )
+  if (onSelect) {
+    return (
+      <button type="button" className="k-u-fig" aria-pressed={selected === true} onClick={onSelect}>
+        {inner}
+      </button>
+    )
+  }
+  return <div className="k-u-fig">{inner}</div>
 }
 
 /** A figure's small bars, the last one darker, each telling its period and amount on hover. */
@@ -374,21 +405,25 @@ function MiniBars({
   }
   const point = (event: PointerEvent<SVGSVGElement>) => {
     const box = event.currentTarget.getBoundingClientRect()
+    if (box.width <= 0) return
+    const scaleX = box.width / BARS_WIDTH
     const index = Math.min(
       n - 1,
       Math.max(0, Math.floor(((event.clientX - box.left) / box.width) * n)),
     )
     const { x, y } = bar(index)
-    setTip({ index, at: rectIn(event.currentTarget, x, Math.min(y, BARS_HEIGHT - 2), width, 0) })
+    setTip({
+      index,
+      at: rectIn(event.currentTarget, x * scaleX, Math.min(y, BARS_HEIGHT - 2), width * scaleX, 0),
+    })
   }
   return (
     <>
       <svg
         aria-hidden
         className="k-u-minibars"
-        width={BARS_WIDTH}
-        height={BARS_HEIGHT}
         viewBox={`0 0 ${BARS_WIDTH} ${BARS_HEIGHT}`}
+        preserveAspectRatio="none"
         onPointerMove={point}
         onPointerLeave={() => setTip(null)}
       >

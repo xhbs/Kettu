@@ -14,20 +14,15 @@ import { TextWrapIcon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
 import { CodeBlock, useIsCodeFenceIncomplete, type ExtraProps } from 'streamdown'
+import { nextCodeBlockFoldOverride, resolveCodeBlockFold } from '@shared/code-block-fold'
 import { FileTypeIcon } from '@renderer/features/files/file-type-icon'
 import { useSettingsStore } from '@renderer/stores/settings-store'
 import { TurnDots } from '../turn-dots'
 import { BlockAction, BlockCopy, BlockFrame, BlockSpacer } from './block-frame'
-import {
-  FOLD_OVER,
-  fenceFileName,
-  fenceLanguage,
-  fenceStartLine,
-  inspectCodeLines,
-} from './code-meta'
+import { fenceFileName, fenceLanguage, fenceStartLine } from './code-meta'
 import { CommandBar } from './command-bar'
 import { isCommandLanguage, useSessionPlatform } from './command'
-import { ReplyContext, StreamGateContext } from './live'
+import { ReplyContext } from './live'
 import { SvgBlock } from './svg-block'
 
 let loadedMermaidBlock: ComponentType<BlockProps> | null = null
@@ -43,7 +38,6 @@ function loadMermaidBlock(): Promise<{ default: ComponentType<BlockProps> }> {
 
 const MermaidBlock = lazy(loadMermaidBlock)
 const MathBlock = lazy(() => import('./math').then((m) => ({ default: m.MathBlock })))
-const TEXT_FOLD_OPTIONS = { foldOver: 10, shownLines: 10 }
 
 function codeOf(children: ReactNode): string {
   if (typeof children === 'string') return children
@@ -127,7 +121,7 @@ export interface BlockProps {
 
 /**
  * Code in the block frame: its file and language on the left, Wrap and Copy on the right, line
- * numbers, and long blocks folded to their first lines until opened (text blocks at 10 lines).
+ * numbers, and anything over 20 lines folded to its first lines until opened.
  */
 export function CodeFrame({
   code,
@@ -142,23 +136,17 @@ export function CodeFrame({
   const defaultExpand = useSettingsStore((s) => s.settings.appearance.codeBlockExpand)
   const [wrapOverride, setWrapOverride] = useState<boolean | null>(null)
   const wrap = wrapOverride ?? defaultWrap
-  // A block that arrives while the reply is being written stays open, so it never shrinks under
-  // the reader once its fence closes; one loaded with the history follows the expand default.
-  const streamGate = useContext(StreamGateContext)
-  const [startedLive] = useState(() => (streamGate?.live ?? false) || isIncomplete)
   const [foldedOverride, setFoldedOverride] = useState<boolean | null>(null)
   const lang = fenceLanguage(language)
-  const isText = lang.toLowerCase() === 'text'
-  const folded = foldedOverride ?? (!startedLive && (isText || !defaultExpand))
-  const foldOptions = isText ? TEXT_FOLD_OPTIONS : undefined
   const file = fenceFileName(language, meta)
   const startLine = fenceStartLine(meta)
-  // A block still being written shows every line, so it never shrinks under the reader.
-  const { lineCount, shown, hidden } = inspectCodeLines(code, folded && !isIncomplete, foldOptions)
-  const foldable = !isIncomplete && lineCount > (foldOptions?.foldOver ?? FOLD_OVER)
-  const hasLongLine = lineCount <= 3 && /[^\n]{81}/.test(code)
-  const compact =
-    !isIncomplete && !name && !file && !foldable && !isText && !hasLongLine && lineCount <= 3
+  const { folded, foldable, lineCount, shown, hidden } = resolveCodeBlockFold({
+    code,
+    defaultExpand,
+    foldedOverride,
+    isIncomplete,
+  })
+  const compact = !isIncomplete && !name && !file && !foldable && lineCount <= 3
   return (
     <BlockFrame
       ref={frameRef}
@@ -192,13 +180,6 @@ export function CodeFrame({
     >
       {compact && (
         <div className="block-frame-float">
-          <BlockAction
-            label={t('block.wrap')}
-            aria-pressed={wrap}
-            onClick={() => setWrapOverride(!wrap)}
-          >
-            <HugeiconsIcon icon={TextWrapIcon} strokeWidth={1.9} aria-hidden />
-          </BlockAction>
           <BlockCopy text={code} label={t('block.copy')} />
         </div>
       )}
@@ -215,7 +196,7 @@ export function CodeFrame({
             type="button"
             className="block-frame-more"
             aria-expanded={!folded}
-            onClick={() => setFoldedOverride(!folded)}
+            onClick={() => setFoldedOverride(nextCodeBlockFoldOverride(folded, defaultExpand))}
           >
             {folded ? t('block.showMore', { count: hidden }) : t('block.showLess')}
           </button>

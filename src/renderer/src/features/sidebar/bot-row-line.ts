@@ -1,9 +1,12 @@
 // 计算侧边栏 Bot 卡片的展示内容：实时状态行、空闲摘要（最新回复/职责）、活跃时间、未读对话与模型短名。
 
 import type { SessionSummary } from '@shared/agent-host'
-import { decodeProviderModelChoice } from '@shared/agent-providers'
 import { botDeliveryWaits } from '@shared/bot-delivery'
-import type { BotLiveSidebarState } from '@shared/bot-sidebar-state'
+import {
+  resolveBotWorkingHost,
+  type BotLiveSidebarState,
+  type BotSidebarWorkingHost,
+} from '@shared/bot-sidebar-state'
 import {
   BOT_DESCRIPTION_CHARS,
   botDefaultChat,
@@ -13,10 +16,9 @@ import {
   type BotRequest,
   type BotView,
 } from '@shared/bots'
-import type { Platform } from '@shared/platform'
-import type { ModelProvider } from '@shared/providers'
 import { isMultiVendorAgent, type AgentId, type ConfigOption } from '@shared/thread'
-import { botTaskLists } from '@renderer/features/bots/bot-tasks'
+import { decodeProviderModelChoice } from '@shared/agent-providers'
+import type { ModelProvider } from '@shared/providers'
 import {
   resolveProviderModelName,
   splitChoiceName,
@@ -34,11 +36,7 @@ export function readBotSidebarDensity(value: unknown): BotSidebarDensity {
 }
 
 /** 跨主机任务正在执行或等待的目标电脑信息。 */
-export interface BotLineHost {
-  hostId: string | null
-  name: string
-  platform: Platform
-}
+export type BotLineHost = BotSidebarWorkingHost
 
 export type BotLine =
   | { kind: 'needs'; title: string | null }
@@ -94,6 +92,17 @@ function cleanOneLine(text: string | null | undefined): string {
   return text.replace(/\s+/g, ' ').trim()
 }
 
+/** 判断两个毫秒时间戳是否处于同一本地自然日，与 BotManager / botTaskLists 的「今日失败」边界一致。 */
+function sameLocalDay(a: number, b: number): boolean {
+  const da = new Date(a)
+  const db = new Date(b)
+  return (
+    da.getFullYear() === db.getFullYear() &&
+    da.getMonth() === db.getMonth() &&
+    da.getDate() === db.getDate()
+  )
+}
+
 /**
  * 按优先级返回 Bot 当前最需要被感知的动态状态：
  * 等你 > 暂停 > 在做 > 等电脑上线 > 今日失败 > 审批超时 > 刚完成未读 > 空闲。
@@ -103,7 +112,10 @@ export function botRowLine(
   requests: readonly BotRequest[],
   now: number = Date.now(),
   live?: BotLiveSidebarState,
+  home: string | null = null,
 ): BotLine {
+  const isTodayFailed = (r: BotRequest) =>
+    r.status === 'failed' && sameLocalDay(r.endedAt ?? r.updatedAt, now)
   const isWaitingDelivery = (r: BotRequest) =>
     r.status === 'delivered' && botDeliveryWaits(r.delivery)
 
@@ -125,9 +137,8 @@ export function botRowLine(
   if (bot.paused) return { kind: 'paused', finishing: working.length }
   const queued = activeRows.filter((r) => r.status === 'queued')
   if (working.length > 0 || queued.length > 0 || bot.status === 'running' || live?.isLiveWorking) {
-    // 仅当全部进行中的任务都落在同一台远端主机上时才附带电脑名。
-    const away = working.length > 0 && working.every((r) => r.targetHostId !== null)
-    const sameHost = away && working.every((r) => r.targetHostId === working[0]!.targetHostId)
+    // 仅当全部进行中的任务都跨机落在同一台非所属电脑上时才附带电脑名。
+    const workingHost = resolveBotWorkingHost(working, home)
     const workingCount = Math.max(working.length, live?.liveWorkingCount ?? 0)
     return {
       kind: 'working',
@@ -139,15 +150,14 @@ export function botRowLine(
             : null,
       working: workingCount,
       queued: queued.length,
-      host: sameHost ? hostOf(working[0]!) : null,
+      host: workingHost,
     }
   }
 
   const waitingHost = newest(activeRows.filter((r) => r.status === 'waiting_host'))
   if (waitingHost) return { kind: 'waiting-host', host: hostOf(waitingHost) }
 
-  // A failure only needs attention here while it is visible in the Tasks view.
-  const failed = newest(botTaskLists(requests, now).notDone.filter((r) => r.status === 'failed'))
+  const failed = newest(activeRows.filter(isTodayFailed))
   if (failed) return { kind: 'failed', title: failed.title }
 
   const timedOut = newest(activeRows.filter((r) => r.status === 'approval_timeout'))
