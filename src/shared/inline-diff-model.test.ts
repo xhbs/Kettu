@@ -59,7 +59,7 @@ describe('prepareInlineDiff (#4067)', () => {
     expect(view.patch).toContain('@@ -497,7 +497,7 @@')
     expect(view.patch).toContain('+const editedAtLine500 = true')
 
-    const parsed = parsePatchFiles(view.patch!, { throwOnError: true })
+    const parsed = parsePatchFiles(view.patch!, undefined, true)
     const fileDiff = parsed[0]?.files[0]
     expect(fileDiff?.hunks).toHaveLength(1)
     expect(fileDiff?.hunks[0]?.deletionStart).toBe(497)
@@ -89,7 +89,7 @@ describe('prepareInlineDiff (#4067)', () => {
     expect(view.patch).toContain('@@ -2497,7 +2497,7 @@')
     expect(view.patch).toContain('\\ No newline at end of file')
 
-    const parsed = parsePatchFiles(view.patch!, { throwOnError: true })
+    const parsed = parsePatchFiles(view.patch!, undefined, true)
     expect(parsed[0]?.files[0]?.hunks).toHaveLength(3)
   })
 
@@ -113,7 +113,7 @@ describe('prepareInlineDiff (#4067)', () => {
     expect(singleView.truncated).toBe(true)
     expect(singleView.shownLines).toBe(INLINE_DIFF_MAX_LINES)
     expect(singleView.totalLines).toBeGreaterThan(INLINE_DIFF_MAX_LINES)
-    const parsedSingle = parsePatchFiles(singleView.patch!, { throwOnError: true })
+    const parsedSingle = parsePatchFiles(singleView.patch!, undefined, true)
     expect(parsedSingle[0]?.files[0]?.hunks).toHaveLength(1)
     expect(parsedSingle[0]?.files[0]?.hunks[0]?.deletionStart).toBe(597)
     expect(parsedSingle[0]?.files[0]?.hunks[0]?.unifiedLineCount).toBe(INLINE_DIFF_MAX_LINES)
@@ -133,7 +133,7 @@ describe('prepareInlineDiff (#4067)', () => {
     expect(multiView.truncated).toBe(true)
     expect(multiView.shownLines).toBeLessThanOrEqual(INLINE_DIFF_MAX_LINES)
     expect(multiView.totalLines).toBe(320)
-    const parsedMulti = parsePatchFiles(multiView.patch!, { throwOnError: true })
+    const parsedMulti = parsePatchFiles(multiView.patch!, undefined, true)
     expect(parsedMulti[0]?.files[0]?.hunks.length).toBeGreaterThan(1)
   })
 
@@ -206,7 +206,7 @@ describe('prepareInlineDiff (#4067)', () => {
       shownLines: 8,
       totalLines: 8,
     })
-    const parsed = parsePatchFiles(view.kind === 'diff' ? view.patch! : '', { throwOnError: true })
+    const parsed = parsePatchFiles(view.kind === 'diff' ? view.patch! : '', undefined, true)
     expect(parsed[0]?.files[0]?.hunks[0]?.additionStart).toBe(14_997)
   })
 
@@ -234,7 +234,7 @@ describe('prepareInlineDiff (#4067)', () => {
     expect(view.totalLines).toBe(260)
     expect(view.patch).toContain(`@@ -500,0 +501,${INLINE_DIFF_MAX_LINES} @@`)
 
-    const parsed = parsePatchFiles(view.patch!, { throwOnError: true })
+    const parsed = parsePatchFiles(view.patch!, undefined, true)
     expect(parsed[0]?.files[0]?.hunks[0]?.additionStart).toBe(501)
     expect(parsed[0]?.files[0]?.hunks[0]?.additionCount).toBe(INLINE_DIFF_MAX_LINES)
   })

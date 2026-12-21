@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { EditorState, Text } from '@codemirror/state'
+import { EditorState, Text } from '@codemirror/state'
 import type { EditorView } from '@codemirror/view'
 import type { AgentId } from '@shared/agents'
 import { DRAFT_BROWSER_PREFIX } from '@shared/browser'
@@ -197,6 +197,8 @@ interface FilesStore {
   open: Record<string, OpenFile[]>
   /** Markdown files show their source instead of the rendered preview, for every file. */
   markdownSource: boolean
+  /** How Markdown files in the Files pane show: rendered/visually edited, or source. */
+  markdownMode: MarkdownMode
   /** SVG files show their source instead of the picture, for every file. */
   svgSource: boolean
   /** The tab that asks first because it has unsaved edits. */
@@ -227,6 +229,7 @@ export const useFilesStore = create<FilesStore>()(() => ({
   byProject: {},
   open: {},
   markdownSource: false,
+  markdownMode: 'visual',
   svgSource: false,
   pending: null,
   pendingQueue: [],
@@ -306,11 +309,17 @@ export interface Buffer {
   isDirty?: (state: EditorState, base: Text) => boolean
   /** Records the saved line-ending baseline matching `state` after a write or reload. */
   markSaved?: (state: EditorState) => void
+  /** The file's dominant line separator, used by the visual Markdown editor. */
+  lineSeparator?: string
+  /** The buffer was created by the visual Markdown editor and needs CodeMirror extensions. */
+  needsSetup?: boolean
   /** Where the editor was scrolled to when it last left the file. */
   scroll: ReturnType<EditorView['scrollSnapshot']> | null
   /** The last jump request the editor acted on. */
   jumped: number
 }
+
+export type MarkdownMode = 'visual' | 'source'
 
 const buffers = new Map<string, Buffer>()
 
@@ -2003,6 +2012,44 @@ export function setDirty(projectPath: string, path: string, dirty: boolean): voi
 export function showMarkdownRendered(projectPath: string, path: string): void {
   useFilesStore.setState({ markdownSource: false })
   update(projectPath, path, { line: null })
+}
+
+/** Changes how Markdown is shown, from the top. */
+export function setMarkdownMode(projectPath: string, path: string, mode: MarkdownMode): void {
+  useFilesStore.setState({ markdownMode: mode })
+  update(projectPath, path, { line: null })
+}
+
+/** Keeps a visual Markdown edit in the same buffer that the source editor and save path use. */
+export function updateMarkdownText(projectPath: string, path: string, text: string): void {
+  const file = findFile(projectPath, path)
+  const content = file?.content
+  if (!file || file.agent || content?.kind !== 'text' || !content.editable) return
+
+  let buffer = getBuffer(projectPath, path)
+  if (!buffer) {
+    buffer = {
+      path,
+      version: content.version,
+      base: Text.empty,
+      state: EditorState.create({ doc: text }),
+      serialize: (state) => state.sliceDoc(),
+      isDirty: (state, base) => state.doc.toString() !== base.toString(),
+      markSaved: () => {},
+      scroll: null,
+      jumped: -1,
+      lineSeparator: content.text.includes('\r\n') ? '\r\n' : '\n',
+      needsSetup: true,
+    }
+    buffers.set(bufferKey(projectPath, path), buffer)
+  }
+
+  const normalized = text.replace(/\r\n|\r/g, '\n')
+  if (buffer.state.doc.toString() === normalized) return
+  buffer.state = buffer.state.update({
+    changes: { from: 0, to: buffer.state.doc.length, insert: normalized },
+  }).state
+  setDirty(projectPath, path, buffer.isDirty?.(buffer.state, buffer.base) ?? true)
 }
 
 /** A media URL without its token: the file's name and the time it was granted at. */

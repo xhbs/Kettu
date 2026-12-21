@@ -540,7 +540,7 @@ describe('readFileDiff bounded patch fallback for >1 MB files (#4067)', () => {
     expect(unstaged.patch).toContain('-line_15000_')
     expect(unstaged.patch).toContain('+line_15000_UPDATED_SINGLE_LINE')
 
-    const parsed = parsePatchFiles(unstaged.patch!, { throwOnError: true })
+    const parsed = parsePatchFiles(unstaged.patch!, undefined, true)
     expect(parsed[0]?.files[0]?.hunks).toHaveLength(1)
     expect(parsed[0]?.files[0]?.hunks[0]?.additionStart).toBe(14_997)
     expect(parsed[0]?.files[0]?.hunks[0]?.deletionStart).toBe(14_997)
@@ -573,7 +573,7 @@ describe('readFileDiff bounded patch fallback for >1 MB files (#4067)', () => {
     expect(commitDiff.binary).toBe(false)
     expect(commitDiff.patch).toContain('+line_15000_UPDATED_SINGLE_LINE')
     expect(
-      parsePatchFiles(commitDiff.patch!, { throwOnError: true })[0]?.files[0]?.hunks,
+      parsePatchFiles(commitDiff.patch!, undefined, true)[0]?.files[0]?.hunks,
     ).toHaveLength(1)
   })
 
@@ -602,7 +602,7 @@ describe('readFileDiff bounded patch fallback for >1 MB files (#4067)', () => {
     expect(diff.binary).toBe(false)
     expect(diff.patch).toBeDefined()
     expect(diff.patch).toContain('+line_10000_RENAMED_AND_EDITED')
-    const parsed = parsePatchFiles(diff.patch!, { throwOnError: true })
+    const parsed = parsePatchFiles(diff.patch!, undefined, true)
     expect(parsed[0]?.files[0]?.hunks[0]?.additionStart).toBe(9_997)
   })
 
@@ -813,6 +813,6 @@ describe('readFileDiff bounded patch fallback for >1 MB files (#4067)', () => {
     expect(diff.newText).toBeNull()
     expect(diff.patch).toBeDefined()
     expect(diff.patch).toContain('+added_1_')
-    expect(parsePatchFiles(diff.patch!, { throwOnError: true })[0]?.files[0]?.hunks).toHaveLength(1)
+    expect(parsePatchFiles(diff.patch!, undefined, true)[0]?.files[0]?.hunks).toHaveLength(1)
   })
 })

@@ -49,7 +49,7 @@ import {
   serializeEditorState,
 } from './code-editor-line-breaks'
 import { noteRange } from './code-note-mark'
-import { splitEditorText, type LineBreak } from './editor-text'
+import { lineBreakOf, splitEditorText, type LineBreak } from './editor-text'
 
 type TextContent = Extract<FileContent, { kind: 'text' }>
 
