@@ -351,8 +351,8 @@ describe('BotManager openSiblingChat (open_bot_chat)', () => {
     expect(preamble).toContain('Keep deploys healthy.')
     expect(preamble).toContain('Handoff brief from sibling chat')
     expect(preamble).toContain('Track v2.1 rollout checklist and canary metrics.')
-    expect(preamble).toContain('For a small or focused change in a granted project or folder')
-    expect(preamble).toContain('Start a work session')
+    expect(preamble).toContain('You may work directly in granted projects and folders')
+    expect(preamble).toContain('Follow ROLE.md')
     expect(preamble).not.toContain('Do NOT modify project code from this chat.')
 
     // Persists across BotManager reload.
