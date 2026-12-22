@@ -296,6 +296,7 @@ export type AppCommand =
   /** Kettu was started again to debug, while this run is a normal one. */
   | { kind: 'confirm-debug-restart' }
   | { kind: 'toggle-sidebar' }
+  | { kind: 'toggle-side-panel' }
   | {
       kind: 'open-session'
       sessionId: string
@@ -486,6 +487,11 @@ export interface IpcInvokeContract {
   'dialog:choose-mcpb-file': { args: []; result: string | null }
   'dialog:choose-extension-file': { args: []; result: string | null }
   'dialog:choose-publish-zip': { args: []; result: string | null }
+  'dialog:choose-migration-folder': { args: [defaultPath: string | null]; result: string | null }
+  'dialog:choose-migration-package': {
+    args: [mode: 'auto' | 'file' | 'folder']
+    result: string | null
+  }
   // `folder`: one the dialog returned, or null for a new folder Kettu makes. Resolves to the id.
   'settings:add-agent': {
     args: [
@@ -949,7 +955,7 @@ export interface IpcInvokeContract {
   'browser:close-tab': { args: [sessionId: string, tabId: string]; result: void }
   // Takes back the session's agent the use of a tab the user opened, from the tab's menu.
   'browser:revoke-tab': { args: [sessionId: string, tabId: string]; result: void }
-  'browser:bounds': { args: [sessionId: string, bounds: BrowserBounds]; result: void }
+  'browser:bounds': { args: [sessionId: string, bounds: BrowserBounds | null]; result: void }
   // A URL the renderer normalised; only http(s) ever reaches the page.
   'browser:navigate': { args: [sessionId: string, url: string]; result: void }
   // Opens a session link: activates a matching tab without reloading, else opens a tab.
@@ -1823,6 +1829,10 @@ export interface KettuApi {
     chooseExtensionFile(): Promise<string | null>
     /** Picks a local .zip archive for publishing to the Marketplace. */
     choosePublishZip(): Promise<string | null>
+    /** Picks an external workbench directory to scan read-only (shows hidden folders). */
+    chooseMigrationFolder(defaultPath?: string | null): Promise<string | null>
+    /** Picks a standard migration folder (`kettu-migration.json`), Bot `.zip`, or `ROLE.md` folder. */
+    chooseMigrationPackage(mode?: 'auto' | 'file' | 'folder'): Promise<string | null>
     chooseShell(): Promise<string | null>
     /**
      * Asks where to save a session's conversation as Markdown, named after its title. The path
@@ -2008,7 +2018,7 @@ export interface KettuApi {
     closeTab(sessionId: string, tabId: string): Promise<void>
     revokeTab(sessionId: string, tabId: string): Promise<void>
     /** Where the pane's page sits, in device-independent pixels; null while it is not shown. */
-    setBounds(sessionId: string, bounds: BrowserBounds): Promise<void>
+    setBounds(sessionId: string, bounds: BrowserBounds | null): Promise<void>
     navigate(sessionId: string, url: string): Promise<void>
     /** Opens a link in the session's active browser (built-in or connected external), falling back to the system browser when external is offline. */
     openLink(sessionId: string, url: string): Promise<BrowserOpenLinkResult>

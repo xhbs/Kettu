@@ -229,6 +229,11 @@ export function fleetNodeRowId(hostId: string | null): string {
   return `fleet-node:${fleetHarnessHostKey(hostId)}`
 }
 
+/** Stable anchor ID for a specific host's harness row in Settings › Updates. */
+export function fleetHarnessRowId(hostId: string | null, agentId: AgentId): string {
+  return `fleet-harness:${fleetHarnessHostKey(hostId)}:${agentId}`
+}
+
 /** Stable dismissal key for a Kettu client update or attention state, immune to requestId/error churn. */
 export function fleetClientDismissId(hostId: string | null, version: string | null): string {
   return `client:${fleetHarnessHostKey(hostId)}:${version ?? ''}`
@@ -906,7 +911,7 @@ export function deriveFleetCombinedView(
   let overallPhase: FleetOverallPhase = 'idle'
   if (clients.overallPhase === 'checking') {
     overallPhase = 'checking'
-  } else if (totalAttention > 0) {
+  } else if (totalAttention > 0 || clients.overallPhase === 'attention') {
     overallPhase = 'attention'
   } else if (clients.overallPhase === 'self_ready' && !harnesses.hasInstallingOrQueued) {
     overallPhase = 'self_ready'

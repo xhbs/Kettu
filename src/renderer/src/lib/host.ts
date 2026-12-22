@@ -604,6 +604,9 @@ export function toHost(method: string, params: unknown, depth: number): unknown 
     if (
       typeof value === 'string' &&
       (key === 'projectPath' ||
+        (key === 'overrideCwd' &&
+          (method === 'sessions.import' || method === 'sessions.importBatch')) ||
+        (key === 'cwd' && method === 'sessions.previewImportable') ||
         (key === 'project' && method.startsWith('memory.')) ||
         ((key === 'folderPath' || key === 'filePath') && method === 'attachments.add') ||
         ((key === 'path' || key === 'before') && isProjectCall(method)) ||
@@ -637,6 +640,18 @@ export function toHost(method: string, params: unknown, depth: number): unknown 
       Array.isArray(value)
     ) {
       copy[key] = value.map((item) => (typeof item === 'string' ? hostPath(item) : item))
+    } else if (
+      key === 'worktree' &&
+      method === 'sessions.create' &&
+      typeof value === 'object' &&
+      value !== null &&
+      !Array.isArray(value)
+    ) {
+      const wt = value as Record<string, unknown>
+      copy[key] = {
+        ...(toHost(method, wt, depth + 1) as Record<string, unknown>),
+        ...(typeof wt.path === 'string' ? { path: hostPath(wt.path) } : {}),
+      }
     } else {
       copy[key] = toHost(method, value, depth + 1)
     }
@@ -671,6 +686,7 @@ export function fromHost(
     learnBots(hostId, result)
     return result
   }
+  if (method.startsWith('avatarPacks.')) return result
   if (
     method === 'projects.list' ||
     method === 'projects.add' ||
@@ -698,6 +714,14 @@ export function fromHost(
     }
   }
   if (method === 'git.repositories') qualifyRepositorySummaries(hostId, result)
+  if (method === 'sessions.importBatch' && result && typeof result === 'object') {
+    const batch = result as { addedProjects?: unknown }
+    if (Array.isArray(batch.addedProjects)) {
+      batch.addedProjects = batch.addedProjects.map((entry) =>
+        typeof entry === 'string' && hostOfPath(entry) === null ? onHost(hostId, entry) : entry,
+      )
+    }
+  }
   if (method === 'sessions.list') {
     qualifySessions(hostId, result)
     return result

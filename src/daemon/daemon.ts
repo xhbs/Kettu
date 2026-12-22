@@ -102,8 +102,14 @@ import type { RemoteIdentity } from '../main/remote-identity'
 import { SettingsStore } from '../main/settings'
 import { answerSettingsCall } from '../main/settings-call'
 import { answerThemeCall } from '../main/theme-call'
-import { SettingsError } from '../main/settings-schema'
+import {
+  assertSafeScratchSettingsOnDisk,
+  mergeSettings,
+  SettingsError,
+  validateSettingsPatch,
+} from '../main/settings-schema'
 import { createDaemonAccountAttacher } from './account'
+import type { AgentFolders } from '../main/agent-folders'
 import { startDaemonAdmin } from './admin'
 import {
   callControl,
@@ -1119,6 +1125,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       })
     }
     let themesRef: ThemeStore | null = null
+    let daemonAgentFolders: AgentFolders | null = null
     const running = new Hosts({
       bundleDir: options.bundleDir,
       dataPath: options.dataPath,
@@ -1195,6 +1202,18 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
             'remote.devices': hosts?.remoteAccess().devices.length ?? null,
             'advanced.data-folder': options.dataPath,
           }),
+          beforeChange: async (patch, patchOptions) => {
+            const validated = validateSettingsPatch(patch)
+            const merged = mergeSettings(settings.get(), validated, patchOptions)
+            await assertSafeScratchSettingsOnDisk(merged, validated, {
+              userDataPath: settings.dataPath,
+            })
+          },
+          addAgent: async (harnessId, name, configDir) => {
+            if (!daemonAgentFolders) throw new Error('Daemon agent registry is still starting.')
+            daemonAgentFolders.remember(configDir)
+            return daemonAgentFolders.add(harnessId, name, configDir, { readOnlyExisting: true })
+          },
         }),
       themeCall: (call) =>
         themesRef
@@ -1630,6 +1649,9 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       sshAudit,
       themes,
       sync: configSync,
+      onAgentFolders: (folders) => {
+        daemonAgentFolders = folders
+      },
       useOwnRelay: useOwn,
       addOwnRelay: addOwn,
       updateOwnRelay: updateOwn,

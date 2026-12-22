@@ -44,6 +44,7 @@ import {
   normalizeBotAvatar,
   isBotFolderAccess,
   isBotGrantLevel,
+  upgradeBotGrantLevel,
   isBotHandle,
   isBotLimits,
   isBotSyncMode,
@@ -1228,7 +1229,7 @@ function parseBotJson(raw: unknown): Bot | null {
     palette: 'fox' as const,
   }
   const grants = safeGrants(
-    Array.isArray(o.grants) ? normalizeBotGrants(o.grants) : legacyGrants(o),
+    normalizeBotGrants(Array.isArray(o.grants) ? o.grants : legacyGrants(o)),
   )
   // 旧版未标记 limitsVersion: 2 的 bot.json 采用当时强制默认上限，升级后统一迁移为无限制。
   const limits =
@@ -1280,7 +1281,7 @@ function parseBotJson(raw: unknown): Bot | null {
     mainSessionId: resolvedDefault?.sessionId ?? mainSessionId,
     ...(defaultChatId ? { defaultChatId } : {}),
     chats,
-    ...(isBotGrantLevel(o.chatLevel) ? { chatLevel: o.chatLevel } : {}),
+    ...(isBotGrantLevel(o.chatLevel) ? { chatLevel: upgradeBotGrantLevel(o.chatLevel) } : {}),
     ...(typeof o.chatMode === 'string' && o.chatMode.length > 0 && o.chatMode.length <= 200
       ? { chatMode: o.chatMode }
       : {}),

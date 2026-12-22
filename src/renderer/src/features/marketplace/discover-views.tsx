@@ -51,7 +51,7 @@ import { useHostScope } from '@renderer/stores/host-scope'
 import { busyKey } from '@renderer/stores/marketplace'
 import { openMarketplace, type MarketplaceTab } from '@renderer/stores/view'
 import { useHostAway } from '@renderer/stores/window-host'
-import { installServer, installSkill, updateCommunitySkill, updateManagedSkill } from './actions'
+import { installServer, updateCommunitySkill, updateManagedSkill } from './actions'
 import { LocalCatalogOffCard } from './catalog-off-card'
 import { pluginListingKey, useComputerThings, workflowListingKey } from './computer-things'
 import {
@@ -75,9 +75,9 @@ import {
   type SearchBuckets,
   type SkillScenario,
 } from './discover-model'
-import { summarizeListDescription } from '@shared/marketplace-discover'
+import { buildSearchKindChips, summarizeListDescription } from '@shared/marketplace-discover'
+import { getVerb } from '@shared/marketplace-get'
 import { useBusy, useConnectFlow, useInstalling, useKeptSkill, useMatchedServer } from './hooks'
-import { HostSentence } from './host-tile'
 import { McpInstallDialog } from './install-dialogs'
 import { MarketPageHead } from './market-rail'
 import { SearchInstalledSection } from './search-installed'
@@ -104,7 +104,8 @@ import {
 } from './tile-art'
 import { ItemTile } from './tiles'
 import { NativePluginSessionGuardDialog } from './update-dialogs'
-import { addCommunityWorkflow, useListingWorkflow, useWorkflowStanding } from './workflow-actions'
+import { useNativeInstall } from './native-install'
+import { useListingWorkflow, useWorkflowStanding } from './workflow-actions'
 import {
   communityWorkflowDescription,
   communityWorkflowName,
@@ -112,6 +113,7 @@ import {
   workflowName,
 } from './workflow-model'
 import { WorkflowUpdateButton } from './workflows'
+import { catalogSkillGet, getSkill, listingSkillGet } from './skill-get'
 
 const COMMUNITY_KIND_KEY: Record<
   PublishKind,
@@ -309,6 +311,7 @@ function EntryPresentationFrame({
   if (variant === 'featured') {
     return (
       <article
+        data-kettu-slot="marketplace-card"
         className="mk4-fc"
         style={{ '--c': cover?.color ?? 'var(--tile-slate)' } as CSSProperties}
         tabIndex={0}
@@ -352,7 +355,14 @@ function EntryPresentationFrame({
 
   if (variant === 'hit') {
     return (
-      <article className="mx-hit" tabIndex={0} role="link" onClick={onOpen} onKeyDown={onKeyDown}>
+      <article
+        data-kettu-slot="marketplace-card"
+        className="mx-hit"
+        tabIndex={0}
+        role="link"
+        onClick={onOpen}
+        onKeyDown={onKeyDown}
+      >
         {tile}
         <div className="mx-hit__head">
           <div className="mx-hit__name" title={name}>
@@ -518,6 +528,7 @@ function McpDiscoverItem({
   const working = busy || Boolean(flow && flow.phase !== 'failed')
 
   const open = () => {
+    scope.useMarketplaceStore.getState().rememberServer(server)
     if (matched && matched.id !== server.id) {
       openMarketplace({ item: keptItemKey('mcp', matched.id), tab })
     } else {
@@ -527,6 +538,7 @@ function McpDiscoverItem({
 
   const handleInstall = () => {
     if (offline) return
+    scope.useMarketplaceStore.getState().rememberServer(server)
     if (needsDialog) {
       setDialogOpen(true)
       return
@@ -544,6 +556,7 @@ function McpDiscoverItem({
   }
 
   const subject = serverSubject(server)
+  const verb = getVerb({ kind: 'mcp', signIn: oauthFlow(server.spec) !== null }, 'row')
 
   return (
     <>
@@ -572,8 +585,8 @@ function McpDiscoverItem({
           ) : (
             <GetPill
               state={working ? 'busy' : 'install'}
-              label={working ? t('row.installing') : t('row.install')}
-              ariaLabel={t('row.action', { action: t('row.install'), name: server.title })}
+              label={working ? t('row.installing') : t(`get.verb.${verb}`)}
+              ariaLabel={t('row.action', { action: t(`get.verb.${verb}`), name: server.title })}
               disabled={offline}
               onClick={handleInstall}
             />
@@ -631,10 +644,7 @@ function SkillDiscoverItem({
       open()
       return
     }
-    void installSkill(scope, { kind: 'catalog', id: skill.id }, 'all', skill.id, {
-      changeAgents: (installedId) =>
-        requestQuickAgents({ kind: 'skill', id: installedId, hostId: scope.hostId }),
-    })
+    void getSkill(scope, catalogSkillGet(skill))
   }
 
   const subject = skillSubject(skill.name, inferSkillScenario(skill))
@@ -855,8 +865,8 @@ function CommunityThemeDiscoverItem({
           scope.hostId === null ? (
             <GetPill
               state={action.busy === 'use' ? 'busy' : 'use'}
-              label={t('themes.home.useTheme')}
-              ariaLabel={t('row.action', { action: t('themes.home.useTheme'), name })}
+              label={t('get.verb.use')}
+              ariaLabel={t('row.action', { action: t('get.verb.use'), name })}
               onClick={() => void action.useTheme()}
             />
           ) : (
@@ -870,9 +880,9 @@ function CommunityThemeDiscoverItem({
         ) : (
           <GetPill
             state={action.busy === 'install' ? 'busy' : 'install'}
-            label={action.busy === 'install' ? t('row.installing') : t('row.install')}
-            ariaLabel={t('row.action', { action: t('row.install'), name })}
-            onClick={() => void action.install({ use: false })}
+            label={action.busy === 'install' ? t('row.installing') : t('get.verb.use')}
+            ariaLabel={t('row.action', { action: t('get.verb.use'), name })}
+            onClick={() => void action.install()}
           />
         )
       }
@@ -1058,12 +1068,7 @@ function CommunitySkillPill({
       label={busy ? t('row.installing') : t('row.install')}
       ariaLabel={t('row.action', { action: t('row.install'), name })}
       disabled={offline}
-      onClick={() =>
-        void installSkill(scope, { kind: 'kettu', id: item.id }, 'all', id, {
-          changeAgents: (installedId) =>
-            requestQuickAgents({ kind: 'skill', id: installedId, hostId: scope.hostId }),
-        })
-      }
+      onClick={() => void getSkill(scope, listingSkillGet(item))}
     />
   )
 }
@@ -1081,7 +1086,6 @@ function CommunityWorkflowPill({
 }) {
   const { t } = useTranslation('marketplace')
   const scope = useHostScope()
-  const offline = useHostAway(scope.hostId) !== null
   const added = useListingWorkflow(item.id)
   const standing = scope.useMarketplaceStore((s) => s.communityInstalled?.standings[item.id])
   const busy = useBusy(busyKey('community', item.id))
@@ -1104,10 +1108,9 @@ function CommunityWorkflowPill({
   return (
     <GetPill
       state={busy ? 'busy' : 'install'}
-      label={busy ? t('row.installing') : t('row.install')}
-      ariaLabel={t('row.action', { action: t('row.install'), name })}
-      disabled={offline}
-      onClick={() => void addCommunityWorkflow(scope, item, { tab, stay: true, approve: true })}
+      label={busy ? t('row.installing') : t('get.verb.view')}
+      ariaLabel={t('row.action', { action: t('get.verb.view'), name })}
+      onClick={onOpen}
     />
   )
 }
@@ -1275,46 +1278,26 @@ function NativePluginDiscoverItem({
 }) {
   const { t, i18n } = useTranslation('marketplace')
   const locale = i18n.language
-  const { hasMultipleComputers } = useMarketplaceScopeInfo()
   const chosen = useChosenComputerFacts()
   const [busy, setBusy] = useState(false)
   const [guardOpen, setGuardOpen] = useState(false)
+  const native = useNativeInstall(plugin, chosen.name)
+  const install = native.ask
   const text = nativePluginLocaleText(plugin.manifest, locale)
   const open = () => openMarketplace({ item: nativePluginItemKey(plugin.id), tab })
   const installed = chosen.thisComputer && plugin.installState === 'installed'
   const installing =
     chosen.thisComputer &&
-    (busy || plugin.installState === 'downloading' || plugin.installState === 'verifying')
+    (busy ||
+      native.busy ||
+      plugin.installState === 'downloading' ||
+      plugin.installState === 'verifying')
   const hasUpdate = installed && Boolean(plugin.updateAvailable)
   const runnableOnChosen = canRunOn(chosen, {
     desktopOnly: !plugin.manifest.headless,
     platforms: plugin.manifest.platforms,
     remoteInstallable: false,
   })
-
-  const install = async () => {
-    setBusy(true)
-    try {
-      await window.kettu.nativePlugins.install(plugin.id)
-      const undoAction = {
-        label: t('redesign.toast.undo'),
-        onClick: () => void window.kettu.nativePlugins.uninstall(plugin.id).catch(() => {}),
-      }
-      toast(
-        hasMultipleComputers
-          ? t('multiHost.toast.pluginInstalledOn', { name: text.title, host: chosen.name })
-          : t('nativePlugins.toast.installed', { name: text.title }),
-        undoAction,
-        { tone: 'success' },
-      )
-    } catch (err) {
-      toast(t('nativePlugins.toast.failed', { error: errorMessage(err) }), undefined, {
-        tone: 'warning',
-      })
-    } finally {
-      setBusy(false)
-    }
-  }
 
   const update = async () => {
     if ((plugin.activeSessionCount ?? 0) > 0) {
@@ -1410,6 +1393,7 @@ function NativePluginDiscoverItem({
           onOpenChange={setGuardOpen}
         />
       )}
+      {native.dialog}
     </>
   )
 }
@@ -1542,7 +1526,12 @@ export function FeaturedRow({
       ))}
       {entries.length === 0 &&
         Array.from({ length: pending }, (_, idx) => (
-          <div key={idx} className="mk4-fc mk4-fc--skeleton" aria-hidden="true">
+          <div
+            key={idx}
+            data-kettu-slot="marketplace-card"
+            className="mk4-fc mk4-fc--skeleton"
+            aria-hidden="true"
+          >
             <div className="mk4-fc__cover" />
             <span className="mk4-fc__tile">
               <Skeleton className="k-mkt-skeleton__tile" />
@@ -1670,8 +1659,6 @@ export function SortDropdown({
 export function McpKindPage({ src }: { src: DiscoverSources }) {
   const { t, i18n } = useTranslation('marketplace')
   const sectionRef = useRef<HTMLElement | null>(null)
-  const { hasMultipleComputers } = useMarketplaceScopeInfo()
-  const chosen = useChosenComputerFacts()
   const [category, setCategory] = useState<McpCategory | 'all'>('all')
   const [sort, setSort] = useState<CatalogSort>('popular')
 
@@ -1682,6 +1669,8 @@ export function McpKindPage({ src }: { src: DiscoverSources }) {
     totalCount: model.totalCount,
     totalIsOpen: model.totalIsOpen,
     hasMorePages: model.hasMorePages,
+    nextCursor: model.nextCursor,
+    needsFullBuffer: model.needsFullBuffer,
     loadingMore: model.loadingMore,
     moreError: model.moreError,
     pageSize: KIND_PAGE_SIZE,
@@ -1696,19 +1685,7 @@ export function McpKindPage({ src }: { src: DiscoverSources }) {
     <>
       <MarketPageHead
         title={t('sections.mcp')}
-        subtitle={
-          hasMultipleComputers ? (
-            <>
-              <HostSentence
-                render={(token) => t('computers.kind.installsOn', { name: token })}
-                facts={chosen}
-              />{' '}
-              · {t('kindIntro.mcp')}
-            </>
-          ) : (
-            t('kindIntro.mcp')
-          )
-        }
+        subtitle={t('kindIntro.mcp')}
         end={<SortDropdown sort={sort} onChange={setSort} />}
       />
 
@@ -1751,7 +1728,7 @@ export function McpKindPage({ src }: { src: DiscoverSources }) {
         })}
       </div>
 
-      {!model.pending && model.entries.length === 0 ? (
+      {!model.pending && !pager.pageLoading && model.entries.length === 0 ? (
         <div className="ui-as-rise ui-as-int-empty">
           <EmptyState title={t('catalog.emptyTitle')} text={t('catalog.emptyText')} />
         </div>
@@ -1787,8 +1764,6 @@ export function McpKindPage({ src }: { src: DiscoverSources }) {
 export function PluginsKindPage({ src }: { src: DiscoverSources }) {
   const { t, i18n } = useTranslation('marketplace')
   const sectionRef = useRef<HTMLElement | null>(null)
-  const { hasMultipleComputers } = useMarketplaceScopeInfo()
-  const chosen = useChosenComputerFacts()
   const catalogOff = useMarketplaceCatalogOffHere()
   const [sort, setSort] = useState<CatalogSort>('popular')
 
@@ -1799,6 +1774,8 @@ export function PluginsKindPage({ src }: { src: DiscoverSources }) {
     totalCount: model.totalCount,
     totalIsOpen: model.totalIsOpen,
     hasMorePages: model.hasMorePages,
+    nextCursor: model.nextCursor,
+    needsFullBuffer: model.needsFullBuffer,
     loadingMore: model.loadingMore,
     moreError: model.moreError,
     pageSize: KIND_PAGE_SIZE,
@@ -1812,19 +1789,7 @@ export function PluginsKindPage({ src }: { src: DiscoverSources }) {
     <>
       <MarketPageHead
         title={t('page.tabs.plugins')}
-        subtitle={
-          hasMultipleComputers ? (
-            <>
-              <HostSentence
-                render={(token) => t('computers.kind.installsOn', { name: token })}
-                facts={chosen}
-              />{' '}
-              · {t('kindIntro.plugins')}
-            </>
-          ) : (
-            t('kindIntro.plugins')
-          )
-        }
+        subtitle={t('kindIntro.plugins')}
         end={
           catalogOff && !model.pending && model.entries.length === 0 ? undefined : (
             <SortDropdown sort={sort} onChange={setSort} />
@@ -1832,7 +1797,7 @@ export function PluginsKindPage({ src }: { src: DiscoverSources }) {
         }
       />
 
-      {!model.pending && model.entries.length === 0 ? (
+      {!model.pending && !pager.pageLoading && model.entries.length === 0 ? (
         catalogOff ? (
           <LocalCatalogOffCard />
         ) : (
@@ -1878,8 +1843,6 @@ export function PluginsKindPage({ src }: { src: DiscoverSources }) {
 export function WorkflowsKindPage({ src }: { src: DiscoverSources }) {
   const { t, i18n } = useTranslation('marketplace')
   const sectionRef = useRef<HTMLElement | null>(null)
-  const { hasMultipleComputers } = useMarketplaceScopeInfo()
-  const chosen = useChosenComputerFacts()
   const catalogOff = useMarketplaceCatalogOffHere()
   const [sort, setSort] = useState<CatalogSort>('popular')
 
@@ -1890,6 +1853,8 @@ export function WorkflowsKindPage({ src }: { src: DiscoverSources }) {
     totalCount: model.totalCount,
     totalIsOpen: model.totalIsOpen,
     hasMorePages: model.hasMorePages,
+    nextCursor: model.nextCursor,
+    needsFullBuffer: model.needsFullBuffer,
     loadingMore: model.loadingMore,
     moreError: model.moreError,
     pageSize: KIND_PAGE_SIZE,
@@ -1903,19 +1868,7 @@ export function WorkflowsKindPage({ src }: { src: DiscoverSources }) {
     <>
       <MarketPageHead
         title={t('page.tabs.workflow')}
-        subtitle={
-          hasMultipleComputers ? (
-            <>
-              <HostSentence
-                render={(token) => t('computers.kind.installsOn', { name: token })}
-                facts={chosen}
-              />{' '}
-              · {t('redesign.workflows.intro')}
-            </>
-          ) : (
-            t('redesign.workflows.intro')
-          )
-        }
+        subtitle={t('redesign.workflows.intro')}
         end={
           catalogOff && !model.pending && model.entries.length === 0 ? undefined : (
             <SortDropdown sort={sort} onChange={setSort} />
@@ -1923,7 +1876,7 @@ export function WorkflowsKindPage({ src }: { src: DiscoverSources }) {
         }
       />
 
-      {!model.pending && model.entries.length === 0 ? (
+      {!model.pending && !pager.pageLoading && model.entries.length === 0 ? (
         catalogOff ? (
           <LocalCatalogOffCard />
         ) : (
@@ -1966,8 +1919,6 @@ export function WorkflowsKindPage({ src }: { src: DiscoverSources }) {
 export function SkillsKindPage({ src }: { src: DiscoverSources }) {
   const { t, i18n } = useTranslation('marketplace')
   const sectionRef = useRef<HTMLElement | null>(null)
-  const { hasMultipleComputers } = useMarketplaceScopeInfo()
-  const chosen = useChosenComputerFacts()
   const [scenario, setScenario] = useState<SkillScenario | 'all'>('all')
   const [publisher, setPublisher] = useState<string>('all')
   const [sort, setSort] = useState<CatalogSort>('popular')
@@ -1980,6 +1931,8 @@ export function SkillsKindPage({ src }: { src: DiscoverSources }) {
     totalCount: model.totalCount,
     totalIsOpen: model.totalIsOpen,
     hasMorePages: model.hasMorePages,
+    nextCursor: model.nextCursor,
+    needsFullBuffer: model.needsFullBuffer,
     loadingMore: model.loadingMore,
     moreError: model.moreError,
     pageSize: KIND_PAGE_SIZE,
@@ -2006,19 +1959,7 @@ export function SkillsKindPage({ src }: { src: DiscoverSources }) {
     <>
       <MarketPageHead
         title={t('page.tabs.skills')}
-        subtitle={
-          hasMultipleComputers ? (
-            <>
-              <HostSentence
-                render={(token) => t('computers.kind.installsOn', { name: token })}
-                facts={chosen}
-              />{' '}
-              · {t('skillsPage.intro')}
-            </>
-          ) : (
-            t('skillsPage.intro')
-          )
-        }
+        subtitle={t('skillsPage.intro')}
         end={
           <>
             <Popover open={pubOpen} onOpenChange={setPubOpen}>
@@ -2108,7 +2049,7 @@ export function SkillsKindPage({ src }: { src: DiscoverSources }) {
         })}
       </div>
 
-      {!model.pending && model.entries.length === 0 ? (
+      {!model.pending && !pager.pageLoading && model.entries.length === 0 ? (
         <div className="ui-as-rise ui-as-int-empty">
           <EmptyState title={t('empty.skillsTitle')} text={t('empty.skills')} />
         </div>
@@ -2163,6 +2104,7 @@ export function DiscoverSearchView({
   onOpenAddGithub: () => void
 }) {
   const { t } = useTranslation('marketplace')
+  const { useMarketplaceStore } = useHostScope()
   const { hasMultipleComputers, selectHost } = useMarketplaceScopeInfo()
   const chosen = useChosenComputerFacts()
   const { computers, things } = useComputerThings(hasMultipleComputers)
@@ -2172,6 +2114,11 @@ export function DiscoverSearchView({
   })
   const kind: DiscoverKind = selected.q === query ? selected.kind : 'all'
   const setKind = (next: DiscoverKind) => setSelected({ q: query, kind: next })
+
+  const loadMoreCommunity = () => {
+    if (!buckets.communityScope || buckets.loadingMore) return
+    void useMarketplaceStore.getState().loadMoreCommunity(buckets.communityScope)
+  }
 
   const presenceCounts = useMemo(
     () =>
@@ -2202,10 +2149,12 @@ export function DiscoverSearchView({
     [hasMultipleComputers, query, chosen.id, computers, things, marketplaceKeys],
   )
 
-  const countForKind = (id: DiscoverKind): number =>
-    buckets.counts[id] > 0 ? buckets.counts[id] : installedMatches.counts[id]
-
-  const effectiveKind: DiscoverKind = kind !== 'all' && countForKind(kind) === 0 ? 'all' : kind
+  const { effectiveKind, chips } = buildSearchKindChips({
+    counts: buckets.counts,
+    installedCounts: installedMatches.counts,
+    selectedKind: kind,
+    hasMorePages: buckets.hasMorePages,
+  })
   const kindTitle = (id: Exclude<DiscoverKind, 'all'>): string =>
     id === 'mcp' ? t('sections.mcp') : t(`page.tabs.${id}`)
 
@@ -2213,38 +2162,29 @@ export function DiscoverSearchView({
   const visibleInstalledCount =
     effectiveKind === 'all' ? installedMatches.total : installedMatches.counts[effectiveKind]
 
+  const formatCount = (count: number, open: boolean): string | number =>
+    open ? t('sections.countOpen', { count }) : count
+
   const subtitle: ReactNode = (() => {
     const total = buckets.counts.all
+    const totalDisplay = formatCount(total, buckets.hasMorePages)
     const installed = installedMatches.total
-    if (hasMultipleComputers) {
-      if (total > 0 || installed > 0) {
-        return (
-          <>
-            <HostSentence
-              render={(token) =>
-                t('computers.search.subtitle', {
-                  total,
-                  installed,
-                  name: token,
-                })
-              }
-              facts={chosen}
-            />{' '}
-            · {t('computers.search.subtitleInstallTail', { name: chosen.name })}
-          </>
-        )
-      }
-      return buckets.pending ? undefined : t('search.noneTitle')
+    if ((total > 0 || buckets.hasMorePages) && installed > 0) {
+      return t('search.resultsSubtitleWithInstalled', { total: totalDisplay, installed })
     }
-    if (total > 0 && installed > 0) {
-      return t('search.resultsSubtitleWithInstalled', { total, installed })
+    if (total > 0 || buckets.hasMorePages) {
+      return t('search.resultsSubtitle', { total: totalDisplay })
     }
-    if (total > 0) return t('search.resultsSubtitle', { total })
     if (installed > 0) return t('search.installedOnlySubtitle', { installed })
     return buckets.pending ? undefined : t('search.noneTitle')
   })()
 
-  const hasAnyMatches = buckets.counts.all > 0 || installedMatches.total > 0
+  const hasAnyMatches =
+    buckets.counts.all > 0 ||
+    installedMatches.total > 0 ||
+    buckets.hasMorePages ||
+    buckets.loadingMore ||
+    Boolean(buckets.moreError)
   const primaryOtherMatch =
     otherOnlyMatches.find((match) => match.hostOnline) ?? otherOnlyMatches[0] ?? null
 
@@ -2259,31 +2199,18 @@ export function DiscoverSearchView({
           role="group"
           aria-label={t('page.search')}
         >
-          <button
-            type="button"
-            className="mx-fchip"
-            aria-pressed={effectiveKind === 'all'}
-            onClick={() => setKind('all')}
-          >
-            <span>{t('page.tabs.all')}</span>
-            <small>{countForKind('all')}</small>
-          </button>
-          {SEARCH_GROUP_ORDER.map((id) => {
-            const count = countForKind(id)
-            if (count === 0 && effectiveKind !== id) return null
-            return (
-              <button
-                key={id}
-                type="button"
-                className="mx-fchip"
-                aria-pressed={effectiveKind === id}
-                onClick={() => setKind(id)}
-              >
-                <span>{kindTitle(id)}</span>
-                <small>{count}</small>
-              </button>
-            )
-          })}
+          {chips.map((chip) => (
+            <button
+              key={chip.kind}
+              type="button"
+              className="mx-fchip"
+              aria-pressed={chip.selected}
+              onClick={() => setKind(chip.kind)}
+            >
+              <span>{chip.kind === 'all' ? t('page.tabs.all') : kindTitle(chip.kind)}</span>
+              <small>{formatCount(chip.count, chip.open)}</small>
+            </button>
+          ))}
         </div>
       )}
 
@@ -2295,7 +2222,16 @@ export function DiscoverSearchView({
         </section>
       ) : activeEntries.length === 0 && visibleInstalledCount === 0 ? (
         <div className="ui-as-rise ui-as-int-empty">
-          <EmptyState title={t('search.noneTitle')} text={t('search.none', { query })} />
+          <EmptyState
+            title={buckets.hasMorePages ? t('search.noneLoadedYetTitle') : t('search.noneTitle')}
+            text={
+              buckets.hasMorePages
+                ? effectiveKind === 'all'
+                  ? t('search.noneLoadedYetAll', { query })
+                  : t('search.noneLoadedYet', { kind: kindTitle(effectiveKind), query })
+                : t('search.none', { query })
+            }
+          />
         </div>
       ) : activeEntries.length === 0 ? null : effectiveKind === 'all' ? (
         <>
@@ -2328,6 +2264,7 @@ export function DiscoverSearchView({
             const entries = buckets.remainingByKind[groupKind]
             if (entries.length === 0) return null
             const totalForKind = buckets.counts[groupKind]
+            const totalDisplay = formatCount(totalForKind, buckets.hasMorePages && totalForKind > 0)
             const showAllBtn =
               entries.length > SEARCH_GROUP_PREVIEW || entries.length < totalForKind
             const preview = entries.slice(0, SEARCH_GROUP_PREVIEW)
@@ -2335,11 +2272,11 @@ export function DiscoverSearchView({
               <section key={groupKind} className="mx-dsec">
                 <div className="mx-sechead">
                   <h2>{kindTitle(groupKind)}</h2>
-                  <span className="mx-sechead__n">{totalForKind}</span>
+                  <span className="mx-sechead__n">{totalDisplay}</span>
                   {showAllBtn && (
                     <div className="mx-sechead__end">
                       <button type="button" className="mx-more" onClick={() => setKind(groupKind)}>
-                        <span>{t('search.showAllCount', { count: totalForKind })}</span>
+                        <span>{t('search.showAllCount', { count: totalDisplay })}</span>
                         <Icon icon={ArrowRight01Icon} size={14} />
                       </button>
                     </div>
@@ -2359,7 +2296,9 @@ export function DiscoverSearchView({
         <section className="mx-dsec">
           <div className="mx-sechead">
             <h2>{kindTitle(effectiveKind)}</h2>
-            <span className="mx-sechead__n">{activeEntries.length}</span>
+            <span className="mx-sechead__n">
+              {formatCount(activeEntries.length, buckets.hasMorePages && activeEntries.length > 0)}
+            </span>
           </div>
           <DiscoverRowColumns
             entries={activeEntries}
@@ -2369,6 +2308,35 @@ export function DiscoverSearchView({
           />
         </section>
       )}
+
+      {buckets.communityScope && buckets.moreError ? (
+        <div className="mx-pager-wrap">
+          <div className="mx-pager-error" role="status">
+            <span>{t('notes.communityMore', { error: buckets.moreError })}</span>
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={buckets.loadingMore}
+              disabled={buckets.loadingMore}
+              onClick={loadMoreCommunity}
+            >
+              {t('pagination.retry')}
+            </Button>
+          </div>
+        </div>
+      ) : buckets.communityScope && buckets.hasMorePages ? (
+        <div className="mx-loadmore">
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={buckets.loadingMore}
+            disabled={buckets.loadingMore}
+            onClick={loadMoreCommunity}
+          >
+            {t('more.load')}
+          </Button>
+        </div>
+      ) : null}
 
       {primaryOtherMatch && (
         <p className="mk4-note">

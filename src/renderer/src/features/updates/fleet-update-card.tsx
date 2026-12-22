@@ -21,6 +21,7 @@ import {
   isActionableManualSkipReason,
   isManualDaemonSkipReason,
   type FleetNodeSnapshot,
+  type FleetSummary,
 } from '@shared/fleet-updates'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { CommandLine } from '@renderer/components/command-line'
@@ -129,7 +130,11 @@ function nodeTone(node: FleetNodeSnapshot): 'bad' | 'warn' | 'new' | null {
   return null
 }
 
-function nodeSubtext(node: FleetNodeSnapshot, t: TFunction<'updates'>): string {
+function nodeSubtext(
+  node: FleetNodeSnapshot,
+  t: TFunction<'updates'>,
+  summary: Pick<FleetSummary, 'shouldHoldSelfRestart' | 'selfRestartHoldHosts'>,
+): string {
   switch (node.phase) {
     case 'available':
       return t('fleet.nodeAvailable')
@@ -143,7 +148,15 @@ function nodeSubtext(node: FleetNodeSnapshot, t: TFunction<'updates'>): string {
     case 'ready':
       return t('fleet.nodeReady', { version: node.targetVersion ?? '' })
     case 'ready_self_hold':
-      return t('fleet.nodeReadySelfHold', { version: node.targetVersion ?? '' })
+      if (!summary.shouldHoldSelfRestart) {
+        return t('fleet.nodeReady', { version: node.targetVersion ?? '' })
+      }
+      return summary.selfRestartHoldHosts.length > 0
+        ? t('fleet.nodeReadySelfHoldHosts', {
+            version: node.targetVersion ?? '',
+            hosts: summary.selfRestartHoldHosts.join(t('fleet.hostSeparator')),
+          })
+        : t('fleet.nodeReadySelfHold', { version: node.targetVersion ?? '' })
     case 'waiting_idle':
       return t('fleet.nodeWaitingIdle')
     case 'awaiting_confirmation':
@@ -490,7 +503,7 @@ export function FleetUpdateCard() {
                             <span className="k-num">{node.progress ?? 0}%</span>
                           </span>
                         ) : (
-                          <small>{nodeSubtext(node, t)}</small>
+                          <small>{nodeSubtext(node, t, fleet.summary)}</small>
                         )}
                       </div>
                       <div className="ui-sg-control k-fleet-actions">
@@ -900,7 +913,7 @@ export function FleetTaskDialog({
       node.manualCommand ??
       (variant === 'container' ? containerManualUpdateCommand(node.targetVersion) : 'kettu update')
     return (
-      <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
+      <Dialog protected surface="update" open={open} onOpenChange={(next) => !next && onClose()}>
         <DialogContent size="confirm" showCloseButton>
           <DialogHeader>
             <DialogTitle>
@@ -927,7 +940,7 @@ export function FleetTaskDialog({
     const host = node.isSelf ? t('fleet.thisComputer') : node.name
     const version = node.targetVersion ?? ''
     return (
-      <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
+      <Dialog protected surface="update" open={open} onOpenChange={(next) => !next && onClose()}>
         <DialogContent size="confirm" showCloseButton>
           <DialogHeader>
             <DialogTitle>{t('fleet.taskLinkOnlyTitle', { host, version })}</DialogTitle>
@@ -982,7 +995,7 @@ export function FleetTaskDialog({
   const offersNow = Boolean(conf?.choices.includes('now'))
 
   return (
-    <AlertDialog open={open} onOpenChange={(next) => !next && onClose()}>
+    <AlertDialog protected surface="update" open={open} onOpenChange={(next) => !next && onClose()}>
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>

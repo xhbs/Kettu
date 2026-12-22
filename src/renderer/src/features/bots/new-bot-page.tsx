@@ -50,7 +50,7 @@ import {
 } from '@renderer/lib/bot-ui-state'
 import { errorMessage, hasBotOnHost, hostAt, learnBotHost } from '@renderer/lib/host'
 import { i18n } from '@renderer/lib/i18n'
-import { useAgentsStore } from '@renderer/stores/agents'
+import { agentsOn, useAgentsStore } from '@renderer/stores/agents'
 import { useBotsStore } from '@renderer/stores/bots'
 import { useHostDefaultAgent } from '@renderer/stores/host-scope'
 import { useOtherHosts } from '@renderer/stores/hosts'
@@ -212,9 +212,13 @@ export default function NewBotPage({
   const [picked, setPicked] = useState<AgentChoice | null>(
     prefill ? { agentId: prefill.agentId, model: prefill.model, effort: prefill.effort } : null,
   )
+  const pickedDisabled = useAgentsStore((s) =>
+    picked ? agentsOn(s, home).byId[picked.agentId]?.disabled === true : false,
+  )
+  const validPicked = picked && !pickedDisabled ? picked : null
   const startAgent = agents.find((a) => a.id === defaultAgent) ?? agents[0]
   const choice: AgentChoice | null =
-    picked ?? (startAgent ? { agentId: startAgent.id, model: null, effort: null } : null)
+    validPicked ?? (startAgent ? { agentId: startAgent.id, model: null, effort: null } : null)
 
   const rawHandleInput = handleTouched ? handle : handle || slugifyBotHandle(name)
   const shownHandle = normalizeBotHandle(rawHandleInput)
@@ -360,6 +364,7 @@ export default function NewBotPage({
           pendingPack.packId,
           pendingPack.avatarId,
           pendingPack.palette,
+          { sourceHostId: pendingPack.sourceHostId },
         ).catch((error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' }))
       }
       openBot(outcome.bot.id, { replace: true })
@@ -373,7 +378,7 @@ export default function NewBotPage({
   }
 
   return (
-    <div className="kbn-page">
+    <div data-kettu-region="bot" className="kbn-page">
       <BotSettingsStyles />
       <TopBar>{null}</TopBar>
       <div className="kbn-scroll">
@@ -645,7 +650,7 @@ export default function NewBotPage({
                 grants={grants}
                 targets={targets}
                 servers={servers}
-                tabs={['projects']}
+                kind="projects"
                 level={newLevel}
                 label={t('grants.addProjects')}
                 onAdd={(added) => setGrants((all) => mergeGrants(all, added, targets))}
@@ -662,7 +667,7 @@ export default function NewBotPage({
                 grants={grants}
                 targets={targets}
                 servers={servers}
-                tabs={['ssh']}
+                kind="ssh"
                 label={t('grants.addSsh')}
                 onAdd={(added) => setGrants((all) => mergeGrants(all, added, targets))}
               />

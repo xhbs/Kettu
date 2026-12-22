@@ -73,7 +73,16 @@ export type PermissionAnswer =
   | { optionId: string; note?: string }
   | { answers: QuestionAnswer[] }
   | { values: FormValues }
+  | { unsupported: string }
   | 'cancelled'
+
+/** Error thrown by question-card bridges when interactive prompts are unavailable in the current turn. */
+export class UnsupportedQuestionError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'UnsupportedQuestionError'
+  }
+}
 
 /** An answer that picks an option, which is all a request without questions or a form gets. */
 export type OptionAnswer = { optionId: string; note?: string } | 'cancelled'
@@ -173,6 +182,11 @@ export interface ConnectionHooks {
   limitsObserved?(limits: PlanLimit[], now: number): void
   /** Observed an administrator-managed quota summary with no numeric buckets (e.g. Workspace Team `/usage`). */
   limitsAdminManaged?(now: number): void
+  /**
+   * Called when a shared agent process is confirmed unresponsive (for example, a liveness probe
+   * timed out while a control-plane RPC stayed wedged) and should be terminated and replaced.
+   */
+  unresponsive?(reason: string): void
   log(level: 'info' | 'warn' | 'error', message: string, data?: Record<string, unknown>): void
 }
 
@@ -699,6 +713,8 @@ export interface SessionOptions {
   botContext?: string
   /** Extra authorized directories outside `cwd` granted to this session. */
   additionalDirectories?: readonly string[]
+  /** Remote session ID carried by a Tier B imported session (for example ZCode `zcodeSid`). */
+  importedRemoteSessionId?: string
   /**
    * Kettu's guide and memory worded for an agent with `systemPromptAppend`, which adds them to the
    * system prompt of a session it starts; the agent keeps them with the session, so only
@@ -717,6 +733,11 @@ export interface SessionOptions {
    * configuration instead of overriding it with a hardcoded default.
    */
   initialMode?: string
+  /**
+   * Explicit initial model override when creating a fresh thread (for example when renewing a
+   * Codex thread onto a newly selected model so `thread/start` opens directly on that model).
+   */
+  initialModel?: string
   /** Ask the agent for a guess at the user's next message after each turn, where it offers one. */
   suggestions?: boolean
   /** Antigravity next-message suggestion route chosen for this attach, persisted on `session/new`. */
@@ -1140,4 +1161,9 @@ export interface AgentConnection {
    * used to reconcile a turn whose thread ended with `agent_stopped` before its reply reached Kettu.
    */
   readLatestTurnReplies?(sessionId: string): Promise<LatestTurnReply[] | null>
+  /**
+   * Actively probes whether a shared agent process still answers lightweight local control-plane
+   * requests. Returns `true` when alive (or already closed) and `false` when the probe timed out.
+   */
+  probeLiveness?(timeoutMs?: number): Promise<boolean>
 }

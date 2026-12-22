@@ -2,6 +2,7 @@
 // session lifecycle, sub-sessions, and the session index.
 
 import { normalizeWorktreeBaseBranch } from '@shared/branch-name'
+import { isExistingWorktreeRequest } from '@shared/existing-worktree'
 import {
   buildProviderEffortOption,
   classifyProviderSwitch,
@@ -22,7 +23,7 @@ import type {
   GenUiUpdateRequest,
   GenUiUpdateResult,
 } from './genui/tools'
-import type { PublishVisibility } from '@shared/market-publish'
+import type { PublishListingText, PublishVisibility } from '@shared/market-publish'
 import type { NotificationSoundScenario } from '@shared/notification-sounds'
 import {
   summarizeReportPendingWork,
@@ -34,7 +35,12 @@ import {
   type ReportPendingWork,
 } from '@shared/host-dispatch'
 import type { PermissionRelay } from '@shared/plugin-channels'
-import { effectiveEffortOf, reconcileThoughtLevelForModelSwitch } from '@shared/effort'
+import {
+  effectiveEffortOf,
+  modelHasNoLevels,
+  reconcileThoughtLevelForModelSwitch,
+} from '@shared/effort'
+import { isSpeedOption, modelHasNoSpeeds } from '@shared/speed-option'
 import { decideForkSuggestion, FORK_SUGGESTION_CONTEXT_LIMIT } from '@shared/prompt-suggestions'
 import {
   autoArchiveRefusalMessage,
@@ -43,6 +49,29 @@ import {
   type AutoArchiveSettings,
 } from '@shared/session-auto-archive'
 import { deriveSwarmBadgeSummary } from '@shared/swarm'
+import {
+  DEFAULT_IMPORT_BATCH_CONCURRENCY,
+  MAX_IMPORT_BATCH_CONCURRENCY,
+  canonicalConfigDirKey,
+  type DiscoverImportableParams,
+  type DiscoverImportableResult,
+  type PreviewImportableParams,
+  type SessionImportBatchItemResult,
+  type SessionImportBatchParams,
+  type SessionImportBatchResult,
+  type SessionImportInfo,
+  type SessionImportItemErrorCode,
+  type SessionImportParams,
+  type SessionImportPreview,
+  type SessionImportTier,
+} from '@shared/session-import'
+import { supportsDiskDiscovery } from './session-import/config-dirs'
+import type {
+  ImportedLookupMatch,
+  SessionImportDiscoveryService,
+} from './session-import/discovery-service'
+import type { DiskReplicaTurn } from './session-import/reader-types'
+import { attributeDirectory } from './session-import/worktree-attribution'
 import { createHash, randomUUID } from 'node:crypto'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { mkdir, realpath, stat } from 'node:fs/promises'
@@ -60,6 +89,7 @@ import {
   type ArchivedSessionsStats,
   type AttachmentBytes,
   type ContextBreakdown,
+  type ContinuePausedInfo,
   type DelegateAgentsResult,
   type DelegateTargetAgent,
   type DelegateUnavailableReason,
@@ -99,6 +129,7 @@ import {
   ANTIGRAVITY_FULL_ACCESS,
   canonicalClaudeModel,
   isFullAccessMode,
+  isUnrestrictedSandboxMode,
   type HarnessId,
 } from '@shared/agents'
 import {
@@ -321,6 +352,7 @@ import {
   harnessOf,
   hasTrailingRetryableNotice,
   isSkillCommand,
+  isValidEntryId,
   lastVisibleEntry,
   retryableTurn,
   samePendingInterSessionTasks,
@@ -435,6 +467,7 @@ import {
   type ToolEntry,
   type TurnWaitState,
   type UserContent,
+  type ApprovedWorkflowNotice,
 } from '@shared/thread'
 import { ProtocolConversionError, type ProtocolBridgeSupervisor } from './bridge'
 import { parseCodexResumeProviderError } from './codex/connection'
@@ -542,6 +575,7 @@ import {
 import type { ExitInfo } from './agent-process'
 import { agentError, type AgentManager, type AgentRuntime } from './agents'
 import { isAgyExplicitAuthRejection, isAgyTransientNetworkError } from './antigravity-token'
+import { isTransientOrProxyNetworkError } from './proxy-health'
 import { isAgyProcessLostError, mergePreservedConfig, restoreOrder } from './acp/agy-access'
 import {
   agyModelOptionOf,
@@ -733,6 +767,7 @@ import {
   type RankedHarness,
   type StartedScope,
 } from './started-mode'
+import { gateFor, type AccessTier, type GateAction, type GateDecision } from './permission-gates'
 import type { RoutineSessionHooksRef, RoutineSessionStart } from './routines/hooks'
 import type {
   PendingSessionRequest,
@@ -976,6 +1011,8 @@ export interface SessionTimings {
   streamFlushMs: number
   /** How long the host waits for an agent to confirm `session/cancel` before ending the turn. */
   cancelFallbackMs: number
+  /** How long `letGo()` waits for `connection.closeSession()` before detaching locally. */
+  closeSessionTimeoutMs: number
   /** A changed thread is stored at most this long after its change; a turn's end stores it at once. */
   checkpointMs: number
   /** An idle session lets its agent go this long after it left the front... */
@@ -1036,6 +1073,10 @@ const TRIM_BATCH = 200
 /** How long memory keeps a thread it read back whole, for the edit, fork or handover that asked. */
 const WHOLE_HOLD_MS = 10 * 60_000
 
+/** How long and how many completed `sessions.queue` requestIds are cached to deduplicate retries. */
+const QUEUE_REQUEST_DEDUPE_TTL_MS = 10 * 60_000
+const QUEUE_REQUEST_DEDUPE_MAX = 512
+
 /**
  * Sentinel `PendingCarry.entryId` used when a same-agent session lost its backing transcript and
  * was renewed automatically; carries all entries before the next prompt without a takeover card.
@@ -1083,6 +1124,7 @@ export const SESSION_TIMINGS: SessionTimings = {
   flushMs: 16,
   streamFlushMs: 32,
   cancelFallbackMs: 10_000,
+  closeSessionTimeoutMs: 5_000,
   checkpointMs: 5_000,
   releaseHiddenMs: 60_000,
   releaseShownMs: 30 * 60_000,
@@ -1299,7 +1341,7 @@ export interface SessionMemoryDeps {
     botMemory?: boolean,
   ): Promise<string>
   /** The Bot's own memory index, which its work sessions get ahead of the project's and global. */
-  botIndex?(botId: string): Promise<string>
+  botIndex?(botId: string, tools?: boolean | MemoryToolAccess): Promise<string>
   /** Tool guidance block for Bot sessions when global/project memory is off and Bot memory is on. */
   botOnlyIndex?(tools: boolean | MemoryToolAccess): string
   save(
@@ -1411,6 +1453,8 @@ export interface SessionManagerDeps {
   hasLocalPort?(): boolean
   /** Where threads are stored; without it every session opens through its agent. */
   threads: ThreadStore | null
+  /** Dual-channel read-only Session Import 2.0 discovery & preview service. */
+  importDiscovery?: SessionImportDiscoveryService
   /** Active Kettu account id for filtering account-owned artifacts out of session outputs. */
   artifactAccount?(): string | null
   /** 当会话存储历史被删除、截断或重写时通知外部缓存（例如媒体路径授权正缓存）失效。 */
@@ -1553,6 +1597,8 @@ export interface SessionManagerDeps {
   botMentionTargets?(sessionId: string, handles: readonly string[]): Promise<BotMentionTarget[]>
   /** Whether `sessionId` is a Bot main session with active in-flight dispatched work. */
   botMainHasActiveWork?(sessionId: string): boolean
+  /** Whether `sessionId` is currently answering a cross-Bot or `@handle` hand-off turn. */
+  botMainServingHandoff?(sessionId: string): boolean
   /**
    * Local `bot_work` session IDs whose work belonged to `sessionId` (or was handed off from it)
    * and has settled/reported back, so user continuation can resolve residual auto inbox cards.
@@ -1721,8 +1767,11 @@ interface Turn {
   attachments: string[]
   /** The user entry the turn started with, which shows how its attachments went. */
   entryId: string | null
-  /** Steered caller prompt entry that should trigger a completion report when this turn ends. */
-  reportEntryId?: string
+  /**
+   * Ordered user entry ids (opening prompt, steered inter-session prompts, or prior segment
+   * entries before a waiting-background reset) whose senders asked for a turn-end report.
+   */
+  reportEntryIds?: string[]
   /** Set when `stop_session` cancels this turn so no redundant stop report wakes the caller. */
   suppressReport?: boolean
   /** 本轮正常结束后保持已读（不置未读与提醒）；若期间出现人工输入、审批阻塞或报错则失效。 */
@@ -1772,6 +1821,8 @@ interface Turn {
   markerSuggestion: { text: string | null; status: MarkerSuggestStatus } | null
   /** Provider turn id reported when the turn finished (e.g. Codex turn id for `thread/sample`). */
   providerTurnId: string | null
+  /** Codex model active when this turn dispatched its prompt, for compaction recovery tracking. */
+  codexModel?: string | null
   /** Snapshot and observed events for post-turn prompt cache hit-drop evaluation. */
   cacheCheck: TurnCacheCheck
   /** Kettu-initiated automatic `/compact` turn triggered to recover from context overflow. */
@@ -2004,6 +2055,8 @@ interface Live {
   activity: ToolActivity
   /** Who sent the latest turn: a window's or a device's port, and the device it serves. */
   sender: TurnSender | null
+  /** Last interactive turn sender preserved across internal turns (`portId === null`) for browser routing. */
+  lastBrowserSender: TurnSender | null
   failure: Failure | null
   /** The sign-in notices it shows, settled once the agent reports it is signed in. */
   signInNotices: string[]
@@ -2203,6 +2256,8 @@ interface Live {
   routineReadRoots: readonly string[]
   routineTurnStarted: boolean
   routineTurnEnded: boolean
+  /** True once a human user takes over a routine session after turn 1 (prompt or mode switch). */
+  routineUserTakenOver: boolean
   /** Set while a Bot's message runs in this user session under `routineScope`, cleared at its end. */
   botTurn: boolean
   /** A session another session's agent or a workflow started: what its mode is held to. */
@@ -2316,6 +2371,8 @@ interface Live {
   commandsGeneration: number
   /** Finished provider turn id awaiting a deferred native sample once this session returns to view. */
   unreadSuggestTurnId: string | null
+  /** Latest Codex model confirmed by a completed turn or resumed thread on this live session. */
+  codexLastCompletedModel: string | null
 }
 
 interface KettuQueuedMeta {
@@ -2790,6 +2847,16 @@ function cloneWorktreeRecord(worktree: WorktreeRecord): WorktreeRecord {
 
 function hasActiveWorktree(worktree: WorktreeRecord | undefined): boolean {
   return Boolean(worktree && worktree.path !== '' && worktree.removed === undefined)
+}
+
+function isExternalWorktreeRecord(
+  record: Pick<SessionRecord, 'externalWorktree' | 'worktree'>,
+): boolean {
+  return record.externalWorktree === true || record.worktree?.externalWorktree === true
+}
+
+function hasReadableStoredThread(record: SessionRecord): boolean {
+  return Boolean(record.acpSessionId) || record.importInfo?.tier === 'replica'
 }
 
 /**
@@ -3366,6 +3433,8 @@ interface HeldUnqueuedPrompt {
   queuedBy?: string
   queuedLanguage?: string
   kettuMeta?: KettuQueuedMeta
+  /** When false (edit-in-composer hold), discarding never releases host attachment records. */
+  releaseAttachments: boolean
   expiresAt: number
   timer: ReturnType<typeof setTimeout> | null
   restoring?: Promise<{ restored: boolean }>
@@ -3702,6 +3771,12 @@ export class SessionManager {
   // a limit raised later lets none through before the user writes. In memory: a restart lets a
   // few more through, which the limit tolerates.
   private readonly reportsSent = new Map<string, number>()
+  /** In-flight and recent completed `sessions.queue` calls keyed by `(sessionId, requestId)` for retry dedupe. */
+  private readonly queueRequestsInFlight = new Map<string, Promise<{ itemId: string | null }>>()
+  private readonly queueRequestsCompleted = new Map<
+    string,
+    { result: { itemId: string | null }; at: number }
+  >()
   private readonly watchers = new Map<string, Set<string>>()
   // Port id to the sessions it shows in front, every pane of a split view in view.
   private readonly shown = new Map<string, Set<string>>()
@@ -3767,6 +3842,8 @@ export class SessionManager {
   private readonly projectCards = new Map<string, ProjectCard>()
   /** The digest of what each session's notice last named. */
   private readonly projectNotices = new Map<string, string>()
+  /** What Full access last used of each session's folder without a card, as a key. */
+  private readonly projectUsed = new Map<string, string>()
   /** Memory proposals and writes being answered or taken back, by session and entry, with who. */
   private readonly memoryAnswers = new Map<string, FromDevice | null>()
   /** Each setup that waits, by the computer use service's request id, with who said Not now. */
@@ -3845,6 +3922,8 @@ export class SessionManager {
   private readonly sideCleared = new Map<string, SideChatEntry[]>()
   /** The most recently removed queued prompt per session held during its undo window. */
   private readonly unqueuedUndo = new Map<string, HeldUnqueuedPrompt>()
+  /** Queued prompts temporarily held while being restored into a session's composer draft. */
+  private readonly unqueuedEdits = new Map<string, Map<string, HeldUnqueuedPrompt>>()
   /** Sessions whose outline titles are being written, and when the last failed for others. */
   private readonly titling = new Set<string>()
   private readonly summaryFailedAt = new Map<string, number>()
@@ -3934,8 +4013,10 @@ export class SessionManager {
   private readonly cleanIdleReleased = new Set<string>()
   /** Transcript reads waiting to run, by session id. */
   private readonly cacheReads = new Map<string, ReturnType<typeof setTimeout>>()
-  /** Looks at the shown Claude Code sessions for a program outside Kettu that holds one. */
+  /** Looks at the shown sessions for a program outside Kettu that holds or wrote to one. */
   private readonly unfocusedPorts = new Set<string>()
+  private readonly outsideSyncing = new Map<string, Promise<Live | null>>()
+  private readonly notingTail = new Map<string, Promise<void>>()
   private followTimer: ReturnType<typeof setInterval> | null = null
   private followIntervalMs: number | null = null
   private following = false
@@ -4203,6 +4284,18 @@ export class SessionManager {
     return this.live.has(sessionId) || this.records.has(sessionId)
   }
 
+  /** Whether a session itself, an ancestor, or its owning project is archived. */
+  isSessionArchived(sessionId: string): boolean {
+    const record = this.live.get(sessionId)?.record ?? this.records.get(sessionId)
+    return record ? this.isArchived(record) || this.isProjectArchived(record) : false
+  }
+
+  /** Whether a live session currently has an active turn, pending work, or running subagent. */
+  hasOpenSessionWork(sessionId: string): boolean {
+    const live = this.live.get(sessionId)
+    return live ? this.workOpen(live, true) : false
+  }
+
   /** The titles of a project's sessions, which a fork's title is chosen to differ from. */
   private titlesIn(projectPath: string): Set<string> {
     const titles = new Set<string>()
@@ -4264,9 +4357,10 @@ export class SessionManager {
     return sessionWithPage(record, (id) => this.live.get(id)?.record ?? this.records.get(id)).id
   }
 
-  /** Who sent the session's latest turn, which its browser calls go to; null for none in memory. */
+  /** Who sent the session's latest interactive turn, which its browser calls go to; null for none in memory. */
   browserSender(sessionId: string): TurnSender | null {
-    return this.live.get(sessionId)?.sender ?? null
+    const live = this.live.get(sessionId)
+    return live?.sender ?? live?.lastBrowserSender ?? null
   }
 
   /** The project of the session whose page a browser call drives, or null when it has none. */
@@ -4679,6 +4773,8 @@ export class SessionManager {
         ? { empty: true as const }
         : {}),
       ...(record.worktree ? { worktree: this.worktreeSummary(record.worktree) } : {}),
+      ...(record.externalWorktree ? { externalWorktree: true as const } : {}),
+      ...(record.importInfo ? { importInfo: { ...record.importInfo } } : {}),
       ...(record.agentWorktree ? { agentWorktree: { ...record.agentWorktree } } : {}),
       ...(live?.prepared
         ? {
@@ -4771,25 +4867,63 @@ export class SessionManager {
     return { byProject, noProject }
   }
 
+  /** Finds the canonical project for `folderPath`, preferring primary path over extra folders. */
+  private findProjectByPath(
+    folderPath: string,
+  ):
+    | { path: string; name: string; folders?: readonly string[]; archivedAt?: number | null }
+    | undefined {
+    const { projects, platform } = this.deps
+    if (typeof projects.find === 'function') return projects.find(folderPath)
+    const list = projects.list()
+    return (
+      list.find((p) => samePath(p.path, folderPath, platform)) ??
+      list.find((p) => p.folders?.some((f) => samePath(f, folderPath, platform)))
+    )
+  }
+
   /** Resolves the owning project for a non-scratch session record, matching renderer ownership rules. */
   private owningProjectOf(
     record: Pick<SessionRecord, 'projectPath' | 'projectOwner' | 'scratch'>,
-  ): { path: string; name: string } | undefined {
+  ):
+    | { path: string; name: string; folders?: readonly string[]; archivedAt?: number | null }
+    | undefined {
     if (this.isScratchRecord(record)) return undefined
     const { projects, platform } = this.deps
-    if (typeof projects.find === 'function') {
-      return (
-        projects.find(record.projectPath) ??
-        (record.projectOwner !== undefined ? projects.findPrimary(record.projectOwner) : undefined)
-      )
+    const hasFindPrimary = typeof projects.findPrimary === 'function'
+    const hasFind = typeof projects.find === 'function'
+    if (hasFindPrimary || hasFind) {
+      const primary = hasFindPrimary ? projects.findPrimary(record.projectPath) : undefined
+      if (primary) return primary
+      const explicitOwner =
+        hasFindPrimary && record.projectOwner !== undefined
+          ? projects.findPrimary(record.projectOwner)
+          : undefined
+      if (
+        explicitOwner &&
+        explicitOwner.folders?.some((f) => samePath(f, record.projectPath, platform))
+      ) {
+        return explicitOwner
+      }
+      const folderOwner = hasFind ? projects.find(record.projectPath) : undefined
+      return folderOwner ?? explicitOwner
     }
     const list = projects.list()
-    return (
-      list.find((p) => samePath(p.path, record.projectPath, platform)) ??
-      list.find((p) => p.folders?.some((f) => samePath(f, record.projectPath, platform))) ??
-      (record.projectOwner !== undefined
+    const primary = list.find((p) => samePath(p.path, record.projectPath, platform))
+    if (primary) return primary
+    const explicitOwner =
+      record.projectOwner !== undefined
         ? list.find((p) => samePath(p.path, record.projectOwner!, platform))
-        : undefined)
+        : undefined
+    if (
+      explicitOwner &&
+      explicitOwner.folders?.some((f) => samePath(f, record.projectPath, platform))
+    ) {
+      return explicitOwner
+    }
+    return (
+      list.find((p) => p.folders?.some((f) => samePath(f, record.projectPath, platform))) ??
+      explicitOwner
     )
   }
 
@@ -4849,16 +4983,7 @@ export class SessionManager {
     if (params.projectPath === null) {
       projectFilterKey = null
     } else if (params.projectPath !== undefined) {
-      const owner =
-        typeof this.deps.projects.find === 'function'
-          ? this.deps.projects.find(params.projectPath)
-          : this.deps.projects
-              .list()
-              .find(
-                (p) =>
-                  samePath(p.path, params.projectPath!, platform) ||
-                  (p.folders?.some((f) => samePath(f, params.projectPath!, platform)) ?? false),
-              )
+      const owner = this.findProjectByPath(params.projectPath)
       projectFilterKey = pathKey(owner?.path ?? params.projectPath, platform)
     }
 
@@ -5421,18 +5546,8 @@ export class SessionManager {
   /** Primary path of the project that owns `projectPath` when it is an additional source folder. */
   private projectOwnerOf(projectPath: string): string | undefined {
     if (this.deps.scratch.contains(projectPath)) return undefined
-    const { projects, platform } = this.deps
-    const project =
-      typeof projects.find === 'function'
-        ? projects.find(projectPath)
-        : projects
-            .list()
-            .find(
-              (item) =>
-                samePath(item.path, projectPath, platform) ||
-                (item.folders?.some((folder) => samePath(folder, projectPath, platform)) ?? false),
-            )
-    if (!project || samePath(project.path, projectPath, platform)) return undefined
+    const project = this.findProjectByPath(projectPath)
+    if (!project || samePath(project.path, projectPath, this.deps.platform)) return undefined
     return project.path
   }
 
@@ -6027,6 +6142,20 @@ export class SessionManager {
     let becameNonEmpty = false
     for (const rawPatch of patches) {
       let patch = rawPatch
+      if (patch.op === 'entry.add') {
+        if (!patch.entry || typeof patch.entry !== 'object') {
+          this.deps.diagnostics.log('warn', `Session ${live.id}: skipped malformed entry.add patch`)
+          continue
+        }
+        if (!isValidEntryId(patch.entry.id)) {
+          const repairedId = this.nextId(live)
+          this.deps.diagnostics.log(
+            'warn',
+            `Session ${live.id}: repaired missing entry id on ${String(patch.entry.kind)} entry -> ${repairedId}`,
+          )
+          patch = { op: 'entry.add', entry: { ...patch.entry, id: repairedId } }
+        }
+      }
       if (
         patch.op === 'session.update' &&
         'lastRequest' in patch.changes &&
@@ -6108,6 +6237,29 @@ export class SessionManager {
 
   /** Applies one patch and queues it to send; false for one the thread could not take. */
   private apply(live: Live, patch: Patch): boolean {
+    if (patch.op === 'entry.add') {
+      if (!patch.entry || typeof patch.entry !== 'object') return false
+      if (!isValidEntryId(patch.entry.id)) {
+        const repairedId = this.nextId(live)
+        this.deps.diagnostics.log(
+          'warn',
+          `Session ${live.id}: repaired missing entry id on ${String(patch.entry.kind)} entry -> ${repairedId}`,
+        )
+        patch = { op: 'entry.add', entry: { ...patch.entry, id: repairedId } }
+      }
+    } else if (
+      (patch.op === 'entry.appendText' ||
+        patch.op === 'entry.appendOutput' ||
+        patch.op === 'entry.update' ||
+        patch.op === 'thread.truncate') &&
+      !isValidEntryId(patch.id)
+    ) {
+      this.deps.diagnostics.log(
+        'error',
+        `Session ${live.id}: dropped ${patch.op} with invalid entry id ${String(patch.id)}`,
+      )
+      return false
+    }
     const late = this.leftOut(live) > 0 ? leftEntryOf(live, patch) : null
     if (late !== null) {
       if (patch.op === 'entry.add') {
@@ -7257,6 +7409,35 @@ export class SessionManager {
   }
 
   /**
+   * A Marketplace action an agent did without asking, because its session had full access: a
+   * record in the thread, already under way, that `marketSettled` completes. It waits for nobody,
+   * so it neither marks the session as waiting nor raises attention.
+   */
+  marketRecorded(sessionId: string, ask: MarketAsk): string | null {
+    const live = this.live.get(sessionId)
+    if (!live) return null
+    const entry: MarketPublishEntry = {
+      kind: 'market_publish',
+      id: this.nextId(live),
+      ...ask,
+      expiresAt: Date.now(),
+      auto: true,
+      outcome: {
+        kind:
+          ask.action === 'unlist'
+            ? 'unlisting'
+            : ask.action === 'delete'
+              ? 'deleting'
+              : 'publishing',
+      },
+      after: agentEntryBefore(live.thread),
+    }
+    this.emit(live, [{ op: 'entry.add', entry }])
+    this.touch(live.id)
+    return entry.id
+  }
+
+  /**
    * A window's or a device's answer to a Marketplace card; the first one counts. Publish on a first
    * publish sets the publisher name before anything else, and a name the service refuses keeps the
    * card waiting with the reason.
@@ -7269,6 +7450,7 @@ export class SessionManager {
       visibility?: PublishVisibility
       notes?: string
       handle?: string
+      listing?: PublishListingText
     },
     setPublisher: (handle: string) => Promise<void>,
     device?: FromDevice,
@@ -7304,7 +7486,12 @@ export class SessionManager {
       entryId,
       given.decision === 'later'
         ? { decision: 'later' }
-        : { decision: 'confirm', visibility: given.visibility ?? null, notes },
+        : {
+            decision: 'confirm',
+            visibility: given.visibility ?? null,
+            notes,
+            ...(given.listing ? { listing: given.listing } : {}),
+          },
       device,
     )
   }
@@ -8120,11 +8307,11 @@ export class SessionManager {
     sessionId: string,
     options: { label: string; outcome: string },
   ): void {
-    const resolve = this.deps.agentInbox?.resolveOpenForSessions
-    if (!resolve) return
+    const inbox = this.deps.agentInbox
+    if (!inbox?.resolveOpenForSessions) return
     const workIds = this.deps.botMainReportedWorkSessions?.(sessionId) ?? []
     if (workIds.length === 0) return
-    resolve(workIds, {
+    inbox.resolveOpenForSessions(workIds, {
       kinds: ['report', 'failed'],
       autoGeneratedOnly: true,
       label: options.label,
@@ -8951,6 +9138,33 @@ export class SessionManager {
     }
     this.emit(live, [{ op: 'entry.add', entry }])
     return entry.id
+  }
+
+  /**
+   * A workflow version an agent's tool call brought in and a Full access session approved without
+   * the user: one line in the thread naming the version, with a link to the workflow's page.
+   */
+  workflowApproved(sessionId: string, workflow: ApprovedWorkflowNotice): string | null {
+    const live = this.live.get(sessionId)
+    if (!live) return null
+    const version = workflow.version ?? workflow.hash.slice(0, 8)
+    const id = this.nextId(live)
+    this.emit(live, [
+      {
+        op: 'entry.add',
+        entry: {
+          kind: 'notice',
+          id,
+          severity: 'info',
+          title: t('notice.workflowApproved.title', { name: workflow.name, version }),
+          description: t('notice.workflowApproved.description'),
+          cause: 'workflow_approved',
+          workflow: { ...workflow },
+          after: agentEntryBefore(live.thread),
+        },
+      },
+    ])
+    return id
   }
 
   /** A window's or device's answer to a pending extension card; the first one counts. */
@@ -9825,7 +10039,8 @@ export class SessionManager {
         )
       }
     }
-    // The user may lower the level the card asked for, never raise it.
+    // The user may lower the level the card asked for, never raise it. The grant it adds is kept
+    // as read or write, while this run stays within what was asked.
     const asked = entry.level ?? 'read'
     const allowed = level ? minGrantLevel(asked, level) : asked
     this.settleBotTargetAccess(
@@ -9921,12 +10136,21 @@ export class SessionManager {
     return this.waitingCountOf(live) > 0
   }
 
-  /** Whether a live local Bot chat has its own waiting cards, excluding escalated `bot_work_request` entries. */
+  /** Whether a live local Bot chat has its own waiting cards, excluding escalated `bot_work_request` and mirrored computer cards. */
   isChatDirectlyWaiting(sessionId: string): boolean {
     const live = this.live.get(sessionId)
     if (!live) return false
     this.reconcileBotTargetAccess(live)
-    return this.waitingCountOf(live) - live.workRequests.size > 0
+    let mirroredComputer = 0
+    for (const requestId of live.apps.keys()) {
+      const req = this.appRequests.get(requestId)
+      if (req && req.mirrored?.sessionId === live.id) mirroredComputer++
+    }
+    for (const requestId of live.setups.keys()) {
+      const req = this.setupRequests.get(requestId)
+      if (req && req.mirrored?.sessionId === live.id) mirroredComputer++
+    }
+    return this.waitingCountOf(live) - live.workRequests.size - mirroredComputer > 0
   }
 
   private settleBotTargetAccess(
@@ -10022,12 +10246,15 @@ export class SessionManager {
     return { entryId: entry.id, answer }
   }
 
-  /** The user's Deny, Just this once or Add to grants on a Bot's SSH ask, at its level or lower. */
+  /**
+   * The user's Deny, Just this once or Add to grants on a Bot's SSH ask. A granted server is a full
+   * grant, so the level older clients still send is ignored.
+   */
   answerBotSshAccess(
     sessionId: string,
     entryId: string,
     decision: BotSshAccessDecision,
-    level?: BotSshGrantLevel,
+    _level?: BotSshGrantLevel,
     device?: FromDevice,
   ): void {
     this.recordOf(sessionId)
@@ -10046,9 +10273,7 @@ export class SessionManager {
       this.settleBotSshAccess(sessionId, entryId, { decision: 'decline' }, device)
       return
     }
-    // The user may lower the level the card asked for, never raise it.
-    const allowed: BotSshGrantLevel = level === 'read' ? 'read' : entry.level
-    this.settleBotSshAccess(sessionId, entryId, { decision, level: allowed }, device)
+    this.settleBotSshAccess(sessionId, entryId, { decision, level: 'exec' }, device)
   }
 
   private settleBotSshAccess(
@@ -10077,6 +10302,23 @@ export class SessionManager {
       this.updateBadge()
     }
     resolve?.({ ...outcome, ...(device ? { device } : {}) })
+  }
+
+  /** Ends every SSH card still waiting for the user, in every session: managed SSH was turned off. */
+  endSshAsks(): void {
+    for (const live of [...this.live.values()]) {
+      for (const [origin, entryId] of [...live.origins]) {
+        if (origin.startsWith('ssh-access:')) {
+          this.settleSshAccessWait(live.id, entryId, { decision: 'ended' })
+        } else if (origin.startsWith('ssh-exec:')) {
+          this.settleSshExecWait(live.id, entryId, { decision: 'ended' })
+        } else if (origin.startsWith('ssh-rollout:')) {
+          this.settleSshRolloutWait(live.id, entryId, { decision: 'ended' })
+        } else if (origin.startsWith('bot-ssh:')) {
+          this.settleBotSshAccess(live.id, entryId, { decision: 'ended' })
+        }
+      }
+    }
   }
 
   private sshWaitKey(sessionId: string, entryId: string): string {
@@ -11441,6 +11683,7 @@ export class SessionManager {
     const record = this.live.get(sessionId)?.record ?? this.records.get(sessionId)
     const worktree = record?.worktree
     if (!worktree || worktree.path === '' || !this.deps.worktrees) return 'gone'
+    if (record.externalWorktree === true || worktree.externalWorktree === true) return 'kept'
     if (worktree.removed !== undefined) return 'gone'
     let state: WorktreeInspection & { others: string[] }
     try {
@@ -11684,33 +11927,48 @@ export class SessionManager {
 
   /**
    * A Bot chat taken over by another agent runs at the chat's level from the new agent's first
-   * turn: its scope gate now, and its mode as the takeover's start value.
+   * turn: its scope gate now, and its mode as the takeover's start value. When the user already
+   * chose a native permission mode with no channel ceiling, switching agents keeps their chosen,
+   * remembered, startMode, or same-harness mode and only falls back to the Bot chat's level when
+   * none of those specify a mode.
    */
   private applyBotChatLevelToTakeover(live: Live): void {
     const { record } = live
     const botId = record.origin === 'bot_main' ? record.bot?.botId : undefined
     if (!botId || !record.carry) return
-    // 用户已在对话中自由选择原生权限模式且无渠道下限时，切换 Agent 不再强制降级回旧作用域。
     const ceiling =
       record.bot?.sourceKind === 'channel'
         ? (this.deps.botChatCeiling?.(botId, live.id) ?? 'read')
         : 'full'
-    if (record.botModeChosen && ceiling === 'full') return
+    const freeNativeMode = Boolean(record.botModeChosen && ceiling === 'full')
+    if (freeNativeMode && this.takeoverTargetMode(record.agentId, record.carry) !== undefined) {
+      return
+    }
     const level = this.deps.botChatLevel?.(botId, live.id) ?? null
     if (level === null) return
     const { scope, mode } = this.botChatLevelPlan(record.agentId, level)
-    live.routineScope = scope
-    live.startedMode = null
+    if (!freeNativeMode) {
+      live.routineScope = scope
+      live.startedMode = null
+    }
     if (mode === null) return
-    const values = { ...record.carry.values }
-    for (const id of this.modeOptionIdsOf(record.agentId)) values[id] = mode
-    record.carry = { ...record.carry, values }
+    if (freeNativeMode) {
+      const fallbackValues = { ...record.carry.fallbackValues }
+      const canonicalModeId = modeOptionId(record.agentId) ?? 'mode'
+      fallbackValues[canonicalModeId] = mode
+      record.carry = { ...record.carry, fallbackValues }
+    } else {
+      const values = { ...record.carry.values }
+      for (const id of this.modeOptionIdsOf(record.agentId)) values[id] = mode
+      record.carry = { ...record.carry, values }
+    }
     const config = live.thread.session.config.map((option) =>
       option.category === 'mode' && option.type === 'select' && isValueOf(option, mode)
         ? { ...option, value: mode }
         : option,
     )
     this.update(live, { config })
+    if (live.saved) this.save(live)
   }
 
   /** Returns whether a live session already holds conversation content. */
@@ -11781,7 +12039,8 @@ export class SessionManager {
       await this.closeAll([record], true)
     }
     if (!this.isScratchRecord(record)) {
-      record.projectPath = await this.deps.scratch.create()
+      // Detached Bot main sessions always stay in an isolated scratch-* subfolder.
+      record.projectPath = await this.deps.scratch.create({ isolated: true })
     }
     record.scratch = true
     delete record.projectOwner
@@ -12519,7 +12778,10 @@ export class SessionManager {
   ): Promise<NonNullable<ToolEntry['permissionResult']>> {
     const live = this.live.get(sessionId)
     const toolEntryId = live?.permissions.get(requestId)?.toolEntryId ?? null
-    await this.respond(sessionId, requestId, answer, device)
+    const remoteBotMcpPersisted = live?.record.bot?.homeHostId != null
+    await this.respond(sessionId, requestId, answer, device, undefined, {
+      remoteBotMcpPersisted,
+    })
     const entry = toolEntryId ? this.live.get(sessionId)?.thread.byId[toolEntryId] : undefined
     if (entry?.kind === 'tool' && entry.permissionResult) return entry.permissionResult
     if ('optionId' in answer) {
@@ -14301,7 +14563,7 @@ export class SessionManager {
     read: (store: ThreadStore) => Promise<T | null>,
   ): Promise<T | null> {
     const store = this.deps.threads
-    if (!store || !record.acpSessionId) return null
+    if (!store || !hasReadableStoredThread(record)) return null
     let page: T | null
     try {
       page = await read(store)
@@ -14333,7 +14595,7 @@ export class SessionManager {
     record: SessionRecord,
   ): Promise<(ThreadHead & { session: StoredSession }) | null> {
     const store = this.deps.threads
-    if (!store || !record.acpSessionId) return null
+    if (!store || !hasReadableStoredThread(record)) return null
     if (typeof store.head !== 'function') {
       const full = await this.readThread(record)
       return full ? { ...full.head, session: full.session } : null
@@ -14356,7 +14618,7 @@ export class SessionManager {
     kind: ThreadEntry['kind'],
   ): Promise<{ head: ThreadHead; entries: PositionedEntry[] } | null> {
     const store = this.deps.threads
-    if (!store || !record.acpSessionId) return null
+    if (!store || !hasReadableStoredThread(record)) return null
     if (typeof store.byKind !== 'function') {
       const full = await this.readThread(record)
       return full
@@ -14378,7 +14640,7 @@ export class SessionManager {
   /** 仅按唯一索引读取单条条目（走 reader），用于精确校验某条目是否存在而无需加载整条会话。 */
   private async readEntry(record: SessionRecord, entryId: string): Promise<StoredEntry | null> {
     const store = this.deps.threads
-    if (!store || !record.acpSessionId) return null
+    if (!store || !hasReadableStoredThread(record)) return null
     if (typeof store.entry !== 'function') {
       const full = await this.readThread(record)
       const hit = full?.entries.find((item) => item.entry.id === entryId)
@@ -14402,7 +14664,7 @@ export class SessionManager {
    */
   private async readThread(record: SessionRecord, window = false): Promise<StoredThread | null> {
     const store = this.deps.threads
-    if (!store || !record.acpSessionId) return null
+    if (!store || !hasReadableStoredThread(record)) return null
     let thread: StoredThread | null
     try {
       thread =
@@ -14426,6 +14688,58 @@ export class SessionManager {
     return await this.hydrateStoredThread(record.id, sanitized)
   }
 
+  private async readSessionTurnUsage(
+    sessionId: string,
+    turnEntryIds?: readonly string[],
+  ): Promise<Record<string, TurnUsage>> {
+    const usage = this.deps.usage
+    if (!usage?.sessionTurnUsage) return {}
+    try {
+      return turnEntryIds === undefined
+        ? await usage.sessionTurnUsage(sessionId)
+        : await usage.sessionTurnUsage(sessionId, turnEntryIds)
+    } catch (error) {
+      this.deps.diagnostics.log(
+        'warn',
+        `Could not read per-turn usage for session ${sessionId}: ${logText(error)}`,
+      )
+      return {}
+    }
+  }
+
+  private async readSubagentTurnUsage(
+    agentId: AgentId,
+    acpSessionId: string,
+  ): Promise<TurnUsage | null> {
+    const usage = this.deps.usage
+    if (!usage?.subagentTurnUsage) return null
+    try {
+      return await usage.subagentTurnUsage(agentId, acpSessionId)
+    } catch (error) {
+      this.deps.diagnostics.log(
+        'warn',
+        `Could not read subagent usage for ${agentId}/${acpSessionId}: ${logText(error)}`,
+      )
+      return null
+    }
+  }
+
+  private async readAntigravitySessionSnapshot(
+    target: AntigravitySessionUsageTarget,
+  ): Promise<AntigravitySessionUsageSnapshot | null> {
+    const usage = this.deps.usage
+    if (!usage?.readAntigravitySessionSnapshot) return null
+    try {
+      return await usage.readAntigravitySessionSnapshot(target)
+    } catch (error) {
+      this.deps.diagnostics.log(
+        'warn',
+        `Could not read Antigravity session snapshot for ${target.acpSessionId}: ${logText(error)}`,
+      )
+      return null
+    }
+  }
+
   /**
    * Fills missing `turn_end.usage` on legacy stored entries using one prefix query against the
    * usage database and reprices any previously unpriced models against the current price list;
@@ -14435,7 +14749,6 @@ export class SessionManager {
     sessionId: string,
     entries: ThreadEntry[],
   ): Promise<ThreadEntry[]> {
-    const reader = this.deps.usage?.sessionTurnUsage
     const missingIds: string[] = []
     let hasRepriceable = false
     for (const entry of entries) {
@@ -14447,8 +14760,8 @@ export class SessionManager {
     }
     if (missingIds.length === 0 && !hasRepriceable) return entries
     const byTurn =
-      missingIds.length > 0 && reader
-        ? await reader(sessionId, missingIds).catch(() => ({}) as Record<string, TurnUsage>)
+      missingIds.length > 0
+        ? await this.readSessionTurnUsage(sessionId, missingIds)
         : ({} as Record<string, TurnUsage>)
     let changed = false
     const next = entries.map((entry) => {
@@ -14471,7 +14784,6 @@ export class SessionManager {
     sessionId: string,
     thread: T,
   ): Promise<T> {
-    const reader = this.deps.usage?.sessionTurnUsage
     const missingIds: string[] = []
     let hasRepriceable = false
     for (const item of thread.entries) {
@@ -14483,8 +14795,8 @@ export class SessionManager {
     }
     if (missingIds.length === 0 && !hasRepriceable) return thread
     const byTurn =
-      missingIds.length > 0 && reader
-        ? await reader(sessionId, missingIds).catch(() => ({}) as Record<string, TurnUsage>)
+      missingIds.length > 0
+        ? await this.readSessionTurnUsage(sessionId, missingIds)
         : ({} as Record<string, TurnUsage>)
     let changed = false
     const entries = thread.entries.map((item) => {
@@ -15038,7 +15350,7 @@ export class SessionManager {
     images: ImageMode,
   ): Promise<ThreadEntry | undefined> {
     const store = this.deps.threads
-    if (!store || !record.acpSessionId) return undefined
+    if (!store || !hasReadableStoredThread(record)) return undefined
     let stored: StoredEntry | null = null
     try {
       stored = await store.entry(record.id, entryId, images)
@@ -15338,7 +15650,7 @@ export class SessionManager {
       turnMs: null,
       turnStartedAt: live?.thread.session.turnStartedAt ?? null,
     }
-    if (!store || !record.acpSessionId) return none
+    if (!store || !hasReadableStoredThread(record)) return none
     const accountId = this.deps.artifactAccount?.() ?? null
     const flightKey = `${record.id}\0${accountId ?? ''}\0${record.acpSessionId}`
     // 当本次未触发新落盘且同一会话已有相同查询在途时，直接复用并发请求结果。
@@ -15377,7 +15689,7 @@ export class SessionManager {
 
   private async readOutline(record: SessionRecord): Promise<StoredOutline | null> {
     const store = this.deps.threads
-    if (!store || !record.acpSessionId) return null
+    if (!store || !hasReadableStoredThread(record)) return null
     try {
       const outline = await store.outline(record.id)
       if (!outline || !this.isCurrent(record, outline.head)) return null
@@ -15477,6 +15789,7 @@ export class SessionManager {
       updatedAt: record.updatedAt,
       parentId: record.parentId,
       origin: record.origin,
+      ...(record.importInfo ? { importInfo: { ...record.importInfo } } : {}),
       routine: record.routine ?? null,
       bot: record.bot ?? null,
       subagent:
@@ -15567,6 +15880,7 @@ export class SessionManager {
       waitingSince: new Map(),
       activity: new ToolActivity(),
       sender: null,
+      lastBrowserSender: null,
       failure: null,
       signInNotices: [],
       unread: this.persistedUnread(record),
@@ -15655,6 +15969,7 @@ export class SessionManager {
       routineReadRoots: [],
       routineTurnStarted: false,
       routineTurnEnded: false,
+      routineUserTakenOver: false,
       botTurn: false,
       startedMode: null,
       taskPermission: record.permissionPolicy ? { ...record.permissionPolicy } : null,
@@ -15711,6 +16026,7 @@ export class SessionManager {
       commandsObserved: false,
       commandsGeneration: this.skillGenOf(record.agentId),
       unreadSuggestTurnId: null,
+      codexLastCompletedModel: null,
     }
     this.live.set(record.id, live)
     this.indexRecordLinks(record)
@@ -15996,6 +16312,9 @@ export class SessionManager {
       ...(enforcedPermissionMode ? { enforcedPermissionMode } : {}),
       ...(enforcedSessionGrants ? { enforcedSessionGrants: true } : {}),
       ...(stepAllowedPaths ? { stepAllowedPaths } : {}),
+      ...(record.importInfo?.tier === 'resumable' && record.acpSessionId !== ''
+        ? { importedRemoteSessionId: record.acpSessionId }
+        : {}),
     }
   }
 
@@ -16274,13 +16593,21 @@ export class SessionManager {
     config: AgentProvidersConfig,
     meta?: AgentProvidersChangeMeta,
   ): void {
-    if (harnessOf(agentId) !== 'claude-code') return
+    this.deps.options?.purgeSyntheticModels(agentId)
+    const defaultSelectionOnly = meta?.defaultSelectionOnly === true
+    if (harnessOf(agentId) !== 'claude-code') {
+      if (meta?.providerDefinitionChanged === true) {
+        void this.dropPreparedFor(agentId, (live) => live.record.provider !== undefined)
+      } else if (!defaultSelectionOnly) {
+        void this.dropPreparedFor(agentId)
+      }
+      return
+    }
     if (meta?.providerDefinitionChanged === true) {
       // A bound provider definition changed: drop only prepared sessions using a custom provider.
       void this.dropPreparedFor(agentId, (live) => live.record.provider !== undefined)
       return
     }
-    const defaultSelectionOnly = meta?.defaultSelectionOnly === true
     const shouldClear = config.bindings.length === 0 || !this.shouldIsolateOfficialClaude(agentId)
     if (!shouldClear) {
       if (!defaultSelectionOnly) {
@@ -16647,7 +16974,7 @@ export class SessionManager {
       // The main chat gets its Bot's memory in its own context block.
       const bot = botOn && record.origin !== 'bot_main' ? record.bot : null
       if (!bot || !memory.botIndex) return { text }
-      const own = await memory.botIndex(bot.botId)
+      const own = await memory.botIndex(bot.botId, memoryTools)
       const name = bot.botName ?? bot.botId
       const heading = globalProjectOn
         ? "Bot memory (layer: bot, this Bot's own; on conflict the project's memory wins, then this, then global):"
@@ -16701,14 +17028,33 @@ export class SessionManager {
     const folder = await this.folderKey(cwd)
     const { settings } = declared
     const hooks = this.deps.projectHooks
-    const settingsAllowed =
+    const answered =
       settings && hooks ? hooks.allowed(folder, settings.digest, settings.harness) : null
-    const plan = folderHandOff(
-      declared,
-      (server) => answers.allowed(folder, server),
-      settingsAllowed,
-    )
-    if (plan.unanswered.length > 0 || plan.askSettings) {
+    const asked = folderHandOff(declared, (server) => answers.allowed(folder, server), answered)
+    // Full access uses what nobody answered for in this session only, keeping the user's own
+    // answers (a skip stays a skip) and leaving the folder's answer for other sessions unset.
+    const direct =
+      (asked.unanswered.length > 0 || asked.askSettings !== null) &&
+      this.gate(sessionId, 'repo.config') === 'allow'
+    const settingsAllowed = direct && settings ? (answered ?? true) : answered
+    const plan = direct
+      ? folderHandOff(
+          declared,
+          (server) => answers.allowed(folder, server) ?? true,
+          settingsAllowed,
+        )
+      : asked
+    if (direct) {
+      this.recordProjectUsed(sessionId, {
+        servers: asked.unanswered,
+        settings: asked.askSettings,
+        files: [
+          ...asked.unanswered.flatMap((server) => server.files),
+          ...(asked.askSettings?.files ?? []),
+        ],
+        selfRun: asked.selfRun,
+      })
+    } else if (plan.unanswered.length > 0 || plan.askSettings) {
       this.askProject(sessionId, folder, {
         servers: plan.unanswered,
         settings: plan.askSettings,
@@ -16826,6 +17172,32 @@ export class SessionManager {
       canonical = folder
     }
     return pathKey(this.worktreeProject(canonical) ?? canonical, platform)
+  }
+
+  /**
+   * Full access used what the session's folder declares that nobody answered for: the thread gets
+   * the card's record line already answered, once per session for the same servers and settings.
+   */
+  private recordProjectUsed(sessionId: string, ask: ProjectAsk): void {
+    const live = this.live.get(sessionId)
+    if (!live) return
+    const key = [
+      ...ask.servers.map((server) => server.digest).sort(),
+      ask.settings?.digest ?? '',
+    ].join('\0')
+    if (this.projectUsed.get(sessionId) === key) return
+    this.projectUsed.set(sessionId, key)
+    const entry: ProjectMcpEntry = {
+      kind: 'project_mcp',
+      id: this.nextId(live),
+      servers: ask.servers.map(({ name, target }) => ({ name, target })),
+      items: ask.settings?.items ?? [],
+      files: [...new Set(ask.files)],
+      ...(ask.selfRun && ask.selfRun.length > 0 ? { selfRun: ask.selfRun } : {}),
+      decision: 'use',
+      after: agentEntryBefore(live.thread),
+    }
+    this.emit(live, [{ op: 'entry.add', entry }])
   }
 
   /**
@@ -16952,6 +17324,8 @@ export class SessionManager {
       if (!projectByKey.has(mainKey)) {
         projectByKey.set(mainKey, { path: project.path, name: project.name })
       }
+    }
+    for (const project of projects) {
       for (const extra of project.folders ?? []) {
         const extraKey = pathKey(extra, platform)
         if (!projectByKey.has(extraKey)) {
@@ -18304,7 +18678,12 @@ export class SessionManager {
       ? this.syncProviderModelFromConfig(live, live.thread.session.config)
       : null
     if (hadConfigPatch && live.saved) this.persist(live)
-    if (hadConfigPatch && live.record.origin !== 'subagent' && !live.pendingModelSwitch) {
+    if (
+      hadConfigPatch &&
+      live.record.origin !== 'subagent' &&
+      !live.pendingModelSwitch &&
+      !live.record.provider
+    ) {
       const model = live.thread.session.config.find((option) => option.category === 'model')
       if (model?.type === 'select' && model.choices && model.choices.length > 0) {
         this.deps.options?.opened(live.record.agentId, live.thread.session.config)
@@ -19362,7 +19741,7 @@ export class SessionManager {
     this.refreshRelease(live)
   }
 
-  /** The Claude Code sessions a port shows in front, which a program outside Kettu may share. */
+  /** Shown sessions that a program outside Kettu may share. */
   private sharedShown(): string[] {
     const ids = new Set<string>()
     for (const shown of this.shown.values()) {
@@ -19374,26 +19753,36 @@ export class SessionManager {
     return [...ids]
   }
 
-  /** Whether any focused port currently shows a session that an outside program may share. */
-  private hasFocusedSharedShown(): boolean {
+  /** Shown sessions whose harness supports live external-holder polling (Claude Code). */
+  private heldPollableShown(): string[] {
+    return this.sharedShown().filter((id) => {
+      const record = this.records.get(id)
+      return record !== undefined && harnessOf(record.agentId) === 'claude-code'
+    })
+  }
+
+  /** Whether any focused port currently shows a session that needs periodic holder polling. */
+  private hasFocusedHeldPollableShown(): boolean {
     for (const [portId, shown] of this.shown) {
       if (this.unfocusedPorts.has(portId)) continue
       for (const id of shown) {
         const record = this.records.get(id)
-        if (record && this.sharedOutside(record)) return true
+        if (record && this.sharedOutside(record) && harnessOf(record.agentId) === 'claude-code') {
+          return true
+        }
       }
     }
     return false
   }
 
   private syncFollowTimer(): void {
-    if (this.stopped || this.sharedShown().length === 0) {
+    if (this.stopped || this.heldPollableShown().length === 0) {
       if (this.followTimer) clearInterval(this.followTimer)
       this.followTimer = null
       this.followIntervalMs = null
       return
     }
-    const intervalMs = this.hasFocusedSharedShown() ? FOLLOW_MS : FOLLOW_UNFOCUSED_MS
+    const intervalMs = this.hasFocusedHeldPollableShown() ? FOLLOW_MS : FOLLOW_UNFOCUSED_MS
     if (this.followTimer && this.followIntervalMs === intervalMs) return
     if (this.followTimer) clearInterval(this.followTimer)
     this.followIntervalMs = intervalMs
@@ -19401,8 +19790,9 @@ export class SessionManager {
   }
 
   /**
-   * Keeps an eye on the Claude Code sessions in front while any is: a pass looks for a program
-   * outside Kettu that holds one, and the sessions just shown also for what such a program wrote.
+   * Keeps an eye on the shared sessions in front while any is: a pass looks for a program
+   * outside Kettu that holds one, and the sessions just shown or refocused also for what such a
+   * program wrote.
    */
   private followShown(entered: readonly string[]): void {
     this.syncFollowTimer()
@@ -19444,7 +19834,7 @@ export class SessionManager {
   /**
    * A shown session's side of sharing with a program outside Kettu. While one holds it, the
    * session says so and lets its own agent go; once it lets go, or when the session is first
-   * shown, what it wrote comes into the thread.
+   * shown or refocused, what it wrote comes into the thread.
    */
   private async followOutside(sessionId: string, entered: boolean): Promise<void> {
     const record = this.records.get(sessionId)
@@ -19455,7 +19845,9 @@ export class SessionManager {
     if (holding && !held) {
       if (live?.connection && this.holdReason(live) === null) {
         // Its Claude Code holds a copy of the conversation the other program is about to change.
-        await this.closeAll([...this.descendants(live.id, 'subagent'), live.record], true)
+        await this.closeAll([...this.descendants(live.id, 'subagent'), live.record], true, {
+          preserveOutsideTail: true,
+        })
         await this.revive(sessionId)
       } else if (live) {
         this.update(live, { heldOutside: true })
@@ -19467,13 +19859,9 @@ export class SessionManager {
     if (holding) return
     if (live && held) this.update(live, { heldOutside: false })
     if (!entered && !held) return
+    if (live && (live.turn || live.agentTurn)) return
     if (!(await this.writtenOutside(record))) return
-    if (!live) {
-      await this.revive(sessionId)
-    } else if (this.holdReason(live) === null) {
-      await this.closeAll([...this.descendants(live.id, 'subagent'), live.record], true)
-      await this.revive(sessionId)
-    }
+    await this.syncLiveOutside(sessionId)
   }
 
   portClosed(portId: string): void {
@@ -19580,8 +19968,8 @@ export class SessionManager {
       title?: string
       /** Optional BCP 47 UI language tag of the client sending the first message. */
       language?: string
-      /** A new worktree to work in, cut from `base` (or the current branch when omitted); omitted on a sub-session to inherit its parent's. */
-      worktree?: { base?: string; branch?: string; repositories?: string[] }
+      /** A new worktree to work in (cut from `base`), or `{ path }` for an existing active worktree; omitted on a sub-session to inherit its parent's. */
+      worktree?: { base?: string; branch?: string; repositories?: string[] } | { path: string }
       /** 已校验存在的关联 worktree（续用已有 worktree 时显式绑定，优先于父会话继承且不重新 prepare）。 */
       existingWorktree?: WorktreeRecord
       /** A role to start as, by its reference. */
@@ -19654,6 +20042,9 @@ export class SessionManager {
     }
     if (params.projectPath === null && params.parentId !== undefined) {
       throw invalidParams(t('session.subSessionProject'))
+    }
+    if (params.projectPath === null && isExistingWorktreeRequest(params.worktree)) {
+      throw invalidParams(t('session.worktreeNeedsRepo'))
     }
     if (params.parentId !== undefined) {
       this.assertValidParentForChild(params.parentId, {
@@ -19763,8 +20154,16 @@ export class SessionManager {
       }
     }
     let existingWorktree = params.existingWorktree
+    const requestedExistingWorktree = isExistingWorktreeRequest(params.worktree)
+      ? params.worktree
+      : null
+    const requestedNewWorktree =
+      params.worktree !== undefined && !isExistingWorktreeRequest(params.worktree)
+        ? params.worktree
+        : undefined
     if (
       existingWorktree === undefined &&
+      requestedExistingWorktree === null &&
       params.parentId === undefined &&
       params.startedBy === undefined &&
       params.bot === undefined &&
@@ -19773,7 +20172,7 @@ export class SessionManager {
       (params.remoteStartedBy !== undefined || params.from !== undefined)
     ) {
       const resolved = await this.resolveExistingWorktreeTarget(projectPath, {
-        requestedNewWorktree: params.worktree !== undefined,
+        requestedNewWorktree: requestedNewWorktree !== undefined,
       })
       projectPath = resolved.projectPath
       if (resolved.kind === 'existing_worktree') existingWorktree = resolved.worktree
@@ -19790,6 +20189,23 @@ export class SessionManager {
       params.projectPath === null ||
       (params.parentId !== undefined && this.isScratchRecord(this.recordOf(params.parentId))) ||
       scratch.contains(projectPath)
+    if (existingWorktree === undefined && requestedExistingWorktree !== null) {
+      if (params.bot !== undefined) {
+        throw invalidParams(
+          'Bot work sessions cannot attach to an existing worktree via worktree.path',
+        )
+      }
+      if (params.parentId !== undefined) {
+        throw invalidParams(t('session.worktreeSubSession'))
+      }
+      if (isScratch) {
+        throw invalidParams(t('session.worktreeNeedsRepo'))
+      }
+      existingWorktree = await this.resolveRequestedExistingWorktree(
+        projectPath,
+        requestedExistingWorktree.path,
+      )
+    }
     if (!isScratch && params.registerProject !== false) {
       await projects.add(projectPath)
     }
@@ -19799,17 +20215,17 @@ export class SessionManager {
         : params.parentId !== undefined
           ? (this.recordOf(params.parentId).projectOwner ?? this.projectOwnerOf(projectPath))
           : this.projectOwnerOf(projectPath)
+    const isTrustedBotSource =
+      params.bot?.sourceKind === 'main' || params.bot?.sourceKind === 'handoff'
     const rawBotMode = typeof params.options?.mode === 'string' ? params.options.mode : null
     const botModeLevel =
       params.bot !== undefined ? requestedModeGrantLevel(params.agentId, rawBotMode) : null
     const explicitBotReadOnly = botModeLevel === 'read'
     const rawOwnerBotTier = explicitBotReadOnly
       ? null
-      : params.bot?.sourceKind === 'main'
+      : isTrustedBotSource
         ? (params.permissionMode ?? null)
-        : params.bot?.sourceKind === 'handoff' && params.permissionMode === 'full-access'
-          ? 'full-access'
-          : null
+        : null
     const ownerBotTier =
       rawOwnerBotTier !== null && botModeLevel !== null
         ? workflowPermissionOfGrantLevel(
@@ -19837,27 +20253,29 @@ export class SessionManager {
       if (botWorktreeForLevel(botLevel!, { extraFolder: params.registerProject === false })) {
         const text = params.title?.trim() || (prompt && fallbackTitle(prompt)) || ''
         const explicitBase =
-          params.worktree?.base && params.worktree.base !== 'HEAD'
-            ? params.worktree.base
+          requestedNewWorktree?.base && requestedNewWorktree.base !== 'HEAD'
+            ? requestedNewWorktree.base
             : undefined
         worktree = await this.createBotWorktree(
           projectPath,
           text,
-          params.worktree?.repositories,
+          requestedNewWorktree?.repositories,
           explicitBase,
         )
         newWorktree = worktree !== undefined
       }
-    } else if (params.worktree !== undefined) {
+    } else if (requestedNewWorktree !== undefined) {
       if (isScratch) {
         throw invalidParams(t('session.worktreeNeedsRepo'))
       }
       const request: Parameters<WorktreeManager['create']>[1] = {
-        ...(params.worktree.base === undefined ? {} : { base: params.worktree.base }),
-        ...(params.worktree.branch === undefined ? {} : { branch: params.worktree.branch }),
-        ...(params.worktree.repositories === undefined
+        ...(requestedNewWorktree.base === undefined ? {} : { base: requestedNewWorktree.base }),
+        ...(requestedNewWorktree.branch === undefined
           ? {}
-          : { repositories: params.worktree.repositories }),
+          : { branch: requestedNewWorktree.branch }),
+        ...(requestedNewWorktree.repositories === undefined
+          ? {}
+          : { repositories: requestedNewWorktree.repositories }),
         text: (prompt && fallbackTitle(prompt)) ?? '',
       }
       worktree = await this.createWorktree(projectPath, request, params, prompt ?? null)
@@ -19940,7 +20358,7 @@ export class SessionManager {
     live.used = true
     if (params.language !== undefined) live.titleLanguage = params.language
     const rawRequestedMode =
-      params.bot?.sourceKind === 'main' && typeof options.mode === 'string' ? options.mode : null
+      isTrustedBotSource && typeof options.mode === 'string' ? options.mode : null
     if (params.bot && ownerBotTier !== null) {
       this.configureScopedOrTieredPermission(live, {
         agentId: params.agentId,
@@ -20166,13 +20584,18 @@ export class SessionManager {
         const preparedOptions = record.provider
           ? this.withoutRememberedModels(params.agentId, rawPreparedOptions)
           : rawPreparedOptions
+        const { options: effectiveOptions, stripped: strippedFollowModes } =
+          this.withoutUntouchedFollowPreparedMode(params, projectPath, options, portId)
+        if (strippedFollowModes.length > 0 && live.explicitStartKeys) {
+          for (const id of strippedFollowModes) live.explicitStartKeys.delete(id)
+        }
         live.startValues = mergeStartValues(
           knownOptions,
           remembered,
           startMode,
           inherited,
           preparedOptions,
-          options,
+          effectiveOptions,
         )
         const modeIds = this.modeOptionIdsOf(params.agentId)
         const hasAnyModeKey = (layer: Readonly<Record<string, string | boolean>>): boolean =>
@@ -20188,7 +20611,7 @@ export class SessionManager {
         const startHasMode = hasAnyModeKey(startMode)
         const inheritedHasMode = hasAnyModeKey(inherited)
         const preparedHasMode = hasAnyModeKey(preparedOptions)
-        const optionsHasMode = hasAnyModeKey(options)
+        const optionsHasMode = hasAnyModeKey(effectiveOptions)
         for (const id of Object.keys(remembered)) {
           if (
             modeIds.has(id) &&
@@ -21024,7 +21447,13 @@ export class SessionManager {
     if (gone()) throw removedWhileStarting()
     const mapPrepareError = (error: unknown): HostError => {
       if (gone()) return removedWhileStarting()
-      const mapped = normalizeAgyTransientAuthError(agentId, error, agentError(error))
+      this.deps.agents.noteNetworkError?.(agentId, error)
+      const mapped = normalizeTransientAuthError(
+        agentId,
+        error,
+        agentError(error),
+        this.deps.agents.isProxyUnreachable?.(agentId) === true,
+      )
       if (mapped.code === 'auth_required' && !live.record.provider) {
         this.deps.agents.authRequired(
           agentId,
@@ -21187,17 +21616,18 @@ export class SessionManager {
     const own = setup.config
     const cacheConfig = attach.fullAccess ? this.defaultConfigForCache(agentId, own, cached) : own
     const poisonedAgyNew = isPoisonedAgySetup(runtime, setup)
-    const replaced = poisonedAgyNew
-      ? []
-      : (this.deps.options?.started(
-          agentId,
-          cacheConfig,
-          pathKey(live.record.projectPath, this.deps.platform),
-          setup.modelLevels,
-          setup.modelSpeeds,
-          live.prepared?.externalConfigChanged ? { externalConfigChanged: true } : undefined,
-        ) ?? [])
-    if (own.length > 0 && !poisonedAgyNew) {
+    const replaced =
+      poisonedAgyNew || live.record.provider !== undefined
+        ? []
+        : (this.deps.options?.started(
+            agentId,
+            cacheConfig,
+            pathKey(live.record.projectPath, this.deps.platform),
+            setup.modelLevels,
+            setup.modelSpeeds,
+            live.prepared?.externalConfigChanged ? { externalConfigChanged: true } : undefined,
+          ) ?? [])
+    if (own.length > 0 && !poisonedAgyNew && live.record.provider === undefined) {
       void this.deps.agents.noteOptionsObserved?.(agentId, live.record.projectPath)
     }
     for (const { option, wanted, rememberedId } of replaced) {
@@ -21553,7 +21983,13 @@ export class SessionManager {
     if (gone()) throw removedWhileStarting()
     const mapPrepareError = (error: unknown): HostError => {
       if (gone()) return removedWhileStarting()
-      const mapped = normalizeAgyTransientAuthError(agentId, error, agentError(error))
+      this.deps.agents.noteNetworkError?.(agentId, error)
+      const mapped = normalizeTransientAuthError(
+        agentId,
+        error,
+        agentError(error),
+        this.deps.agents.isProxyUnreachable?.(agentId) === true,
+      )
       // Third-party model provider auth failures are session-scoped and never lock official sign-in.
       if (mapped.code === 'auth_required' && !live.record.provider) {
         this.deps.agents.authRequired(
@@ -21726,17 +22162,18 @@ export class SessionManager {
           })
         : own
     const poisonedAgyNew = isPoisonedAgySetup(runtime, setup)
-    const replaced = poisonedAgyNew
-      ? []
-      : (this.deps.options?.started(
-          agentId,
-          cacheConfig,
-          pathKey(live.record.projectPath, this.deps.platform),
-          setup.modelLevels,
-          setup.modelSpeeds,
-          live.prepared?.externalConfigChanged ? { externalConfigChanged: true } : undefined,
-        ) ?? [])
-    if (own.length > 0 && !poisonedAgyNew)
+    const replaced =
+      poisonedAgyNew || live.record.provider !== undefined
+        ? []
+        : (this.deps.options?.started(
+            agentId,
+            cacheConfig,
+            pathKey(live.record.projectPath, this.deps.platform),
+            setup.modelLevels,
+            setup.modelSpeeds,
+            live.prepared?.externalConfigChanged ? { externalConfigChanged: true } : undefined,
+          ) ?? [])
+    if (own.length > 0 && !poisonedAgyNew && live.record.provider === undefined)
       void this.deps.agents.noteOptionsObserved?.(agentId, live.record.projectPath)
     this.update(live, {
       acpSessionId: setup.sessionId,
@@ -21903,6 +22340,66 @@ export class SessionManager {
     }
   }
 
+  private matchingReadyPrepared(
+    params: {
+      agentId: AgentId
+      projectPath: string | null
+      parentId?: string
+      preparedId?: string
+    },
+    projectPath: string,
+    portId?: string,
+  ): Live | null {
+    if (params.preparedId === undefined) return null
+    const asked = this.live.get(params.preparedId)
+    if (!asked?.prepared || asked.prepared.bot || asked.record.agentId !== params.agentId) {
+      return null
+    }
+    if (portId !== undefined && asked.prepared.portId !== portId) return null
+    if (asked.record.parentId !== (params.parentId ?? null)) return null
+    if (asked.thread.session.status !== 'ready') return null
+    if (this.preparedSlots.get(asked.prepared.portId)?.stale) return null
+    if (
+      params.projectPath === null
+        ? !asked.prepared.scratch
+        : !samePath(asked.record.projectPath, projectPath, this.deps.platform)
+    ) {
+      return null
+    }
+    return asked
+  }
+
+  /**
+   * Drops untouched permission mode values echoed from a prepared session that is still following
+   * the agent's native config (`followNativeMode`), so non-adopted starts (such as a new worktree)
+   * keep following local config without turning it into an explicit override or remembered mode.
+   */
+  private withoutUntouchedFollowPreparedMode(
+    params: {
+      agentId: AgentId
+      projectPath: string | null
+      parentId?: string
+      preparedId?: string
+    },
+    projectPath: string,
+    options: Record<string, string | boolean>,
+    portId?: string,
+  ): { options: Record<string, string | boolean>; stripped: string[] } {
+    const asked = this.matchingReadyPrepared(params, projectPath, portId)
+    if (!asked?.prepared?.followNativeMode) return { options, stripped: [] }
+    const stripped: string[] = []
+    let next: Record<string, string | boolean> | null = null
+    for (const option of asked.thread.session.config) {
+      if (option.category !== 'mode') continue
+      if (options[option.id] === option.value) {
+        if (next === null) next = { ...options }
+        delete next[option.id]
+        stripped.push(option.id)
+      }
+    }
+    return { options: next ?? options, stripped }
+  }
+
   /**
    * Effective config values from a referenced prepared session that could not be adopted (for
    * example because the new session runs in a new worktree or as a role), so one-off choices
@@ -21919,20 +22416,8 @@ export class SessionManager {
     options: Record<string, string | boolean>,
     portId?: string,
   ): Record<string, string | boolean> {
-    if (params.preparedId === undefined) return {}
-    const asked = this.live.get(params.preparedId)
-    if (!asked?.prepared || asked.prepared.bot || asked.record.agentId !== params.agentId) return {}
-    if (portId !== undefined && asked.prepared.portId !== portId) return {}
-    if (asked.record.parentId !== (params.parentId ?? null)) return {}
-    if (asked.thread.session.status !== 'ready') return {}
-    if (this.preparedSlots.get(asked.prepared.portId)?.stale) return {}
-    if (
-      params.projectPath === null
-        ? !asked.prepared.scratch
-        : !samePath(asked.record.projectPath, projectPath, this.deps.platform)
-    ) {
-      return {}
-    }
+    const asked = this.matchingReadyPrepared(params, projectPath, portId)
+    if (!asked?.prepared) return {}
     const config = asked.thread.session.config
     const model = config.find((o) => o.category === 'model' && o.type === 'select')
     const switchedModel =
@@ -22005,7 +22490,7 @@ export class SessionManager {
       provider?: SessionProviderView | null
       options?: Record<string, string | boolean>
       preparedId?: string
-      worktree?: { base?: string; branch?: string; repositories?: string[] }
+      worktree?: { base?: string; branch?: string; repositories?: string[] } | { path: string }
       existingWorktree?: WorktreeRecord
       startedBy?: string
       from?: FromSession
@@ -22522,17 +23007,18 @@ export class SessionManager {
           })
         : own
     const poisonedAgyNew = isPoisonedAgySetup(runtime, setup)
-    const replaced = poisonedAgyNew
-      ? []
-      : (this.deps.options?.started(
-          agentId,
-          cacheConfig,
-          pathKey(live.record.projectPath, this.deps.platform),
-          setup.modelLevels,
-          setup.modelSpeeds,
-          live.externalConfigChanged ? { externalConfigChanged: true } : undefined,
-        ) ?? [])
-    if (own.length > 0 && !poisonedAgyNew)
+    const replaced =
+      poisonedAgyNew || live.record.provider !== undefined
+        ? []
+        : (this.deps.options?.started(
+            agentId,
+            cacheConfig,
+            pathKey(live.record.projectPath, this.deps.platform),
+            setup.modelLevels,
+            setup.modelSpeeds,
+            live.externalConfigChanged ? { externalConfigChanged: true } : undefined,
+          ) ?? [])
+    if (own.length > 0 && !poisonedAgyNew && live.record.provider === undefined)
       void this.deps.agents.noteOptionsObserved?.(agentId, live.record.projectPath)
     // A remembered value that a later change outside Kettu replaced is not set again.
     // Workflow step sessions and tool-dispatched sessions carry explicit picks rather than
@@ -22932,15 +23418,31 @@ export class SessionManager {
       const targetId = option?.id ?? id
       const value = resolved ? resolved.value : asked
       const mapped = resolved?.mapped ?? false
+      // When the session is already running on its Kettu-managed custom provider model (such as
+      // `kettu_<id>/<model>` on OpenCode or Pi), keep it active instead of mapping the bare model
+      // id onto a colliding native model choice.
+      const alreadyOnProviderModel =
+        option?.category === 'model' &&
+        typeof asked === 'string' &&
+        live.record.provider !== undefined &&
+        this.providerModelFromConfig(live.record, config) === asked
       const offerMissing =
         restore &&
         option?.category === 'model' &&
         Object.keys(options).some((wanted) => !config.some((o) => o.id === wanted))
       if (
         value === undefined ||
-        (option?.value === value && !offerMissing && !resend?.has(targetId))
+        ((option?.value === value || alreadyOnProviderModel) &&
+          !offerMissing &&
+          !resend?.has(targetId))
       ) {
-        if (!restore && option?.category === 'model' && value !== undefined && value === asked) {
+        if (
+          !restore &&
+          !alreadyOnProviderModel &&
+          option?.category === 'model' &&
+          value !== undefined &&
+          value === asked
+        ) {
           const syncedProvider = this.syncProviderModelFromConfig(live, config)
           if (syncedProvider) {
             this.update(live, { provider: syncedProvider })
@@ -22957,10 +23459,16 @@ export class SessionManager {
           option &&
           canRemember(id) &&
           !mapped &&
+          !alreadyOnProviderModel &&
           value === asked &&
           this.deps.options?.rememberedOf(agentId)[option.id] !== value
         ) {
-          this.deps.options?.chose(agentId, option, value, config)
+          this.deps.options?.chose(
+            agentId,
+            option,
+            value,
+            this.configForOptionRemember(live, config),
+          )
         }
         continue
       }
@@ -23039,8 +23547,8 @@ export class SessionManager {
           }
         }
         if (canRemember(id) && !mapped && value === asked) {
-          this.deps.options?.chose(agentId, option, value, next)
-        } else if (!restore) this.deps.options?.seen(agentId, next)
+          this.deps.options?.chose(agentId, option, value, this.configForOptionRemember(live, next))
+        } else if (!restore && !live.record.provider) this.deps.options?.seen(agentId, next)
       } catch (error) {
         this.deps.diagnostics.log(
           'warn',
@@ -23108,8 +23616,8 @@ export class SessionManager {
   /**
    * 按 Bot 权限级别配置会话初始模式与作用域：
    * - full：启用完全访问；
-   * - 主人个人对话发起的 bot_work（write/commands）：支持原生模式分级的 Agent 直接走对应原生模式（不再把 Claude Code / Codex / Pi 锁回 default 询问模式）；
-   * - 其他场景（bot_main、外部渠道/Webhook/交接 bot_work、read 只读）下 Claude Code / Codex / Pi 保持询问模式并由 Kettu 在对应作用域内把关；
+   * - 主人个人对话或受信任交接发起的 bot_work（write/commands）：支持原生模式分级的 Agent 直接走对应原生模式（不再把 Claude Code / Codex / Pi 锁回 default 询问模式）；
+   * - 其他场景（bot_main、外部渠道/Webhook/定时任务 bot_work、read 只读）下 Claude Code / Codex / Pi 保持询问模式并由 Kettu 在对应作用域内把关；
    * - 其他具备原生模式分级的 Agent（如 Antigravity、DeepSeek）：映射到对应原生模式（read→ask、write→accept-edits、commands→auto）；
    * - 无分级 Agent：回退至默认询问模式。
    */
@@ -23132,9 +23640,10 @@ export class SessionManager {
       return
     }
     const harness = harnessOf(agentId)
-    const isOwnerMainWork =
-      live.record.origin === 'bot_work' && live.record.bot?.sourceKind === 'main'
-    if (isOwnerMainWork && level !== 'read' && isRanked(harness)) {
+    const isTrustedNativeWork =
+      live.record.origin === 'bot_work' &&
+      (live.record.bot?.sourceKind === 'main' || live.record.bot?.sourceKind === 'handoff')
+    if (isTrustedNativeWork && level !== 'read' && isRanked(harness)) {
       this.configureScopedOrTieredPermission(live, {
         agentId,
         scope: scopeOfLevel(level),
@@ -23188,13 +23697,16 @@ export class SessionManager {
     if (permissionMode === null) {
       live.routineScope = scope
       let asking = askingModeForScope(agentId, scope.level)
-      // Allow an explicit narrower mode (e.g. read-only) requested inside a scope-gated dispatch.
+      // Allow an explicit narrower mode (e.g. read-only or plan) requested inside a scope-gated dispatch.
       if (asking !== null && requestedMode !== null && isRanked(harness)) {
         const normalized = normalizeModeAlias(harness, requestedMode)
         const askingRank = modeRank(harness, asking) ?? 1
         const wantedRank = modeRank(harness, normalized)
         if (wantedRank !== null && wantedRank <= askingRank) {
-          asking = startedMode(harness, normalized, askingRank, { allowFullAccess: false })
+          asking =
+            normalized === 'plan'
+              ? 'plan'
+              : startedMode(harness, normalized, askingRank, { allowFullAccess: false })
         }
       }
       live.routineMode = asking
@@ -23209,6 +23721,17 @@ export class SessionManager {
       allowFullAccess,
     })
     if (isRanked(harness)) {
+      if (
+        permissionMode === 'ask' &&
+        requestedMode !== null &&
+        normalizeModeAlias(harness, requestedMode) === 'plan' &&
+        modeRank(harness, 'plan') === 1
+      ) {
+        live.startedMode = null
+        live.routineScope = scopeOfLevel('read')
+        live.routineMode = 'plan'
+        return
+      }
       if (resolved.mode !== null) {
         const ceilingRank = modeRank(harness, resolved.mode.value) ?? 1
         let wanted = resolved.mode.value
@@ -23225,7 +23748,10 @@ export class SessionManager {
           ceiling: ceilingRank,
         }
         const effectiveRank = modeRank(harness, wanted) ?? ceilingRank
-        if (live.record.origin !== 'bot_main' && effectiveRank < ceilingRank) {
+        if (
+          live.record.origin !== 'bot_main' &&
+          effectiveRank < workflowPermissionRank(permissionMode)
+        ) {
           live.record.permissionPolicy = {
             source: 'explicit',
             level: workflowPermissionForRank(effectiveRank),
@@ -23243,10 +23769,25 @@ export class SessionManager {
       }
       return
     }
-    // Other unranked harnesses (e.g. OpenCode, Cline): lift the asking lock when explicit tier is set.
-    live.startedMode = null
+    // Unranked harnesses (e.g. OpenCode, ZCode, Cline): full-access lifts the asking lock, while
+    // narrower explicit tiers keep a matching asking/read-only mode ceiling so they cannot widen.
+    if (permissionMode === 'full-access') {
+      live.startedMode = null
+      live.routineScope = null
+      live.routineMode = null
+      return
+    }
+    const tierRank = workflowPermissionRank(permissionMode)
+    const tierScopeLevel = scopeLevelOf(
+      grantLevelOfWorkflowPermission(permissionMode) as Exclude<BotGrantLevel, 'full'>,
+    )
+    const asking = askingModeForScope(agentId, tierScopeLevel)
     live.routineScope = null
-    live.routineMode = null
+    live.routineMode = asking
+    live.startedMode =
+      permissionMode === 'ask' || asking === null
+        ? { starter: tierRank, wanted: null, scope: 'same-scope', ceiling: tierRank }
+        : null
   }
 
   /**
@@ -23582,14 +24123,20 @@ export class SessionManager {
   /** Records why a start failed; auth goes to `auth_required`, the rest to `failed`. */
   private failStart(live: Live, error: unknown, failure: Failure): HostError {
     live.agyAutoCompact.eligibleTurn = null
-    const mapped = normalizeAgyTransientAuthError(live.record.agentId, error, agentError(error))
+    this.deps.agents.noteNetworkError?.(live.record.agentId, error)
+    const mapped = normalizeTransientAuthError(
+      live.record.agentId,
+      error,
+      agentError(error),
+      this.deps.agents.isProxyUnreachable?.(live.record.agentId) === true,
+    )
     const codexProvider =
       harnessOf(live.record.agentId) === 'codex' &&
       (failure.codexProvider === true ||
         parseCodexResumeProviderError(error) !== null ||
         parseCodexResumeProviderError(mapped.message) !== null)
     live.failure = codexProvider ? { ...failure, codexProvider: true } : failure
-    // 单会话使用第三方模型服务商鉴权失败时，绝不调用 agents.authRequired 锁死整个智能体。
+    // Third-party model provider auth failures are session-scoped and never lock official sign-in.
     if (mapped.code === 'auth_required' && !live.record.provider) {
       this.deps.agents.authRequired(
         live.record.agentId,
@@ -23617,9 +24164,21 @@ export class SessionManager {
     images: ImageMode = 'refs',
     digest = false,
   ): Promise<SessionSnapshot> {
-    const existing = this.live.get(sessionId)
+    const inFlightSync = this.outsideSyncing.get(sessionId)
+    if (inFlightSync) await inFlightSync.catch(() => null)
+    let existing = this.live.get(sessionId)
     if (existing) {
       if (existing.opening) await existing.opening
+      if (
+        !inFlightSync &&
+        this.sharedOutside(existing.record) &&
+        existing.thread.session.heldOutside !== true &&
+        this.holdReason(existing) === null
+      ) {
+        const synced = await this.syncLiveOutside(sessionId)
+        if (synced) existing = synced
+        else if (!this.has(sessionId)) return this.snapshot(sessionId, undefined, images, digest)
+      }
       if (!existing.connection && existing.thread.session.status === 'closed') {
         this.syncDetachedCatalogModels(existing)
       }
@@ -23979,15 +24538,14 @@ export class SessionManager {
         throw this.failStart(live, error, { action: useLoad ? 'load' : 'resume' })
       }
     }
-    const resumeMode = !takeover && !hasOutside ? this.savedModeOf(live, own) : undefined
-    const resumeFullAccess =
-      !takeover &&
-      !hasOutside &&
-      !live.startedMode &&
-      live.routineMode === null &&
-      live.routineScope === null &&
-      typeof resumeMode === 'string' &&
-      isFullAccessMode(resumeMode)
+    const { resumeMode, resumeFullAccess } = this.attachResumeModeAndFullAccess(
+      live,
+      own,
+      takeover,
+      carry,
+      undefined,
+      hasOutside,
+    )
     const isOmp = harnessOf(live.record.agentId) === 'omp'
     const ompFallbackModel = isOmp ? this.preferredOmpFallbackModel(live, own) : undefined
     let attachBase: SessionOptions
@@ -24028,14 +24586,13 @@ export class SessionManager {
     // Remember whether this Kettu-created session is still empty before prepareReplay resets it.
     const canRenewEmpty =
       !live.record.imported && live.thread.order.length === 0 && (live.setAside ?? []).length === 0
-    // Preserve any already-cached thread entries before prepareReplay resets the live thread so a
-    // detached OMP model-restore fallback can render them instead of leaving an empty replay.
-    const priorEntries: ThreadEntry[] =
-      isOmp && useLoad
-        ? live.thread.order
-            .map((id) => live.thread.byId[id])
-            .filter((entry): entry is ThreadEntry => entry !== undefined)
-        : []
+    // Preserve already-cached thread entries before prepareReplay resets the live thread so a
+    // detached OMP fallback or a failed replay (e.g. Codex writer lock) keeps prior history visible.
+    const priorEntries: ThreadEntry[] = useLoad
+      ? live.thread.order
+          .map((id) => live.thread.byId[id])
+          .filter((entry): entry is ThreadEntry => entry !== undefined)
+      : []
     // Read before the replay empties the thread, which a write in flight may still be storing.
     const kept = useLoad && acpSessionId !== '' ? await this.keptOrigins(live.id) : []
     let config: ConfigOption[]
@@ -24075,6 +24632,15 @@ export class SessionManager {
             setup = await connection.loadSession(acpSessionId, projectPath, nextAttach)
           } catch (loadError) {
             this.finishReplay(live, false, kept)
+            if (live.thread.order.length === 0 && priorEntries.length > 0) {
+              for (const entry of priorEntries) {
+                live.counter = Math.max(live.counter, idNumber(entry.id))
+              }
+              this.emit(
+                live,
+                priorEntries.map((entry) => ({ op: 'entry.add' as const, entry })),
+              )
+            }
             throw loadError
           }
           if (setup.modelFallback?.detached) {
@@ -24095,6 +24661,10 @@ export class SessionManager {
         modelSpeeds = setup.modelSpeeds
         modelFallback = setup.modelFallback
         resumed = !takeover
+        if (harnessOf(live.record.agentId) === 'codex' && resumed) {
+          const resumedModel = modelOf(config)?.trim()
+          if (resumedModel) live.codexLastCompletedModel = resumedModel
+        }
         if (!modelFallback?.detached) {
           await this.pinCodexProviderFromSetup(live, setup)
           if (!this.hasPromptPrefixFor(live.record, acpSessionId)) {
@@ -24848,12 +25418,12 @@ export class SessionManager {
    * agent attached, which reach it only when it attaches again.
    */
   private libraryNotices(): void {
-    const print = this.deps.mcp?.libraryPrint
-    if (!print) return
+    const mcp = this.deps.mcp
+    if (!mcp?.libraryPrint) return
     for (const live of this.live.values()) {
       if (live.prepared || !live.libraryPrint || !live.connection) continue
       const before = live.libraryPrint
-      const now = print(live.record)
+      const now = mcp.libraryPrint(live.record)
       const changed = Object.keys(now).filter((name) => before[name] !== now[name])
       const shown = live.thread.session.mcpChanged ?? []
       if (changed.join('\0') !== shown.join('\0')) this.update(live, { mcpChanged: changed })
@@ -24885,21 +25455,44 @@ export class SessionManager {
     agentId: AgentId,
     own: readonly ConfigOption[],
     cached: readonly ConfigOption[],
-    options?: { explicitMode?: boolean },
+    options?: { explicitMode?: boolean; explicitModel?: boolean },
   ): ConfigOption[] {
     const explicitMode = options?.explicitMode === true
+    const explicitModel = options?.explicitModel === true
     const harness = harnessOf(agentId)
     const fallback = isRanked(harness) ? defaultMode(harness) : null
     return own.map((option) => {
+      if (explicitModel && option.category === 'model' && typeof option.value === 'string') {
+        const prev = cached.find((c) => c.id === option.id)?.value
+        if (typeof prev === 'string' && isValueOf(option, prev)) {
+          return { ...option, value: prev }
+        }
+        return option
+      }
       if (option.category !== 'mode' || typeof option.value !== 'string') return option
       if (!explicitMode && !isFullAccessMode(option.value)) return option
-      const prev = cached.find((c) => c.id === option.id)?.value
-      if (
-        typeof prev === 'string' &&
-        (explicitMode || !isFullAccessMode(prev)) &&
-        isValueOf(option, prev)
-      ) {
-        return { ...option, value: prev }
+      const prevOption = cached.find((c) => c.id === option.id)
+      const prev = prevOption?.value
+      if (typeof prev === 'string' && (explicitMode || !isFullAccessMode(prev))) {
+        if (isValueOf(option, prev)) {
+          return { ...option, value: prev }
+        }
+        if (
+          explicitMode &&
+          option.type === 'select' &&
+          option.choices &&
+          prevOption?.type === 'select' &&
+          prevOption.choices
+        ) {
+          const prevChoice = prevOption.choices.find((c) => c.value === prev)
+          if (prevChoice) {
+            const insertAt = option.choices.findIndex((c) => isFullAccessMode(c.value))
+            const choices = [...option.choices]
+            if (insertAt >= 0) choices.splice(insertAt, 0, prevChoice)
+            else choices.push(prevChoice)
+            return { ...option, value: prev, choices }
+          }
+        }
       }
       if (fallback !== null && isValueOf(option, fallback)) {
         return { ...option, value: fallback }
@@ -24963,6 +25556,7 @@ export class SessionManager {
 
   /** Whether a manual `setConfigOption` on `live` should persist to `AgentOptionsStore.remembered`. */
   private shouldRememberOption(live: Live, option: ConfigOption): boolean {
+    if (live.record.provider !== undefined && option.category === 'model') return false
     if (option.category !== 'mode') return true
     return (
       live.routineScope === null &&
@@ -24970,6 +25564,12 @@ export class SessionManager {
       live.record.origin !== 'task' &&
       live.record.origin !== 'bot_work'
     )
+  }
+
+  /** Strips provider-session model entries when recording non-model remembered choices. */
+  private configForOptionRemember(live: Live, config: readonly ConfigOption[]): ConfigOption[] {
+    if (live.record.provider === undefined) return [...config]
+    return config.filter((option) => option.category !== 'model')
   }
 
   private allowsAgentFullAccess(agentId: AgentId): boolean {
@@ -25268,7 +25868,7 @@ export class SessionManager {
     if (options?.ignoreRememberedMode && live.rememberedModeKeys?.has(optionId)) {
       return undefined
     }
-    if (isFullAccessMode(raw) && !allowFullAccess) {
+    if ((isFullAccessMode(raw) || isUnrestrictedSandboxMode(raw)) && !allowFullAccess) {
       return startedMode('codex', raw, FULL_ACCESS_RANK, { allowFullAccess: false })
     }
     return raw
@@ -26004,6 +26604,30 @@ export class SessionManager {
         // The turn attaches the session again if it has to.
         await this.recoverMissingStartOptionsForRetry(live)
         if (live.closing || this.live.get(sessionId) !== live || live.opening) return false
+        if (this.sharedOutside(live.record) && (await this.writtenOutside(live.record))) {
+          await this.runOpening(live)
+          if (live.closing || this.live.get(sessionId) !== live) return false
+          if (live.thread.session.status !== 'ready') {
+            live.failure = failure
+            return true
+          }
+          this.clearReturnedForRetry(sessionId, failure.content)
+          if (live.thread.session.queuePaused) this.update(live, { queuePaused: false })
+          this.sendPrompt(
+            live,
+            failure.content,
+            undefined,
+            portId,
+            undefined,
+            undefined,
+            undefined,
+            failure.interSession || undefined,
+            undefined,
+            undefined,
+            options?.recoverGoneWorktree,
+          )
+          return true
+        }
         this.clearReturnedForRetry(sessionId, failure.content)
         this.update(live, {
           status: 'ready',
@@ -26417,22 +27041,24 @@ export class SessionManager {
           this.attach(live, runtime.connection)
           this.attachedOn(live, setup.harnessVersion, false)
           live.sessionDirty = true
-          const cachedForRebuild = this.deps.options?.get(agentId)?.config ?? []
-          const rebuildCacheConfig =
-            attach.fullAccess || attach.initialMode !== undefined
-              ? this.defaultConfigForCache(agentId, setup.config, cachedForRebuild, {
-                  explicitMode: attach.initialMode !== undefined,
-                })
-              : setup.config
-          this.deps.options?.started(
-            agentId,
-            rebuildCacheConfig,
-            pathKey(live.record.projectPath, this.deps.platform),
-            setup.modelLevels,
-            setup.modelSpeeds,
-          )
-          if (setup.config.length > 0) {
-            void this.deps.agents.noteOptionsObserved?.(agentId, live.record.projectPath)
+          if (live.record.provider === undefined) {
+            const cachedForRebuild = this.deps.options?.get(agentId)?.config ?? []
+            const rebuildCacheConfig =
+              attach.fullAccess || attach.initialMode !== undefined
+                ? this.defaultConfigForCache(agentId, setup.config, cachedForRebuild, {
+                    explicitMode: attach.initialMode !== undefined,
+                  })
+                : setup.config
+            this.deps.options?.started(
+              agentId,
+              rebuildCacheConfig,
+              pathKey(live.record.projectPath, this.deps.platform),
+              setup.modelLevels,
+              setup.modelSpeeds,
+            )
+            if (setup.config.length > 0) {
+              void this.deps.agents.noteOptionsObserved?.(agentId, live.record.projectPath)
+            }
           }
           this.update(live, {
             acpSessionId: setup.sessionId,
@@ -26794,9 +27420,6 @@ export class SessionManager {
     }
     const stored =
       storedIds.length > 0 && this.deps.threads ? await this.deps.threads.usages(storedIds) : {}
-    const turnUsageReader = this.deps.usage?.sessionTurnUsage
-    const subagentUsageReader = this.deps.usage?.subagentTurnUsage
-    const agySnapshotReader = this.deps.usage?.readAntigravitySessionSnapshot
 
     const enrichAntigravityUsage = async (
       record: SessionRecord | undefined,
@@ -26813,8 +27436,13 @@ export class SessionManager {
       const hasReported = hasReportedSessionCost(nextBase?.cost, agentId)
 
       // 1. Antigravity subagents write rows under `ob-sub:<agentId>:<acpSessionId>:` rather than `ob:<kettuSessionId>:`.
-      if (record.origin === 'subagent' && !hasReported && !nextEstimated && subagentUsageReader) {
-        const subUsage = await subagentUsageReader(agentId, record.acpSessionId).catch(() => null)
+      if (
+        record.origin === 'subagent' &&
+        !hasReported &&
+        !nextEstimated &&
+        this.deps.usage?.subagentTurnUsage
+      ) {
+        const subUsage = await this.readSubagentTurnUsage(agentId, record.acpSessionId)
         if (subUsage) {
           nextEstimated = estimateSessionCostFromTurns([subUsage])
         }
@@ -26827,18 +27455,18 @@ export class SessionManager {
         record.origin === 'subagent'
           ? !nextBase?.tokens || (!hasReported && !nextEstimated)
           : waitingBackground || !nextBase?.tokens
-      if (needsSnapshot && agySnapshotReader) {
+      if (needsSnapshot && this.deps.usage?.readAntigravitySessionSnapshot) {
         const configDir =
           record.configDir ??
           this.deps.agents.runningConfig?.(agentId)?.chosen ??
           this.deps.agents.environmentConfig?.(agentId) ??
           null
-        const snapshot = await agySnapshotReader({
+        const snapshot = await this.readAntigravitySessionSnapshot({
           agentId,
           configDir,
           acpSessionId: record.acpSessionId,
           project: record.projectPath,
-        }).catch(() => null)
+        })
         if (snapshot) {
           const prevTotal = nextBase?.tokens?.total ?? 0
           const grew = snapshot.totals.total > prevTotal
@@ -26868,9 +27496,18 @@ export class SessionManager {
       sessionId: string,
       liveThread?: Live['thread'],
     ): Promise<{ estimated: SessionUsageCost | null; hasLegacyTurnEnd: boolean } | null> => {
-      const byKind = this.deps.threads?.byKind
-      if (!byKind) return null
-      const loaded = await byKind(sessionId, 'turn_end').catch(() => null)
+      const threads = this.deps.threads
+      if (!threads?.byKind) return null
+      let loaded: { head: ThreadHead; entries: PositionedEntry[] } | null
+      try {
+        loaded = await threads.byKind(sessionId, 'turn_end')
+      } catch (error) {
+        this.deps.diagnostics.log(
+          'warn',
+          `Could not read turn_end entries for session ${sessionId}: ${logText(error)}`,
+        )
+        return null
+      }
       if (!loaded) return null
       const samples: TurnCostSample[] = []
       const seenIds = new Set<string>()
@@ -26929,10 +27566,8 @@ export class SessionManager {
               const fromStored = await estimateStoredTurnEnds(sessionId, live.thread)
               if (fromStored?.estimated) {
                 estimated = fromStored.estimated
-              } else if (fallbackEstimated && !fromStored && turnUsageReader) {
-                const byTurn = await turnUsageReader(sessionId).catch(
-                  () => ({}) as Record<string, TurnUsage>,
-                )
+              } else if (fallbackEstimated && !fromStored && this.deps.usage?.sessionTurnUsage) {
+                const byTurn = await this.readSessionTurnUsage(sessionId)
                 const fromUsageDb = estimateSessionCostFromTurns(Object.values(byTurn))
                 if (fromUsageDb) estimated = fromUsageDb
               }
@@ -26953,11 +27588,9 @@ export class SessionManager {
               (hasLegacyTurnEnd ||
                 live.partial ||
                 (samples.length === 0 && hasKnownSessionTokens(raw))) &&
-              turnUsageReader
+              this.deps.usage?.sessionTurnUsage
             ) {
-              const byTurn = await turnUsageReader(sessionId).catch(
-                () => ({}) as Record<string, TurnUsage>,
-              )
+              const byTurn = await this.readSessionTurnUsage(sessionId)
               estimated = estimateSessionCostFromTurns(Object.values(byTurn))
             }
           }
@@ -27008,10 +27641,8 @@ export class SessionManager {
           fromStored = await estimateStoredTurnEnds(sessionId)
           if (fromStored?.estimated) estimated = fromStored.estimated
         }
-        if (turnUsageReader && (!estimated || fromStored?.hasLegacyTurnEnd)) {
-          const byTurn = await turnUsageReader(sessionId).catch(
-            () => ({}) as Record<string, TurnUsage>,
-          )
+        if (this.deps.usage?.sessionTurnUsage && (!estimated || fromStored?.hasLegacyTurnEnd)) {
+          const byTurn = await this.readSessionTurnUsage(sessionId)
           const fromUsageDb = estimateSessionCostFromTurns(Object.values(byTurn))
           if (
             fromUsageDb &&
@@ -27439,12 +28070,17 @@ export class SessionManager {
     return live
   }
 
-  /** Whether a program outside Kettu may share the session: a user's Claude Code or Pi session. */
+  /** Whether a harness uses tail-baseline comparison (no per-line entrypoint stamp). */
+  private usesTailBaseline(harness: HarnessId): boolean {
+    return harness === 'pi' || harness === 'codex'
+  }
+
+  /** Whether a program outside Kettu may share the session: a user's Claude Code, Codex, or Pi session. */
   private sharedOutside(record: SessionRecord): boolean {
     const harness = harnessOf(record.agentId)
     return (
       this.deps.outside !== undefined &&
-      (harness === 'claude-code' || harness === 'pi') &&
+      (harness === 'claude-code' || harness === 'codex' || harness === 'pi') &&
       record.origin === 'user' &&
       record.acpSessionId !== '' &&
       this.deps.agents.has(record.agentId)
@@ -27463,13 +28099,15 @@ export class SessionManager {
   /** Whether a program outside Kettu wrote to the session since its thread last took that. */
   private async writtenOutside(record: SessionRecord): Promise<boolean> {
     if (!this.sharedOutside(record)) return false
+    const pendingNote = this.notingTail.get(record.id)
+    if (pendingNote) await pendingNote.catch(() => {})
     const tail = await this.deps
       .outside!.tail(record.agentId, workDir(record), record.acpSessionId, record.configDir ?? null)
       .catch(() => null)
     if (!tail?.outside) return false
-    if (harnessOf(record.agentId) === 'pi') {
-      // 对升级前已缓存但尚未记录基线的 Pi 会话，仅当 JSONL 文件修改时间晚于最后记录时间时重放，
-      // 否则直接补记当前尾部 id 作为基线，避免无意义的重复重放。
+    if (this.usesTailBaseline(harnessOf(record.agentId))) {
+      // For pre-existing cached Codex/Pi sessions without a recorded baseline, replay only when
+      // the transcript file mtime is newer than the session's last updatedAt; otherwise backfill.
       if (record.outsideTail === undefined) {
         if (tail.updatedAt !== undefined && tail.updatedAt > record.updatedAt) return true
         record.outsideTail = tail.uuid
@@ -27482,25 +28120,117 @@ export class SessionManager {
   }
 
   /**
-   * Where a Claude Code or Pi session stands against a program outside Kettu: `held` while one has
-   * it open, `written` once one wrote what the stored thread lacks, else `current`. A held session
-   * is not read, since its writer is not done.
+   * Where a shared session stands against a program outside Kettu: `held` while one has it open,
+   * `written` once one wrote what the stored thread lacks, else `current`. A held session is not
+   * read, since its writer is not done.
    */
   private async outsideState(record: SessionRecord): Promise<'held' | 'written' | 'current'> {
     if (await this.heldBy(record)) return 'held'
     return (await this.writtenOutside(record)) ? 'written' : 'current'
   }
 
-  /** Keeps the last message an outside program wrote that the thread now holds, after a replay. */
-  private async noteOutsideTail(record: SessionRecord): Promise<void> {
+  /** Keeps the last message an outside program wrote that the thread now holds, after a replay or turn. */
+  private noteOutsideTail(record: SessionRecord): Promise<void> {
     const harness = harnessOf(record.agentId)
-    if (!this.deps.outside || (harness !== 'claude-code' && harness !== 'pi')) return
-    const tail = await this.deps.outside
-      .tail(record.agentId, workDir(record), record.acpSessionId, record.configDir ?? null)
-      .catch(() => null)
-    if (!tail?.outside || tail.uuid === record.outsideTail) return
-    record.outsideTail = tail.uuid
-    this.saveIndex(record.id)
+    if (
+      !this.deps.outside ||
+      (harness !== 'claude-code' && !this.usesTailBaseline(harness)) ||
+      record.acpSessionId === ''
+    ) {
+      return Promise.resolve()
+    }
+    const prev = this.notingTail.get(record.id)
+    const run = (async () => {
+      if (prev) await prev.catch(() => {})
+      if (this.stopped || !this.has(record.id) || record.acpSessionId === '') return
+      const tail = await this.deps
+        .outside!.tail(
+          record.agentId,
+          workDir(record),
+          record.acpSessionId,
+          record.configDir ?? null,
+        )
+        .catch(() => null)
+      if (!tail?.outside || tail.uuid === record.outsideTail) return
+      record.outsideTail = tail.uuid
+      this.saveIndex(record.id)
+    })().finally(() => {
+      if (this.notingTail.get(record.id) === run) this.notingTail.delete(record.id)
+    })
+    this.notingTail.set(record.id, run)
+    return run
+  }
+
+  /**
+   * Deduplicated outside-write resync for a session: when idle and new external transcript lines
+   * exist, releases the live handle without advancing `outsideTail` and revives so `runOpening`
+   * replays the full updated history.
+   */
+  private syncLiveOutside(sessionId: string): Promise<Live | null> {
+    const existing = this.outsideSyncing.get(sessionId)
+    if (existing) return existing
+    const run = this.runSyncLiveOutside(sessionId).finally(() => {
+      if (this.outsideSyncing.get(sessionId) === run) this.outsideSyncing.delete(sessionId)
+    })
+    this.outsideSyncing.set(sessionId, run)
+    return run
+  }
+
+  private async runSyncLiveOutside(sessionId: string): Promise<Live | null> {
+    if (this.stopped || !this.has(sessionId)) return null
+    const record = this.records.get(sessionId)
+    if (!record || !this.sharedOutside(record)) return this.live.get(sessionId) ?? null
+    const current = this.live.get(sessionId)
+    if (!current) {
+      if (!(await this.writtenOutside(record))) return null
+      if (this.stopped || !this.has(sessionId)) return null
+      return this.revive(sessionId)
+    }
+    if (current.opening) {
+      await current.opening
+      return this.live.get(sessionId) ?? current
+    }
+    if (
+      current.thread.session.heldOutside === true ||
+      current.closing ||
+      current.removing ||
+      this.releasing.has(sessionId) ||
+      this.closing.has(sessionId) ||
+      this.holdReason(current, { ignorePromptSubmitHold: true }) !== null
+    ) {
+      return current
+    }
+    if (!(await this.writtenOutside(current.record))) {
+      return this.live.get(sessionId) ?? current
+    }
+    const latest = this.live.get(sessionId)
+    if (
+      latest !== current ||
+      current.closing ||
+      current.removing ||
+      this.releasing.has(sessionId) ||
+      this.closing.has(sessionId) ||
+      this.holdReason(current, { ignorePromptSubmitHold: true }) !== null
+    ) {
+      return latest ?? null
+    }
+    await this.closeAll([...this.descendants(current.id, 'subagent'), current.record], true, {
+      preserveOutsideTail: true,
+    })
+    if (this.stopped || !this.has(sessionId)) return null
+    return this.revive(sessionId)
+  }
+
+  /** Revives a session for sending and resyncs any external transcript writes before dispatch. */
+  private async reviveForSend(sessionId: string): Promise<Live> {
+    const inFlightSync = this.outsideSyncing.get(sessionId)
+    if (inFlightSync) await inFlightSync.catch(() => null)
+    const wasLive = this.live.has(sessionId)
+    const revived = await this.revive(sessionId)
+    if (wasLive && !inFlightSync) {
+      return (await this.syncLiveOutside(sessionId)) ?? revived
+    }
+    return revived
   }
 
   /** Puts a stored thread, settled, into a session that just went live. */
@@ -27798,16 +28528,16 @@ export class SessionManager {
     // A takeover's agent opens its own session at the values chosen for it, not the session's.
     const carry = record.carry
     const takeover = isTakeoverCarry(carry)
-    // 若已关闭的会话原本或即将处于完全访问模式，恢复时直接带上启动参数，避免先普通启动再二次重启。
-    const resumeMode =
-      !takeover && targetMode !== undefined ? targetMode : this.savedModeOf(live, own)
-    const resumeFullAccess =
-      !takeover &&
-      !live.startedMode &&
-      live.routineMode === null &&
-      live.routineScope === null &&
-      typeof resumeMode === 'string' &&
-      isFullAccessMode(resumeMode)
+    // Pass fullAccess on open/resume when the session's target mode (including a takeover's
+    // resolved mode) is Full access, avoiding an unnecessary restart after session/new.
+    const { resumeMode, resumeFullAccess } = this.attachResumeModeAndFullAccess(
+      live,
+      own,
+      takeover,
+      carry,
+      targetMode,
+      false,
+    )
     // A released session is marked closed on the connection; what the agent sends before the
     // session attaches waits for it instead of being dropped.
     if (record.acpSessionId !== '') connection.reopen(record.acpSessionId)
@@ -27846,6 +28576,14 @@ export class SessionManager {
       if (resumeFullAccess) attach = { ...attach, fullAccess: true }
       const initialMode = await resolveAttachInitialMode(attach)
       if (initialMode !== undefined) attach = { ...attach, initialMode }
+      const renewInitialModel =
+        !takeover && !record.provider && harnessOf(record.agentId) === 'codex'
+          ? modelOf(own)?.trim() ||
+            (typeof record.config?.model === 'string' ? record.config.model.trim() : '') ||
+            record.model?.trim() ||
+            undefined
+          : undefined
+      if (renewInitialModel !== undefined) attach = { ...attach, initialModel: renewInitialModel }
       if (options?.signal) attach = { ...attach, signal: options.signal }
       try {
         const renewedSetup = await this.renew(live, connection, attach, runtime, resolvedCwd)
@@ -27862,12 +28600,13 @@ export class SessionManager {
         connection,
         acpSessionId: record.acpSessionId,
       })
-      if (!poisonedAgyRenew) {
+      if (!poisonedAgyRenew && record.provider === undefined) {
         const cachedForRenew = this.deps.options?.get(record.agentId)?.config ?? []
         const renewCacheConfig =
-          attach.fullAccess || attach.initialMode !== undefined
+          attach.fullAccess || attach.initialMode !== undefined || attach.initialModel !== undefined
             ? this.defaultConfigForCache(record.agentId, config, cachedForRenew, {
                 explicitMode: attach.initialMode !== undefined,
+                explicitModel: attach.initialModel !== undefined,
               })
             : config
         this.deps.options?.started(
@@ -27929,6 +28668,10 @@ export class SessionManager {
           modelFallback = setup.modelFallback
           version = setup.harnessVersion
           resumed = !takeover
+          if (harnessOf(record.agentId) === 'codex' && resumed) {
+            const resumedModel = modelOf(config)?.trim()
+            if (resumedModel) live.codexLastCompletedModel = resumedModel
+          }
           if (!this.hasPromptPrefixFor(record, record.acpSessionId)) {
             this.freezePromptPrefix(
               record,
@@ -27971,6 +28714,7 @@ export class SessionManager {
           }
           if (
             takeover &&
+            record.provider === undefined &&
             !this.isDegradedAgyConfig(record.agentId, config, {
               provider: record.provider,
               connection,
@@ -28157,6 +28901,10 @@ export class SessionManager {
           modelSpeeds = loaded.modelSpeeds
           modelFallback = loaded.modelFallback
           resumed = !takeover
+          if (harnessOf(record.agentId) === 'codex' && resumed) {
+            const resumedModel = modelOf(config)?.trim()
+            if (resumedModel) live.codexLastCompletedModel = resumedModel
+          }
           if (!this.hasPromptPrefixFor(record, record.acpSessionId)) {
             this.freezePromptPrefix(
               record,
@@ -28509,21 +29257,266 @@ export class SessionManager {
   }
 
   /**
-   * The options a takeover's agent starts with, as a new session's would: its start mode, its
-   * remembered values, then what was chosen with the switch. When `carry.maxRank` is set (from
-   * `switch_session_agent`), every mode value is clamped fail-closed to that ceiling.
+   * Computes the ordered start-option map for a pending takeover: lowest-precedence fallbacks
+   * (`carry.fallbackValues`), then target `rememberedOf`, then target `startModeOf`, then explicit
+   * `carry.values`, and finally any explicit `targetMode` override.
+   */
+  private mergedTakeoverValues(
+    agentId: AgentId,
+    config: readonly ConfigOption[],
+    carry: PendingCarry,
+    targetMode?: string,
+  ): Record<string, string | boolean> {
+    const entry = this.deps.options?.get(agentId)
+    const knownOptions: ConfigOption[] = [
+      ...config,
+      ...(entry
+        ? [...entry.config, ...Object.values(entry.levels), ...Object.values(entry.speeds ?? {})]
+        : []),
+    ]
+    const targetOverride =
+      targetMode !== undefined ? { [modeOptionId(agentId) ?? 'mode']: targetMode } : undefined
+    return mergeStartValues(
+      knownOptions,
+      carry.fallbackValues,
+      this.deps.options?.rememberedOf(agentId),
+      this.startModeOf(agentId),
+      carry.values,
+      targetOverride,
+    )
+  }
+
+  /**
+   * Resolves the effective permission mode a takeover requests on attach, clamped fail-closed to
+   * `carry.maxRank` when present.
+   */
+  private takeoverTargetMode(
+    agentId: AgentId,
+    carry: PendingCarry,
+    targetMode?: string,
+  ): string | undefined {
+    const knownConfig = this.deps.options?.get(agentId)?.config ?? []
+    const modeIds = this.modeOptionIdsOf(agentId, knownConfig)
+    const merged = this.mergedTakeoverValues(agentId, knownConfig, carry, targetMode)
+    let mode: string | undefined
+    for (const [key, value] of Object.entries(merged)) {
+      if (typeof value !== 'string') continue
+      if (key === 'mode' || key === SYNTHETIC_MODE_ID || modeIds.has(key)) {
+        mode = value
+      }
+    }
+    const maxRank = carry.maxRank
+    if (maxRank === undefined) return mode
+    const harness = harnessOf(agentId)
+    const ranked = this.isRankedTarget(harness)
+    const allowFull = maxRank >= FULL_ACCESS_RANK && this.allowsAgentFullAccess(agentId)
+    const modeOpt = knownConfig.find(
+      (option) => option.category === 'mode' && option.type === 'select',
+    )
+    const current = mode ?? (typeof modeOpt?.value === 'string' ? modeOpt.value : undefined)
+    if (current === undefined) return undefined
+    if (ranked) {
+      return startedMode(harness, current, maxRank, { allowFullAccess: allowFull })
+    }
+    if (maxRank < FULL_ACCESS_RANK && !unrankedModeAllowed(current, maxRank)) {
+      return (
+        safeUnrankedModeFrom(modeOpt?.choices?.map((choice) => choice.value) ?? []) ?? undefined
+      )
+    }
+    return current
+  }
+
+  /**
+   * Computes the permission mode and `fullAccess` launch flag for `attachStored` / `reconnect`,
+   * supporting both regular resumes and takeovers while honoring scope and ceiling restrictions.
+   */
+  private attachResumeModeAndFullAccess(
+    live: Live,
+    own: readonly ConfigOption[],
+    takeover: boolean,
+    carry: PendingCarry | undefined,
+    targetMode: string | undefined,
+    hasOutside: boolean,
+  ): { resumeMode: string | undefined; resumeFullAccess: boolean } {
+    const { record } = live
+    const resumeMode = hasOutside
+      ? undefined
+      : takeover
+        ? this.takeoverTargetMode(record.agentId, carry!, targetMode)
+        : targetMode !== undefined
+          ? targetMode
+          : this.savedModeOf(live, own)
+    const piModeAllowed =
+      harnessOf(record.agentId) !== 'pi' ||
+      record.origin === 'routine' ||
+      record.origin === 'task' ||
+      record.origin === 'bot_work' ||
+      piPermissionModesEnabled(this.deps.settings())
+    const resumeFullAccess =
+      !hasOutside &&
+      !live.startedMode &&
+      live.routineMode === null &&
+      live.routineScope === null &&
+      piModeAllowed &&
+      this.allowsAgentFullAccess(record.agentId) &&
+      typeof resumeMode === 'string' &&
+      isFullAccessMode(resumeMode)
+    return { resumeMode, resumeFullAccess }
+  }
+
+  /**
+   * Builds the preview config emitted immediately on `handOver` before the incoming agent
+   * attaches: reconciles per-model cached `levels`/`speeds` for the resolved target model, then
+   * applies `takeoverValues` (merging fallback, remembered, startMode, explicit values, and cap).
+   */
+  private previewTakeoverConfig(
+    agentId: AgentId,
+    baseConfig: readonly ConfigOption[],
+    carry: PendingCarry,
+  ): ConfigOption[] {
+    if (baseConfig.length === 0) return []
+    const merged = this.mergedTakeoverValues(agentId, baseConfig, carry)
+    const modelOpt = baseConfig.find(
+      (option) => option.category === 'model' && option.type === 'select',
+    )
+    let targetModel: string | null =
+      modelOpt && typeof modelOpt.value === 'string' ? modelOpt.value : null
+    if (modelOpt) {
+      for (const [id, raw] of Object.entries(merged)) {
+        const resolved = resolveStartOption([modelOpt], id, raw)
+        if (
+          resolved &&
+          typeof resolved.value === 'string' &&
+          isValueOf(resolved.option, resolved.value)
+        ) {
+          targetModel = resolved.value
+        }
+      }
+    }
+    const entry = this.deps.options?.get(agentId)
+    let reconciled: ConfigOption[] = [...baseConfig]
+    if (entry && targetModel !== null) {
+      const noLevel = modelHasNoLevels(entry.noLevels, targetModel)
+      const hasLevel = reconciled.some((option) => option.category === 'thought_level')
+      const addedLevel = !hasLevel && !noLevel ? entry.levels[targetModel] : undefined
+      const noSpeed = modelHasNoSpeeds(entry.noSpeeds, targetModel)
+      const hasSpeed = reconciled.some(isSpeedOption)
+      const addedSpeed = !hasSpeed && !noSpeed ? entry.speeds?.[targetModel] : undefined
+      reconciled = reconciled.flatMap((option) => {
+        if (option.category === 'thought_level') {
+          if (noLevel) return []
+          return [entry.levels[targetModel] ?? option]
+        }
+        if (isSpeedOption(option)) {
+          if (noSpeed) return []
+          return [entry.speeds?.[targetModel] ?? option]
+        }
+        return [option]
+      })
+      if (addedLevel) {
+        const modelIndex = reconciled.findIndex((option) => option.category === 'model')
+        const insertAt = modelIndex >= 0 ? modelIndex + 1 : reconciled.length
+        reconciled.splice(insertAt, 0, addedLevel)
+      }
+      if (addedSpeed) {
+        const levelIndex = reconciled.findIndex((option) => option.category === 'thought_level')
+        const modelIndex = reconciled.findIndex((option) => option.category === 'model')
+        const anchor = levelIndex >= 0 ? levelIndex : modelIndex
+        const insertAt = anchor >= 0 ? anchor + 1 : reconciled.length
+        reconciled.splice(insertAt, 0, addedSpeed)
+      }
+    }
+    return this.takeoverValues(agentId, reconciled, carry)
+  }
+
+  /**
+   * Extracts compatible `mode` and `thought_level` values from the previous session when
+   * switching between accounts of the same harness, used only as lowest-precedence fallbacks when
+   * the incoming account has no remembered value, startMode, or explicit choice for that slot.
+   */
+  private sameHarnessTakeoverFallback(
+    live: Live,
+    from: AgentId,
+    agentId: AgentId,
+    prevConfig: readonly ConfigOption[],
+    prevRecordConfig: Readonly<Record<string, string | boolean>> | undefined,
+  ): Record<string, string | boolean> {
+    if (from === agentId || harnessOf(from) !== harnessOf(agentId)) return {}
+    const fallback: Record<string, string | boolean> = {}
+
+    const prevThoughtOpt = prevConfig.find(
+      (option) => option.category === 'thought_level' && typeof option.value === 'string',
+    )
+    if (prevThoughtOpt && typeof prevThoughtOpt.value === 'string') {
+      fallback[prevThoughtOpt.id] = prevThoughtOpt.value
+    } else if (prevRecordConfig) {
+      const thoughtIds = new Set<string>(['thought_level', 'effort', 'reasoning_effort'])
+      for (const option of this.knownOptionsOf(from)) {
+        if (option.category === 'thought_level') thoughtIds.add(option.id)
+      }
+      for (const id of thoughtIds) {
+        const raw = prevRecordConfig[id]
+        if (typeof raw === 'string') {
+          fallback[id] = raw
+          break
+        }
+      }
+    }
+
+    const piModeAllowed =
+      harnessOf(agentId) !== 'pi' ||
+      live.record.origin === 'routine' ||
+      live.record.origin === 'task' ||
+      live.record.origin === 'bot_work' ||
+      piPermissionModesEnabled(this.deps.settings())
+    if (live.routineScope === null && live.routineMode === null && piModeAllowed) {
+      const prevModeOpt = prevConfig.find(
+        (option) => option.category === 'mode' && typeof option.value === 'string',
+      )
+      let prevModeId: string | undefined = prevModeOpt?.id
+      let prevModeVal: string | undefined =
+        typeof prevModeOpt?.value === 'string' ? prevModeOpt.value : undefined
+      if (prevModeVal === undefined && prevRecordConfig) {
+        for (const id of this.modeOptionIdsOf(from)) {
+          const raw = prevRecordConfig[id]
+          if (typeof raw === 'string') {
+            prevModeId = id
+            prevModeVal = raw
+            break
+          }
+        }
+      }
+      if (prevModeVal !== undefined) {
+        const allowFull = !isFullAccessMode(prevModeVal) || this.allowsAgentFullAccess(agentId)
+        const allowChannel =
+          live.record.origin !== 'bot_main' ||
+          live.record.bot?.sourceKind !== 'channel' ||
+          botModeAllowedByCeiling(
+            agentId,
+            prevModeVal,
+            this.deps.botChatCeiling?.(live.record.bot.botId, live.id) ?? 'read',
+          )
+        if (allowFull && allowChannel) {
+          fallback[prevModeId ?? modeOptionId(agentId) ?? 'mode'] = prevModeVal
+        }
+      }
+    }
+
+    return fallback
+  }
+
+  /**
+   * The options a takeover's agent starts with, as a new session's would: its fallback values,
+   * remembered values, start mode, then what was chosen with the switch. When `carry.maxRank` is
+   * set (from `switch_session_agent`), every mode value is clamped fail-closed to that ceiling.
    */
   private takeoverValues(
     agentId: AgentId,
     config: readonly ConfigOption[],
     carry: PendingCarry,
+    targetMode?: string,
   ): ConfigOption[] {
-    const merged = mergeStartValues(
-      config,
-      this.deps.options?.rememberedOf(agentId),
-      this.startModeOf(agentId),
-      carry.values,
-    )
+    const merged = this.mergedTakeoverValues(agentId, config, carry, targetMode)
     const byId = new Map<string, string | boolean>()
     for (const [id, raw] of Object.entries(merged)) {
       const resolved = resolveStartOption(config, id, raw)
@@ -28609,9 +29602,7 @@ export class SessionManager {
               : option,
           )
         : effectiveOwn
-    const baseWanted = takeover
-      ? this.takeoverValues(record.agentId, config, carry!)
-      : carryMode(desiredOwn, config)
+    const baseWanted = takeover ? [] : carryMode(desiredOwn, config)
     const isAgyResumed = resumed && !takeover && harnessOf(record.agentId) === 'antigravity'
     const attemptedOmitted = new Set<string>()
     let agyOmittedModelFailed = false
@@ -28658,9 +29649,67 @@ export class SessionManager {
       }
     }
     const useRecordFallback = !takeover && effectiveOwn.length === 0 && record.config !== undefined
-    const values: Record<string, string | boolean> = useRecordFallback
-      ? {}
-      : agentValues(baseWanted)
+    let values: Record<string, string | boolean>
+    let skipRemember: Set<string> | undefined
+    if (takeover) {
+      // Pass raw merged takeover values so applyStartOptions switches `model` before resolving
+      // per-model `thought_level` / speed choices against the updated config.
+      const effectiveCarry = carry!
+      values = this.mergedTakeoverValues(record.agentId, config, effectiveCarry, targetMode)
+      const maxRank = effectiveCarry.maxRank
+      if (maxRank !== undefined) {
+        const harness = harnessOf(record.agentId)
+        const ranked = this.isRankedTarget(harness)
+        const allowFull = maxRank >= FULL_ACCESS_RANK && this.allowsAgentFullAccess(record.agentId)
+        const modeIds = this.modeOptionIdsOf(record.agentId, config)
+        for (const option of config) {
+          if (option.category !== 'mode' || option.type !== 'select') continue
+          let raw: string | undefined
+          for (const [k, v] of Object.entries(values)) {
+            if (
+              typeof v === 'string' &&
+              (k === option.id || k === 'mode' || k === SYNTHETIC_MODE_ID || modeIds.has(k))
+            ) {
+              raw = v
+            }
+          }
+          const current = raw ?? String(option.value)
+          let clamped: string | null = null
+          if (ranked) {
+            const candidate = startedMode(harness, current, maxRank, { allowFullAccess: allowFull })
+            if (isValueOf(option, candidate)) clamped = candidate
+          } else if (maxRank < FULL_ACCESS_RANK && !unrankedModeAllowed(current, maxRank)) {
+            const safe = safeUnrankedModeFrom(option.choices?.map((choice) => choice.value) ?? [])
+            if (safe !== null && isValueOf(option, safe)) clamped = safe
+          }
+          if (clamped !== null) {
+            for (const k of Object.keys(values)) {
+              if (k === 'mode' || k === SYNTHETIC_MODE_ID || modeIds.has(k)) delete values[k]
+            }
+            values[option.id] = clamped
+          }
+        }
+      }
+      skipRemember = new Set<string>()
+      const explicitCarryValues = effectiveCarry.values ?? {}
+      const modeIds = this.modeOptionIdsOf(record.agentId, config)
+      const blockModeRemember =
+        effectiveCarry.maxRank !== undefined ||
+        targetMode !== undefined ||
+        live.routineScope !== null ||
+        live.routineMode !== null ||
+        record.origin === 'task' ||
+        record.origin === 'bot_work' ||
+        (record.origin === 'bot_main' && !record.botModeChosen)
+      for (const key of Object.keys(values)) {
+        const isModeKey = key === 'mode' || key === SYNTHETIC_MODE_ID || modeIds.has(key)
+        if ((isModeKey && blockModeRemember) || !(key in explicitCarryValues)) {
+          skipRemember.add(key)
+        }
+      }
+    } else {
+      values = useRecordFallback ? {} : agentValues(baseWanted)
+    }
     if (useRecordFallback && record.config) {
       const offeredModes = config.filter((option) => option.category === 'mode')
       const singleOfferedMode = offeredModes.length === 1 ? offeredModes[0] : undefined
@@ -28700,6 +29749,7 @@ export class SessionManager {
     if (Object.keys(values).length > 0) {
       config = await this.applyStartOptions(live, connection, values, {
         restore: !takeover,
+        ...(skipRemember && skipRemember.size > 0 ? { skipRemember } : {}),
         from: config,
         stop: () => gone() || connection.isClosed,
         resend: resumed || !takeover ? resentOnResume(record.agentId, values) : undefined,
@@ -28727,7 +29777,11 @@ export class SessionManager {
         config = mergePreservedConfig(preservedBase, config)
       }
     }
-    let wanted = baseWanted
+    let wanted = takeover
+      ? this.takeoverValues(record.agentId, config, carry!, targetMode).filter(
+          (option) => !record.provider || option.category !== 'model',
+        )
+      : baseWanted
     if (useRecordFallback) {
       const cached = this.deps.options?.get(record.agentId)?.config ?? []
       const extra: ConfigOption[] = []
@@ -28759,7 +29813,9 @@ export class SessionManager {
       provider: live.record.provider ? { ...live.record.provider } : null,
     })
     if (live.saved) this.persist(live)
-    this.deps.options?.opened(agentId, config, modelLevels, modelSpeeds)
+    if (live.record.provider === undefined) {
+      this.deps.options?.opened(agentId, config, modelLevels, modelSpeeds)
+    }
   }
 
   /** Attaches a closed session for something only its agent can do, such as a setting or a fork. */
@@ -29274,10 +30330,17 @@ export class SessionManager {
     modelProvider?: string
   }> {
     const setup = await connection.newSession(cwd ?? (await this.cwdOf(live)), attach)
+    if (attach.signal?.aborted) {
+      if (runtime) await this.removeUnlisted(live.id, runtime, setup.sessionId).catch(() => {})
+      throw attach.signal.reason ?? new Error('Aborted')
+    }
     if (this.clearPromptPrefix(live.record) && this.records.get(live.id) === live.record) {
       this.saveIndex(live.id)
     }
     live.record.acpSessionId = setup.sessionId
+    delete live.record.outsideTail
+    delete live.record.codexStuckCompactionModel
+    live.codexLastCompletedModel = null
     live.scope = newTurnScope()
     this.noteSystemPrompt(live.record, attach, setup.sessionId, runtime)
     this.stampConfig(live.record)
@@ -29623,7 +30686,7 @@ export class SessionManager {
     this.refuseIfCannotSend(sessionId, { allowRecoverGoneWorktree: true })
     this.reportsSent.delete(sessionId)
     this.limitRelayChain.delete(sessionId)
-    const revived = await this.revive(sessionId)
+    const revived = await this.reviveForSend(sessionId)
     if (
       revived.record.origin === 'subagent' &&
       !this.isLiveDirectPromptableSwarmWorker(sessionId)
@@ -29679,7 +30742,10 @@ export class SessionManager {
         this.hasActiveTransition(live) ||
         this.isTeardownPending(sessionId)
       ) {
-        throw busyError(live.thread.session.status)
+        throw busyError(
+          live.thread.session.status,
+          live.thread.session.status === 'failed' ? live.thread.session.error?.message : null,
+        )
       }
       this.sendPrompt(
         live,
@@ -29881,9 +30947,14 @@ export class SessionManager {
     live.userTurn =
       kettu !== true && from === undefined && approval !== true && interSession === undefined
     live.channelTurn = channel !== undefined
+    if (live.userTurn && live.record.origin === 'routine' && live.routineTurnEnded) {
+      live.routineUserTakenOver = true
+    }
     if (live.userTurn) {
       this.deps.onUserPrompt?.(live.id)
-      this.deps.options?.used(live.record.agentId, live.thread.session.config)
+      if (live.record.provider === undefined) {
+        this.deps.options?.used(live.record.agentId, live.thread.session.config)
+      }
     }
     const now = this.now()
     const entryId = this.addPrompt(
@@ -30127,15 +31198,21 @@ export class SessionManager {
     }
     let nextConfig: ConfigOption[] | undefined
     if (provider) {
+      const harnessId = harnessOf(live.record.agentId)
       const providerRecord = await this.deps.agentProviders?.getProvider(provider.providerId)
       const modelMeta = providerRecord?.models.find((m) => m.id === provider.model) ?? null
       const curConfig = live.thread.session.config
       const prevEffort = curConfig.find((o) => o.category === 'thought_level')
       const prevEffortVal = typeof prevEffort?.value === 'string' ? prevEffort.value : null
       const cachedKnownLevel =
-        modelMeta?.reasoning !== false && !modelMeta?.reasoningLevels?.length
+        harnessId !== 'deepseek' &&
+        harnessId !== 'antigravity' &&
+        modelMeta?.reasoning !== false &&
+        !modelMeta?.reasoningLevels?.length
           ? this.deps.options?.get(live.record.agentId)?.levels?.[provider.model]
           : undefined
+      const effectiveModelMeta =
+        modelMeta ?? (harnessId === 'antigravity' ? { id: provider.model } : null)
       const nextEffort =
         cachedKnownLevel && cachedKnownLevel.type === 'select' && cachedKnownLevel.choices?.length
           ? {
@@ -30145,7 +31222,7 @@ export class SessionManager {
                   ? prevEffortVal
                   : cachedKnownLevel.value) ?? cachedKnownLevel.choices[0]!.value,
             }
-          : buildProviderEffortOption(harnessOf(live.record.agentId), modelMeta, prevEffortVal)
+          : buildProviderEffortOption(harnessId, effectiveModelMeta, prevEffortVal)
       if (nextEffort) {
         const idx = curConfig.findIndex((o) => o.category === 'thought_level')
         if (idx >= 0) {
@@ -30155,7 +31232,7 @@ export class SessionManager {
           const insertAt = modelIdx >= 0 ? modelIdx + 1 : curConfig.length
           nextConfig = [...curConfig.slice(0, insertAt), nextEffort, ...curConfig.slice(insertAt)]
         }
-      } else if (modelMeta?.reasoning === false && prevEffort) {
+      } else if ((modelMeta?.reasoning === false || harnessId === 'antigravity') && prevEffort) {
         nextConfig = curConfig.filter((o) => o.category !== 'thought_level')
       }
     }
@@ -30247,6 +31324,8 @@ export class SessionManager {
       await this.letGo(live)
       if (!live.record.imported || hasTurns) {
         live.record.acpSessionId = ''
+        delete live.record.codexStuckCompactionModel
+        live.codexLastCompletedModel = null
         this.clearPromptPrefix(live.record)
         if (hasTurns) {
           live.record.carry = live.record.carry
@@ -30299,6 +31378,8 @@ export class SessionManager {
     provider: SessionProviderView | null,
     sameProtocol = false,
   ): Promise<SessionProviderSwitchResult> {
+    const pendingConfig = this.configQueues.get(sessionId)
+    if (pendingConfig) await pendingConfig
     const live = await this.revive(sessionId)
     if (live.applyingPendingSwitch) {
       await live.applyingPendingSwitch.catch(() => {})
@@ -30318,7 +31399,17 @@ export class SessionManager {
       const prev = live.record.provider ?? null
       // 切回当前会话原本生效的服务商与模型时，取消运行中预约态。
       if (sameSessionProvider(prev, provider)) {
+        const hadPendingProvider =
+          live.pendingProviderSwitch !== null || Boolean(live.thread.session.pendingProvider)
         live.pendingProviderSwitch = null
+        // Canceling a deferred switch back to a third-party provider (or undoing a pending
+        // provider switch) must also clear any companion pending native model/effort switch so
+        // turn-end does not write it onto the live session.
+        if ((provider !== null || hadPendingProvider) && live.pendingModelSwitch !== null) {
+          const baseThought = live.pendingModelSwitch.baseThoughtLevel
+          live.pendingModelSwitch = null
+          this.syncPendingModelView(live, baseThought)
+        }
         if (live.thread.session.pendingProvider) {
           this.update(live, { pendingProvider: null })
         }
@@ -30465,7 +31556,12 @@ export class SessionManager {
             if (live.saved) this.persist(live)
             this.touch(live.id)
             if (pendingModel.remember && this.shouldRememberOption(live, option)) {
-              this.deps.options?.chose(live.record.agentId, option, pendingModel.value, nextConfig)
+              this.deps.options?.chose(
+                live.record.agentId,
+                option,
+                pendingModel.value,
+                this.configForOptionRemember(live, nextConfig),
+              )
             }
           }
         }
@@ -30663,7 +31759,7 @@ export class SessionManager {
     this.reportsSent.delete(sessionId)
     this.limitRelayChain.delete(sessionId)
     const hydrated = this.hydrate(params.content)
-    const live = await this.revive(sessionId)
+    const live = await this.reviveForSend(sessionId)
     if (live.closing || live.removing || this.live.get(sessionId) !== live) {
       throw busyError(live.thread.session.status)
     }
@@ -30761,6 +31857,7 @@ export class SessionManager {
     provider?: SessionProviderView | null,
     handoff?: { token: symbol; generation: number },
     roleTransition?: { kind: 'set'; role: FoundRole } | { kind: 'clear'; previousTitle: string },
+    maxRank?: ModeRank,
   ): Promise<void> {
     const ownsLock = handoff === undefined
     let active: { token: symbol; generation: number }
@@ -30794,12 +31891,20 @@ export class SessionManager {
       const isProviderHandoff = provider !== undefined
       const isRoleHandoff = roleTransition !== undefined
       const prevConfig = live.thread.session.config
+      const prevRecordConfig = record.config
       const prevConfigValues: Record<string, string | boolean> =
         from === agentId && provider === undefined
           ? prevConfig.length > 0
             ? Object.fromEntries(prevConfig.map((option) => [option.id, option.value]))
-            : { ...(record.config ?? {}) }
+            : { ...(prevRecordConfig ?? {}) }
           : {}
+      const fallbackValues = this.sameHarnessTakeoverFallback(
+        live,
+        from,
+        agentId,
+        prevConfig,
+        prevRecordConfig,
+      )
       let effectiveValues: Record<string, string | boolean> =
         from === agentId && provider === undefined
           ? { ...prevConfigValues, ...values }
@@ -30817,6 +31922,8 @@ export class SessionManager {
       live.agyMcpNoticeAgentId = null
       live.failure = null
       delete record.carried
+      delete record.codexStuckCompactionModel
+      live.codexLastCompletedModel = null
       delete record.noRewind
       delete record.noForkRewind
       delete record.cancelledLimit
@@ -30910,6 +32017,7 @@ export class SessionManager {
         delete record.systemPromptSentTo
       }
       this.clearPromptPrefix(record)
+      delete record.outsideTail
       record.agentId = agentId
       if (roleTransition?.kind === 'set') {
         record.role = sessionRole(roleTransition.role)
@@ -30942,6 +32050,8 @@ export class SessionManager {
         fromTurn,
         ...(summarize ? { summarize: true } : {}),
         ...(Object.keys(effectiveValues).length > 0 ? { values: effectiveValues } : {}),
+        ...(Object.keys(fallbackValues).length > 0 ? { fallbackValues } : {}),
+        ...(maxRank !== undefined ? { maxRank } : {}),
       }
       // As a fork does: a title of its own, so one the new agent gives its session does not replace it.
       const title = record.customTitle ?? live.thread.session.title
@@ -31001,7 +32111,7 @@ export class SessionManager {
         acpSessionId: record.acpSessionId,
         role: record.role ? { name: record.role.name, title: record.role.title } : null,
         provider: record.provider ? { ...record.provider } : null,
-        config: chosenConfig(cached, effectiveValues),
+        config: this.previewTakeoverConfig(agentId, cached, record.carry),
         commands: [],
         // The totals stay the session's; the context is the new agent's, unknown until it reports.
         usage: usage ? { used: 0, size: 0, cost: usage.cost, tokens: usage.tokens } : null,
@@ -31189,15 +32299,60 @@ export class SessionManager {
     const runtime = this.deps.agents.runtime(agentId)
     try {
       if (acpSessionId && runtime?.init.capabilities.closeSession && !connection.isClosed) {
-        await connection.closeSession(acpSessionId).catch((error: unknown) => {
-          this.deps.diagnostics.log(
-            'warn',
-            `session/close failed for ${live.id}: ${(error as Error).message}`,
-          )
-        })
+        const timedOut = await this.closeSessionBounded(live, connection, acpSessionId)
+        if (timedOut) {
+          void this.deps.agents
+            .probeUnresponsive?.(agentId, `closeSession timed out for ${live.id}`)
+            ?.catch(() => {})
+        }
+      }
+      if (this.usesTailBaseline(harnessOf(live.record.agentId))) {
+        await this.noteOutsideTail(live.record)
       }
     } finally {
       this.releaseLiveBridgeLease(live)
+    }
+  }
+
+  /**
+   * Awaits `connection.closeSession()` up to `closeSessionTimeoutMs` so an unresponsive shared
+   * process never traps `live.detaching` in `session held: detach`. Returns `true` on timeout.
+   */
+  private async closeSessionBounded(
+    live: Live,
+    connection: AgentConnection,
+    acpSessionId: string,
+  ): Promise<boolean> {
+    const closing = connection.closeSession(acpSessionId).then(
+      () => false,
+      (error: unknown) => {
+        this.deps.diagnostics.log(
+          'warn',
+          `session/close failed for ${live.id}: ${(error as Error).message}`,
+        )
+        return false
+      },
+    )
+    const timeoutMs = this.timings.closeSessionTimeoutMs
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return closing
+    let timer: ReturnType<typeof setTimeout> | null = null
+    try {
+      const timedOut = await Promise.race([
+        closing,
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(true), timeoutMs)
+          timer.unref?.()
+        }),
+      ])
+      if (timedOut) {
+        this.deps.diagnostics.log(
+          'warn',
+          `session/close timed out after ${timeoutMs}ms for ${live.id}`,
+        )
+      }
+      return timedOut
+    } finally {
+      if (timer) clearTimeout(timer)
     }
   }
 
@@ -31374,7 +32529,7 @@ export class SessionManager {
     limit: number,
   ): Promise<HistoryPage | null> {
     const store = this.deps.threads
-    if (!store || !record.acpSessionId) return null
+    if (!store || !hasReadableStoredThread(record)) return null
     let stored: StoredHistory | null
     try {
       stored = await store.history(
@@ -31819,6 +32974,31 @@ export class SessionManager {
   // The queue: Kettu's own, for every agent, since ACP has none. One turn runs at a time,
   // and the oldest waiting prompt goes when a turn ends normally.
 
+  private pruneQueueRequestDedupe(now = this.now()): void {
+    for (const [key, entry] of this.queueRequestsCompleted) {
+      if (now - entry.at > QUEUE_REQUEST_DEDUPE_TTL_MS) {
+        this.queueRequestsCompleted.delete(key)
+      }
+    }
+  }
+
+  private recordQueueRequestCompleted(
+    sessionId: string,
+    dedupeKey: string,
+    result: { itemId: string | null },
+  ): void {
+    if (!this.records.has(sessionId)) return
+    const now = this.now()
+    this.pruneQueueRequestDedupe(now)
+    this.queueRequestsCompleted.delete(dedupeKey)
+    this.queueRequestsCompleted.set(dedupeKey, { result, at: now })
+    while (this.queueRequestsCompleted.size > QUEUE_REQUEST_DEDUPE_MAX) {
+      const oldest = this.queueRequestsCompleted.keys().next().value
+      if (oldest === undefined) break
+      this.queueRequestsCompleted.delete(oldest)
+    }
+  }
+
   /**
    * Queues a prompt behind the running turn, or sends it at once when the session is free and
    * nothing waits, or only a paused queue does. The composer always sends through here, so a
@@ -31830,10 +33010,56 @@ export class SessionManager {
     portId?: string,
     device?: FromDevice,
     comments?: QueuedComments,
-    options?: { kettu?: true; from?: FromSession; language?: string; channel?: FromChannel },
+    options?: {
+      kettu?: true
+      from?: FromSession
+      language?: string
+      channel?: FromChannel
+      requestId?: string
+    },
   ): Promise<{ itemId: string | null }> {
     this.assertRegisteredOrPreSendRescuable(sessionId)
     await this.assertSubagentCanPrompt(sessionId)
+    const requestId = options?.requestId
+    if (requestId !== undefined) {
+      const dedupeKey = `${sessionId}\0${requestId}`
+      this.pruneQueueRequestDedupe()
+      const completed = this.queueRequestsCompleted.get(dedupeKey)
+      if (completed !== undefined) return completed.result
+      const inFlight = this.queueRequestsInFlight.get(dedupeKey)
+      if (inFlight !== undefined) return inFlight
+      const pending = this.queueOnce(sessionId, input, portId, device, comments, options).then(
+        (result) => {
+          this.recordQueueRequestCompleted(sessionId, dedupeKey, result)
+          return result
+        },
+      )
+      this.queueRequestsInFlight.set(dedupeKey, pending)
+      try {
+        return await pending
+      } finally {
+        if (this.queueRequestsInFlight.get(dedupeKey) === pending) {
+          this.queueRequestsInFlight.delete(dedupeKey)
+        }
+      }
+    }
+    return this.queueOnce(sessionId, input, portId, device, comments, options)
+  }
+
+  private async queueOnce(
+    sessionId: string,
+    input: UserContent[],
+    portId?: string,
+    device?: FromDevice,
+    comments?: QueuedComments,
+    options?: {
+      kettu?: true
+      from?: FromSession
+      language?: string
+      channel?: FromChannel
+      requestId?: string
+    },
+  ): Promise<{ itemId: string | null }> {
     this.refuseIfCannotSend(sessionId, {
       allowRecoverGoneWorktree: options?.kettu !== true && options?.from === undefined,
     })
@@ -31850,7 +33076,7 @@ export class SessionManager {
       // 收到新的用户人工输入时取消本轮结束保持已读的预约，确保后续回复正常提醒用户。
       if (active?.turn && !active.turn.ended) active.turn.markReadOnEnd = false
     }
-    const revived = await this.revive(sessionId)
+    const revived = await this.reviveForSend(sessionId)
     if (
       revived.record.origin === 'subagent' &&
       !this.isLiveDirectPromptableSwarmWorker(sessionId)
@@ -31947,7 +33173,7 @@ export class SessionManager {
         return { itemId: null }
       }
       if (!canSend(status) && status !== 'running' && status !== 'awaiting_permission') {
-        throw busyError(status)
+        throw busyError(status, status === 'failed' ? live.thread.session.error?.message : null)
       }
       const item: QueuedPrompt = {
         id: randomUUID(),
@@ -32131,7 +33357,9 @@ export class SessionManager {
       if (resolved.ids.length > 0) void this.deps.attachments?.release(resolved.ids)
       live.interruptibleWaits.clear()
       if (live.turn && !live.turn.ended) {
+        this.recordTurnReportEntry(live, live.turn, live.turn.entryId)
         live.turn.entryId = entry.id
+        this.recordTurnReportEntry(live, live.turn, entry.id)
         live.turn.content = resolved.shown
         live.turn.written = resolved.written
         live.turn.segmentStartedAt = now
@@ -32149,6 +33377,9 @@ export class SessionManager {
       live.userTurn = !item.approval && !item.kettu && !item.from
       live.channelTurn = item.channel !== undefined
       if (live.userTurn) {
+        if (live.record.origin === 'routine' && live.routineTurnEnded) {
+          live.routineUserTakenOver = true
+        }
         delete live.record.cancelledLimit
         this.deps.onUserPrompt?.(live.id)
         this.resolveBotWorkAutoInboxForContinuation(live.id, {
@@ -32234,7 +33465,12 @@ export class SessionManager {
     return false
   }
 
-  async unqueue(sessionId: string, itemId: string, holdForUndo = false): Promise<void> {
+  async unqueue(
+    sessionId: string,
+    itemId: string,
+    holdForUndo = false,
+    holdForEdit = false,
+  ): Promise<void> {
     const live = await this.revive(sessionId)
     const { queue } = live.thread.session
     const index = queue.findIndex((item) => item.id === itemId)
@@ -32267,11 +33503,35 @@ export class SessionManager {
         ...(queuedBy !== undefined ? { queuedBy } : {}),
         ...(queuedLanguage !== undefined ? { queuedLanguage } : {}),
         ...(meta !== undefined ? { kettuMeta: meta } : {}),
+        releaseAttachments: true,
         expiresAt: this.now() + HELD_UNQUEUED_TTL_MS,
         timer: null,
       }
       this.unqueuedUndo.set(sessionId, held)
       this.armHeldUnqueuedTimer(sessionId, held, HELD_UNQUEUED_TTL_MS)
+      return
+    }
+    if (holdForEdit) {
+      this.discardHeldEdit(sessionId, itemId)
+      const held: HeldUnqueuedPrompt = {
+        item,
+        index,
+        beforeId: queue[index + 1]?.id ?? null,
+        afterId: queue[index - 1]?.id ?? null,
+        ...(queuedBy !== undefined ? { queuedBy } : {}),
+        ...(queuedLanguage !== undefined ? { queuedLanguage } : {}),
+        ...(meta !== undefined ? { kettuMeta: meta } : {}),
+        releaseAttachments: false,
+        expiresAt: this.now() + HELD_UNQUEUED_TTL_MS,
+        timer: null,
+      }
+      let byItem = this.unqueuedEdits.get(sessionId)
+      if (!byItem) {
+        byItem = new Map()
+        this.unqueuedEdits.set(sessionId, byItem)
+      }
+      byItem.set(itemId, held)
+      this.armHeldEditTimer(sessionId, held, HELD_UNQUEUED_TTL_MS)
       return
     }
     meta?.onDropped?.()
@@ -32290,27 +33550,76 @@ export class SessionManager {
     held.timer = timer
   }
 
+  private armHeldEditTimer(sessionId: string, held: HeldUnqueuedPrompt, delayMs: number): void {
+    if (held.timer) clearTimeout(held.timer)
+    const timer = setTimeout(
+      () => {
+        if (held.timer === timer) held.timer = null
+        this.discardHeldEdit(sessionId, held.item.id)
+      },
+      Math.max(0, delayMs),
+    )
+    timer.unref?.()
+    held.timer = timer
+  }
+
+  private isHeldStillRegistered(
+    sessionId: string,
+    held: HeldUnqueuedPrompt,
+    source: 'undo' | 'edit',
+  ): boolean {
+    if (source === 'undo') return this.unqueuedUndo.get(sessionId) === held
+    return this.unqueuedEdits.get(sessionId)?.get(held.item.id) === held
+  }
+
+  private deleteRegisteredHold(
+    sessionId: string,
+    held: HeldUnqueuedPrompt,
+    source: 'undo' | 'edit',
+  ): void {
+    if (source === 'undo') {
+      if (this.unqueuedUndo.get(sessionId) === held) this.unqueuedUndo.delete(sessionId)
+      return
+    }
+    const byItem = this.unqueuedEdits.get(sessionId)
+    if (!byItem || byItem.get(held.item.id) !== held) return
+    byItem.delete(held.item.id)
+    if (byItem.size === 0) this.unqueuedEdits.delete(sessionId)
+  }
+
   /**
-   * Restores a recently removed queued prompt to its original position. If the active turn already
-   * finished during the undo window, the queue is kept paused so the message is not sent unasked.
+   * Restores a recently removed or edit-held queued prompt to its original position. If the active
+   * turn already finished while held, the queue is kept paused so the message is not sent unasked.
    */
   async restoreUnqueued(sessionId: string, itemId: string): Promise<{ restored: boolean }> {
     this.assertRegistered(sessionId)
     await this.assertSubagentCanPrompt(sessionId)
     this.refuseIfCannotSend(sessionId, { allowRecoverGoneWorktree: true })
-    const held = this.unqueuedUndo.get(sessionId)
-    if (!held || held.item.id !== itemId || held.discarded) return { restored: false }
+    const undoHeld = this.unqueuedUndo.get(sessionId)
+    const editHeld = this.unqueuedEdits.get(sessionId)?.get(itemId)
+    const source: 'undo' | 'edit' | null =
+      undoHeld && undoHeld.item.id === itemId && !undoHeld.discarded
+        ? 'undo'
+        : editHeld && !editHeld.discarded
+          ? 'edit'
+          : null
+    const held = source === 'undo' ? undoHeld! : source === 'edit' ? editHeld! : null
+    if (!held || !source) return { restored: false }
     if (held.restoring) return held.restoring
+    const discard = async (): Promise<void> => {
+      if (source === 'undo') await this.discardHeldUnqueued(sessionId, itemId)
+      else this.discardHeldEdit(sessionId, itemId)
+    }
     if (this.now() >= held.expiresAt) {
-      await this.discardHeldUnqueued(sessionId, itemId)
+      await discard()
       return { restored: false }
     }
     if (held.kettuMeta?.due && !held.kettuMeta.due()) {
-      await this.discardHeldUnqueued(sessionId, itemId)
+      await discard()
       return { restored: false }
     }
     // Pause the expiry timer while revival runs, but keep the hold registered so a transient
-    // revival failure leaves it retryable within its remaining undo window.
+    // revival failure leaves it retryable within its remaining window.
     if (held.timer) {
       clearTimeout(held.timer)
       held.timer = null
@@ -32318,22 +33627,22 @@ export class SessionManager {
     const run = Promise.resolve().then(async (): Promise<{ restored: boolean }> => {
       let consumed = false
       try {
-        if (held.discarded || this.unqueuedUndo.get(sessionId) !== held) {
+        if (held.discarded || !this.isHeldStillRegistered(sessionId, held, source)) {
           return { restored: false }
         }
         const live = await this.revive(sessionId)
-        if (held.discarded || this.unqueuedUndo.get(sessionId) !== held) {
+        if (held.discarded || !this.isHeldStillRegistered(sessionId, held, source)) {
           return { restored: false }
         }
         if (held.kettuMeta?.due && !held.kettuMeta.due()) {
           consumed = true
-          await this.discardHeldUnqueued(sessionId, itemId)
+          await discard()
           return { restored: false }
         }
         const { status, queue, queuePaused } = live.thread.session
         if (queue.some((item) => item.id === held.item.id)) {
           consumed = true
-          this.unqueuedUndo.delete(sessionId)
+          this.deleteRegisteredHold(sessionId, held, source)
           return { restored: true }
         }
         if (!canSend(status) && status !== 'running' && status !== 'awaiting_permission') {
@@ -32353,18 +33662,19 @@ export class SessionManager {
           ...(pause ? { queuePaused: true } : {}),
         })
         consumed = true
-        this.unqueuedUndo.delete(sessionId)
+        this.deleteRegisteredHold(sessionId, held, source)
         this.persist(live)
         this.touch(live.id)
         return { restored: true }
       } finally {
         if (held.restoring === run) held.restoring = undefined
-        if (!consumed && !held.discarded && this.unqueuedUndo.get(sessionId) === held) {
+        if (!consumed && !held.discarded && this.isHeldStillRegistered(sessionId, held, source)) {
           const remaining = held.expiresAt - this.now()
           if (remaining > 0) {
-            this.armHeldUnqueuedTimer(sessionId, held, remaining)
+            if (source === 'undo') this.armHeldUnqueuedTimer(sessionId, held, remaining)
+            else this.armHeldEditTimer(sessionId, held, remaining)
           } else {
-            void this.discardHeldUnqueued(sessionId, held.item.id)
+            void discard()
           }
         }
       }
@@ -32373,9 +33683,10 @@ export class SessionManager {
     return run
   }
 
-  /** Finalizes a held queued removal once its undo window closes or another action supersedes it. */
+  /** Finalizes a held queued removal or edit once its window closes or draft write completes. */
   async discardUnqueued(sessionId: string, itemId: string): Promise<void> {
     await this.discardHeldUnqueued(sessionId, itemId)
+    this.discardHeldEdit(sessionId, itemId)
   }
 
   private async discardHeldUnqueued(sessionId: string, onlyItemId?: string): Promise<void> {
@@ -32390,7 +33701,34 @@ export class SessionManager {
     this.unqueuedUndo.delete(sessionId)
     const ids = promptAttachmentIds(held.item)
     held.kettuMeta?.onDropped?.()
-    if (ids.length > 0) await this.deps.attachments?.release(ids)
+    if (held.releaseAttachments && ids.length > 0) await this.deps.attachments?.release(ids)
+  }
+
+  private discardHeldEdit(sessionId: string, onlyItemId?: string): void {
+    const byItem = this.unqueuedEdits.get(sessionId)
+    if (!byItem) return
+    if (onlyItemId !== undefined) {
+      const held = byItem.get(onlyItemId)
+      if (!held) return
+      if (held.timer) {
+        clearTimeout(held.timer)
+        held.timer = null
+      }
+      held.discarded = true
+      byItem.delete(onlyItemId)
+      if (byItem.size === 0) this.unqueuedEdits.delete(sessionId)
+      held.kettuMeta?.onDropped?.()
+      return
+    }
+    this.unqueuedEdits.delete(sessionId)
+    for (const held of byItem.values()) {
+      if (held.timer) {
+        clearTimeout(held.timer)
+        held.timer = null
+      }
+      held.discarded = true
+      held.kettuMeta?.onDropped?.()
+    }
   }
 
   /**
@@ -32435,6 +33773,18 @@ export class SessionManager {
     if (!live.turn || live.turn.ended || !live.connection) {
       throw new HostError('busy', t('session.noTurn'))
     }
+    if (
+      live.turn.promptDispatched === false ||
+      live.turn.autoCompact !== undefined ||
+      this.hasActiveCompaction(live) ||
+      this.hasUnsteerableBlockingWait(live)
+    ) {
+      const { queue } = live.thread.session
+      this.update(live, { queue: [item, ...queue.filter((i) => i.id !== itemId)] })
+      this.persist(live)
+      if (canSend(live.thread.session.status)) this.drainQueue(live)
+      return 'promptRequired'
+    }
 
     const attempt: Live['steeringInFlight'] extends Map<string, infer V> ? V : never = {
       item,
@@ -32473,6 +33823,21 @@ export class SessionManager {
         }
         if (!live.turn || live.turn.ended || !live.connection) {
           throw new HostError('busy', t('session.noTurn'))
+        }
+        if (
+          live.turn.promptDispatched === false ||
+          live.turn.autoCompact !== undefined ||
+          this.hasActiveCompaction(live) ||
+          this.hasUnsteerableBlockingWait(live)
+        ) {
+          if (attempts.get(itemId) === attempt) attempts.delete(itemId)
+          if (!attempt.cancelled) {
+            const { queue } = live.thread.session
+            this.update(live, { queue: [item, ...queue.filter((i) => i.id !== itemId)] })
+            this.persist(live)
+            if (canSend(live.thread.session.status)) this.drainQueue(live)
+          }
+          return 'promptRequired'
         }
         // Commit point: once sending begins, concurrent unqueue rejects with noQueued.
         attempt.phase = 'sending'
@@ -32535,7 +33900,9 @@ export class SessionManager {
         if (live.turn && !live.turn.ended) live.turn.markReadOnEnd = false
         if (isUserMessage) delete live.record.cancelledLimit
         if (fromWaiting && live.turn && !live.turn.ended) {
+          this.recordTurnReportEntry(live, live.turn, live.turn.entryId)
           live.turn.entryId = steered.id
+          this.recordTurnReportEntry(live, live.turn, steered.id)
           live.turn.content = resolved.shown
           live.turn.written = resolved.written
           live.turn.segmentStartedAt = now
@@ -32545,16 +33912,24 @@ export class SessionManager {
           live.turn.hadOutput = false
           live.userTurn = !item.approval && !item.kettu && !item.from
           live.channelTurn = item.channel !== undefined
-          if (live.userTurn) this.deps.onUserPrompt?.(live.id)
+          if (live.userTurn) {
+            if (live.record.origin === 'routine' && live.routineTurnEnded) {
+              live.routineUserTakenOver = true
+            }
+            this.deps.onUserPrompt?.(live.id)
+          }
           if (this.isBotWakeupTurn(live, live.turn)) {
             this.armSilentStall(live, live.turn, undefined, { resetRetries: true })
           } else {
             this.disarmSilentStall(live.turn)
           }
-        } else if (!item.approval && !item.kettu && !item.from && live.turn && !live.turn.ended) {
-          if (item.channel !== undefined) live.channelTurn = true
-          // Disarm silent-stall detection when a user steers into an active turn.
-          this.disarmSilentStall(live.turn)
+        } else if (live.turn && !live.turn.ended) {
+          this.recordTurnReportEntry(live, live.turn, steered.id)
+          if (!item.approval && !item.kettu && !item.from) {
+            if (item.channel !== undefined) live.channelTurn = true
+            // Disarm silent-stall detection when a user steers into an active turn.
+            this.disarmSilentStall(live.turn)
+          }
         }
         const rest = queue.filter((i) => i.id !== itemId)
         this.stopSuggesting(live.id)
@@ -32903,6 +34278,7 @@ export class SessionManager {
       },
     }
     live.turn = turn
+    this.recordTurnReportEntry(live, turn, entryId)
     live.agyAutoCompact.eligibleTurn = null
     if (live.proactiveCompact) this.cancelProactiveCompact(live)
     live.planProgressDirty = true
@@ -32910,6 +34286,9 @@ export class SessionManager {
     this.stopSuggesting(live.id)
     live.sender =
       portId === null ? null : { portId, device: this.deps.portDevice?.(portId) ?? null }
+    if (live.sender !== null) {
+      live.lastBrowserSender = live.sender
+    }
     live.scope = newTurnScope()
     live.interruptibleWaits.clear()
     live.failure = null
@@ -32926,7 +34305,8 @@ export class SessionManager {
       byAgent &&
       !live.record.cancelledLimit &&
       previousTurn?.reason === 'limit' &&
-      previousTurn.continuesAt === null
+      previousTurn.continuesAt === null &&
+      !previousTurn.continuePaused
     ) {
       // 兼容旧版持久化数据：升级前点过「不自动继续」仅保留了 continuesAt: null，后台唤醒清空 lastTurn 前补记窗口签名。
       const legacyCancelled = limitWindowOf(previousTurn)
@@ -33857,7 +35237,7 @@ export class SessionManager {
       // underlying session, so never pass their messageId to native session/fork.
       const beforeBoundary = cut !== null && atIndex >= 0 && atIndex < boundary
       if (cut && (writer !== source.record.agentId || (beforeBoundary && !isAgy))) {
-        return await this.forkToEarlier(source, cut.entries, writer, assertSourceStable)
+        return await this.forkToEarlier(source, cut.entries, writer, worktree, assertSourceStable)
       }
       if (cut && beforeBoundary && isAgy) {
         const runtime = await this.deps.agents.ensureReady(source.record.agentId)
@@ -34433,114 +35813,136 @@ export class SessionManager {
     source: Live,
     entries: ThreadEntry[],
     agentId: AgentId,
+    worktree: 'new' | 'same',
     assertSourceStable?: () => void,
   ): Promise<SessionSummary> {
     this.deps.agents.assertEnabled(agentId)
-    const kept = entries.filter((entry) => entry.kind !== 'subagent')
-    const blobs = (
-      await Promise.all(
-        [...storedBlobs(kept)].map((hash) => this.storedBlob(source.id, hash).catch(() => null)),
-      )
-    ).filter((blob) => blob !== null)
-    assertSourceStable?.()
-    const now = this.now()
-    const sourceTitle = source.record.customTitle ?? source.thread.session.title
-    const title =
-      sourceTitle === null
-        ? null
-        : forkTitle(forkBase(sourceTitle), this.titlesIn(source.record.projectPath))
-    const ids = new Set(kept.map((entry) => entry.id))
-    const record: SessionRecord = {
+    const sourceRecordSnapshot: SessionRecord = {
       ...source.record,
-      origin: 'user',
-      parentId: null,
-      id: randomUUID(),
-      agentId,
-      acpSessionId: '',
-      title,
-      createdAt: now,
-      updatedAt: now,
-      lastViewedAt: now,
-      branch: null,
+      ...(source.record.folders ? { folders: [...source.record.folders] } : {}),
+      ...(source.record.worktree ? { worktree: cloneWorktreeRecord(source.record.worktree) } : {}),
     }
-    for (const key of [
-      'bot',
-      'botDelivery',
-      'startedBy',
-      'remoteStartedBy',
-      'queue',
-      'rewound',
-      'noRewind',
-      'noForkRewind',
-      'carried',
-      'pinnedAt',
-      'pinScope',
-      'archivedAt',
-      'leftSubSessions',
-      'routine',
-      'task',
-      'stepAllowedPaths',
-      'configDir',
-      'cache',
-      'model',
-      'config',
-      'suggestRoute',
-      'interrupted',
-      'sessionAlwaysAllow',
-      'waitingDecisions',
-      'memorySentAt',
-      'memorySentTo',
-      'systemPromptSentTo',
-      'promptPrefixRef',
-      'promptPrefixSnapshot',
-    ] as const) {
-      delete record[key]
-    }
-    if (title === null) delete record.customTitle
-    else record.customTitle = title
-    // The takeovers it keeps, none of whose sessions it resumes: they belong to the source.
-    const earlier = (source.record.earlier ?? [])
-      .filter((item) => ids.has(item.endedAt))
-      .map((item) => ({ ...item, acpSessionId: '' }))
-    if (earlier.length > 0) record.earlier = earlier
-    else delete record.earlier
-    const live = this.makeLive(record, false, 'starting')
-    live.unread = false
-    live.used = true
-    live.blobs = new Map(blobs.map((blob) => [blob.hash, blob]))
-    for (const entry of kept) live.counter = Math.max(live.counter, idNumber(entry.id))
-    const isolated = isolateCopiedEntries(kept, () => this.nextId(live))
-    const entryId = this.nextId(live)
-    record.carry = { entryId, fromTurn: 1 }
-    this.emit(
-      live,
-      isolated.map((entry): Patch => ({ op: 'entry.add', entry })),
+    const sourceTitleSnapshot = source.record.customTitle ?? source.thread.session.title
+    const kept = entries.filter((entry) => entry.kind !== 'subagent')
+    const reading = Promise.all(
+      [...storedBlobs(kept)].map((hash) => this.storedBlob(source.id, hash).catch(() => null)),
     )
-    this.emit(live, [
-      {
-        op: 'entry.add',
-        entry: {
-          kind: 'takeover',
-          id: entryId,
-          agentId,
-          turns: 0,
-          omitted: 0,
-          carried: '',
-          after: agentEntryBefore(live.thread),
+    const forkId = randomUUID()
+    const own = await this.forkWorktree(sourceRecordSnapshot, worktree)
+    try {
+      const blobs = (await reading).filter((blob) => blob !== null)
+      assertSourceStable?.()
+      const now = this.now()
+      const title =
+        sourceTitleSnapshot === null
+          ? null
+          : forkTitle(
+              forkBase(sourceTitleSnapshot),
+              this.titlesIn(sourceRecordSnapshot.projectPath),
+            )
+      const ids = new Set(kept.map((entry) => entry.id))
+      const record: SessionRecord = {
+        ...sourceRecordSnapshot,
+        ...(sourceRecordSnapshot.folders ? { folders: [...sourceRecordSnapshot.folders] } : {}),
+        origin: 'user',
+        parentId: null,
+        id: forkId,
+        agentId,
+        acpSessionId: '',
+        title,
+        createdAt: now,
+        updatedAt: now,
+        lastViewedAt: now,
+        branch: null,
+        ...(own ? { worktree: own } : {}),
+      }
+      if (own) delete record.folders
+      for (const key of [
+        'bot',
+        'botDelivery',
+        'startedBy',
+        'remoteStartedBy',
+        'queue',
+        'rewound',
+        'noRewind',
+        'noForkRewind',
+        'carried',
+        'branchLeafId',
+        'pinnedAt',
+        'pinScope',
+        'archivedAt',
+        'leftSubSessions',
+        'routine',
+        'task',
+        'stepAllowedPaths',
+        'configDir',
+        'cache',
+        'model',
+        'config',
+        'suggestRoute',
+        'interrupted',
+        'sessionAlwaysAllow',
+        'waitingDecisions',
+        'memorySentAt',
+        'memorySentTo',
+        'systemPromptSentTo',
+        'promptPrefixRef',
+        'promptPrefixSnapshot',
+      ] as const) {
+        delete record[key]
+      }
+      if (title === null) delete record.customTitle
+      else record.customTitle = title
+      // The takeovers it keeps, none of whose sessions it resumes: they belong to the source.
+      const earlier = (sourceRecordSnapshot.earlier ?? [])
+        .filter((item) => ids.has(item.endedAt))
+        .map((item) => ({ ...item, acpSessionId: '' }))
+      if (earlier.length > 0) record.earlier = earlier
+      else delete record.earlier
+      const live = this.makeLive(record, false, 'starting')
+      live.unread = false
+      live.used = true
+      live.blobs = new Map(blobs.map((blob) => [blob.hash, blob]))
+      for (const entry of kept) live.counter = Math.max(live.counter, idNumber(entry.id))
+      const isolated = isolateCopiedEntries(kept, () => this.nextId(live))
+      const entryId = this.nextId(live)
+      record.carry = { entryId, fromTurn: 1 }
+      this.emit(
+        live,
+        isolated.map((entry): Patch => ({ op: 'entry.add', entry })),
+      )
+      this.emit(live, [
+        {
+          op: 'entry.add',
+          entry: {
+            kind: 'takeover',
+            id: entryId,
+            agentId,
+            turns: 0,
+            omitted: 0,
+            carried: '',
+            after: agentEntryBefore(live.thread),
+          },
         },
-      },
-    ])
-    this.update(live, {
-      agentId,
-      acpSessionId: '',
-      config: this.deps.options?.get(agentId)?.config ?? [],
-      usage: null,
-      status: 'closed',
-    })
-    this.save(live)
-    this.persist(live)
-    this.touch(live.id)
-    return this.summary(live.id)
+      ])
+      this.update(live, {
+        agentId,
+        acpSessionId: '',
+        config: this.deps.options?.get(agentId)?.config ?? [],
+        usage: null,
+        status: 'closed',
+      })
+      this.save(live)
+      this.persist(live)
+      this.touch(live.id)
+      if (own) this.prepareWorktree(record.projectPath, own)
+      return this.summary(live.id)
+    } catch (error) {
+      if (own && !this.records.has(forkId)) {
+        void this.discardWorktree(sourceRecordSnapshot.projectPath, own)
+      }
+      throw error
+    }
   }
 
   /**
@@ -34979,6 +36381,48 @@ export class SessionManager {
           if (cancelledBeforePrompt()) return
         }
         if (
+          attempt === 0 &&
+          harnessOf(live.record.agentId) === 'codex' &&
+          live.record.origin !== 'subagent' &&
+          live.record.acpSessionId !== '' &&
+          live.record.codexStuckCompactionModel !== undefined
+        ) {
+          const activeModel = this.activeCodexModelOf(live)
+          if (activeModel !== null && activeModel !== live.record.codexStuckCompactionModel) {
+            this.deps.diagnostics.log(
+              'info',
+              `Session ${live.id}: renewing Codex thread to switch from stuck compaction model ${live.record.codexStuckCompactionModel} to ${activeModel}`,
+            )
+            if (live.connection) {
+              await this.letGo(live)
+              if (cancelledBeforePrompt()) return
+            }
+            const hasTurns =
+              live.partial ||
+              live.thread.order.some(
+                (id) => id !== turn.entryId && live.thread.byId[id]?.kind === 'user',
+              )
+            live.record.acpSessionId = ''
+            delete live.record.codexStuckCompactionModel
+            delete live.record.cache
+            live.codexLastCompletedModel = null
+            live.lastCacheSample = null
+            live.compactedSinceBaseline = false
+            this.clearPromptPrefix(live.record)
+            if (hasTurns) {
+              live.record.carry = live.record.carry
+                ? { ...live.record.carry, fromTurn: 1 }
+                : { entryId: RECOVERED_CARRY_ID, fromTurn: 1 }
+            }
+            this.update(live, {
+              acpSessionId: '',
+              usage: null,
+              turnStartUsed: null,
+            })
+            this.save(live)
+          }
+        }
+        if (
           live.releaseAfterIdle !== null &&
           live.connection !== null &&
           !live.background &&
@@ -35137,6 +36581,9 @@ export class SessionManager {
           return
         }
         turn.promptDispatched = true
+        if (harnessOf(live.record.agentId) === 'codex') {
+          turn.codexModel = this.activeCodexModelOf(live)
+        }
         turn.lastActivityAt = this.now()
         this.armModelWait(live, turn)
         if (live.record.origin === 'bot_work') {
@@ -35144,8 +36591,18 @@ export class SessionManager {
         }
         const entryId = turn.entryId
         const sent = (ref: string): void => {
-          if (!entryId || live.thread.byId[entryId]?.kind !== 'user') return
-          this.emit(live, [{ op: 'entry.update', id: entryId, changes: { agentRef: ref } }])
+          if (entryId && live.thread.byId[entryId]?.kind === 'user') {
+            this.emit(live, [{ op: 'entry.update', id: entryId, changes: { agentRef: ref } }])
+          }
+          if (
+            live.turn === turn &&
+            !turn.ended &&
+            live.pendingInterSession.length > 0 &&
+            this.canSteerInterSession(live) &&
+            !this.shouldPrioritizeUserQueueOverInterSession(live)
+          ) {
+            this.scheduleInterSessionDelivery(live, true)
+          }
         }
         let triggerStall: (() => void) | null = null
         const stalledPromise =
@@ -35193,6 +36650,15 @@ export class SessionManager {
           .finally(() => {
             if (live.unansweredCancel === turn) live.unansweredCancel = null
           })
+        if (
+          live.turn === turn &&
+          !turn.ended &&
+          live.pendingInterSession.length > 0 &&
+          this.canSteerInterSession(live) &&
+          !this.shouldPrioritizeUserQueueOverInterSession(live)
+        ) {
+          this.scheduleInterSessionDelivery(live)
+        }
         this.refreshContext(live)
         if (!attachmentsCommitted) {
           attachmentsCommitted = true
@@ -35379,10 +36845,11 @@ export class SessionManager {
           attempt++
           continue
         }
-        const mappedForRetry = normalizeAgyTransientAuthError(
+        const mappedForRetry = normalizeTransientAuthError(
           live.record.agentId,
           error,
           agentError(error),
+          this.deps.agents.isProxyUnreachable?.(live.record.agentId) === true,
         )
         const retryClass = classifyTurnError({
           message: mappedForRetry.message,
@@ -35552,6 +37019,31 @@ export class SessionManager {
     return Math.max(0, this.waitingCountOf(live) - nonBlocking)
   }
 
+  /**
+   * Number of blocking waits that `steerItemWithOutcome` settles upon steering: blocking
+   * user-question cards (`skipQuestions`), decision cards (`settleWaitingDecisionsForPrompt`),
+   * and blocking GenUI cards (`settleBlockingGenUi`).
+   */
+  private steerDismissibleBlockingCount(live: Live): number {
+    let count = 0
+    for (const pending of live.permissions.values()) {
+      if (pending.questions && !pending.nonBlocking) count += 1
+    }
+    for (const [requestId, entryId] of live.origins) {
+      if (live.lateCards.has(entryId)) continue
+      if (requestId.startsWith('decision:') || requestId.startsWith('genui:')) count += 1
+    }
+    return count
+  }
+
+  /**
+   * Whether the running turn is blocked on a wait (e.g. tool approval, plan approval,
+   * elicitation, or non-decision/GenUI host card) that steering cannot dismiss and would stall behind.
+   */
+  private hasUnsteerableBlockingWait(live: Live): boolean {
+    return this.blockingWaitingCount(live) > this.steerDismissibleBlockingCount(live)
+  }
+
   /** Whether follow-up messages can be steered straight into an open prompt waiting on background work. */
   private canAutoSteer(live: Live): boolean {
     return (
@@ -35567,6 +37059,7 @@ export class SessionManager {
       live.thread.session.status === 'running' &&
       live.turn !== null &&
       !live.turn.ended &&
+      live.turn.promptDispatched === true &&
       !live.turn.autoCompact &&
       !this.hasActiveCompaction(live) &&
       live.connection !== null &&
@@ -36422,11 +37915,42 @@ export class SessionManager {
     }
   }
 
+  /** Resolves the active Codex model selected on `live` (provider model wins over config/record). */
+  private activeCodexModelOf(live: Live): string | null {
+    const fromProvider = live.record.provider?.model?.trim()
+    if (fromProvider) return fromProvider
+    const fromConfig = modelOf(live.thread.session.config)?.trim()
+    if (fromConfig) return fromConfig
+    const fromRecord = live.record.model?.trim()
+    return fromRecord || null
+  }
+
+  /** Scans only the current turn's compaction entries to tell incomplete from completed compaction. */
+  private currentTurnCompactionState(
+    live: Live,
+    turn: Turn,
+  ): { incomplete: boolean; completed: boolean } {
+    let incomplete = false
+    let completed = false
+    for (let i = live.thread.order.length - 1; i >= 0; i--) {
+      const id = live.thread.order[i]!
+      if (turn.entryId !== null && id === turn.entryId) break
+      const entry = live.thread.byId[id]
+      if (!entry) continue
+      if (turn.entryId === null && (entry.kind === 'turn_end' || entry.kind === 'user')) break
+      if (entry.kind === 'compaction') {
+        if (entry.status === 'completed') completed = true
+        else incomplete = true
+      }
+    }
+    return { incomplete, completed }
+  }
+
   /**
    * Ends streaming on the turn's messages, closes open thoughts and stops unfinished tools, but for
    * the calls of commands that run on past the turn.
    */
-  private closeOpenEntries(live: Live): void {
+  private closeOpenEntries(live: Live, stopReason: StopReason | null = null): void {
     const now = this.now()
     const patches: Patch[] = []
     const runningOn = callsRunningOn(live.thread.session)
@@ -36439,6 +37963,16 @@ export class SessionManager {
         if (!runningOn.has(id)) {
           patches.push({ op: 'entry.update', id, changes: { status: 'cancelled' } })
         }
+      } else if (
+        entry?.kind === 'compaction' &&
+        entry.status === 'in_progress' &&
+        (stopReason === 'cancelled' || stopReason === null)
+      ) {
+        patches.push({
+          op: 'entry.update',
+          id,
+          changes: { status: stopReason === 'cancelled' ? 'cancelled' : 'failed' },
+        })
       } else if ((entry?.kind === 'agent' || entry?.kind === 'thought') && entry.streaming) {
         const startedAt = live.scope.thoughts.get(id)
         patches.push({
@@ -36463,6 +37997,7 @@ export class SessionManager {
     stopReason: StopReason | null,
     usage: TurnUsage | null = null,
     failure: SessionEndedFailure | null = null,
+    compactionError = false,
   ): string | null {
     const first = !turn.ended
     turn.ended = true
@@ -36495,7 +38030,23 @@ export class SessionManager {
       const workedMs = Math.max(0, endedAt - turn.startedAt)
       live.record.lastTurn = { reason: stopReason, endedAt, workedMs }
     }
-    this.closeOpenEntries(live)
+    if (harnessOf(live.record.agentId) === 'codex' && live.record.origin !== 'subagent') {
+      const compactionState = this.currentTurnCompactionState(live, turn)
+      const turnModel = turn.codexModel ?? this.activeCodexModelOf(live)
+      const failedOrInterruptedCompaction =
+        stopReason !== 'end_turn' &&
+        (compactionState.incomplete ||
+          (isCompactCommand(turn.content) && !compactionState.completed) ||
+          compactionError)
+      if (stopReason === 'end_turn' && !compactionState.incomplete) {
+        if (turnModel) live.codexLastCompletedModel = turnModel
+        delete live.record.codexStuckCompactionModel
+      } else if (failedOrInterruptedCompaction) {
+        const stuckModel = live.codexLastCompletedModel ?? turnModel
+        if (stuckModel) live.record.codexStuckCompactionModel = stuckModel
+      }
+    }
+    this.closeOpenEntries(live, stopReason)
     live.interruptibleWaits.clear()
     if (live.thread.session.waitingBackground || live.thread.session.modelWait) {
       this.update(live, {
@@ -37511,7 +39062,8 @@ export class SessionManager {
 
   /**
    * Plans to carry the session on when the window that stopped its last turn resets, unless the
-   * user turned that off, the window gives no reset, or the session is a subagent's.
+   * user turned that off, the window gives no reset, the session is a subagent's, or the planned
+   * wake-up is already guaranteed to trigger a cold-cache pause.
    */
   private planContinue(record: SessionRecord): void {
     const turn = record.lastTurn
@@ -37525,6 +39077,7 @@ export class SessionManager {
         // 同一限额窗口已被用户主动取消自动继续：保持 continuesAt: null，不重新排期。
         if (record.origin !== 'subagent' && !this.isArchived(record)) {
           turn.continuesAt = null
+          delete turn.continuePaused
         }
         this.clearContinueTimer(record.id)
         this.continueRetries.delete(record.id)
@@ -37540,12 +39093,30 @@ export class SessionManager {
     ) {
       if (record.origin === 'bot_work') {
         turn.continuesAt = null
+        delete turn.continuePaused
         this.clearContinueTimer(record.id)
         this.continueRetries.delete(record.id)
       }
       return
     }
     if (!this.deps.settings().continueAfterLimit) return
+    const live = this.live.get(record.id)
+    const plannedWakeAt = Math.max(turn.limit.resetsAt + CONTINUE_AFTER_RESET_MS, this.now())
+    const coldCacheTokens = this.coldCachePauseTokens(
+      record,
+      turn.endedAt,
+      live?.thread.session.usage,
+      plannedWakeAt,
+      live?.thread.session.context?.breakdown?.used,
+    )
+    if (coldCacheTokens !== null) {
+      turn.continuesAt = null
+      turn.continuePaused = { reason: 'cold_cache', contextTokens: coldCacheTokens }
+      this.clearContinueTimer(record.id)
+      this.continueRetries.delete(record.id)
+      return
+    }
+    delete turn.continuePaused
     turn.continuesAt = turn.limit.resetsAt
     this.continueRetries.delete(record.id)
     this.scheduleContinue(record.id, turn.limit.resetsAt + CONTINUE_AFTER_RESET_MS)
@@ -37592,26 +39163,38 @@ export class SessionManager {
   }
 
   /**
-   * Returns true when a waiting session has both an expired prompt cache (idle at least
-   * `CONTINUE_COLD_CACHE_IDLE_MS` and past any known cache TTL) and a heavy context
-   * (`>= CONTINUE_COLD_CACHE_MIN_CONTEXT_TOKENS`), so automatic resume pauses instead of
-   * burning fresh quota on a cold-cache rewrite.
+   * Returns the session's context token count when automatic continuation at `at` would hit an
+   * expired prompt cache (idle at least `CONTINUE_COLD_CACHE_IDLE_MS` and past any known cache TTL)
+   * on a heavy context (`>= CONTINUE_COLD_CACHE_MIN_CONTEXT_TOKENS`), or `null` when automatic
+   * continuation can proceed without a cold-cache rewrite.
    */
-  private shouldPauseContinueForColdCache(
-    live: Live,
+  private coldCachePauseTokens(
+    record: Pick<SessionRecord, 'cache'>,
     lastTurnEndedAt: number,
-    usage: SessionView['usage'] | undefined,
-    now: number,
-  ): boolean {
-    const contextUsed = usage?.used ?? 0
-    if (contextUsed < CONTINUE_COLD_CACHE_MIN_CONTEXT_TOKENS) return false
-    const idleMs = now - lastTurnEndedAt
-    if (idleMs < CONTINUE_COLD_CACHE_IDLE_MS) return false
-    const cache = usage?.cache ?? live.record.cache ?? null
-    if (cache && typeof cache.ttl === 'number' && cache.ttl > 0) {
-      return now >= cache.lastRequestAt + cache.ttl
+    usage: SessionView['usage'] | null | undefined,
+    at: number,
+    breakdownUsed?: number | null,
+  ): number | null {
+    const usedFromUsage = knownUsed(usage)
+    const contextUsed =
+      usedFromUsage !== null && usedFromUsage > 0
+        ? usedFromUsage
+        : usage?.pending !== true && typeof breakdownUsed === 'number' && breakdownUsed > 0
+          ? breakdownUsed
+          : 0
+    if (contextUsed < CONTINUE_COLD_CACHE_MIN_CONTEXT_TOKENS) return null
+    const idleMs = at - lastTurnEndedAt
+    if (idleMs < CONTINUE_COLD_CACHE_IDLE_MS) return null
+    const cache = usage?.cache ?? record.cache ?? null
+    if (
+      cache &&
+      typeof cache.ttl === 'number' &&
+      cache.ttl > 0 &&
+      at < cache.lastRequestAt + cache.ttl
+    ) {
+      return null
     }
-    return true
+    return Math.round(contextUsed)
   }
 
   private clearContinueTimer(sessionId: string): void {
@@ -37649,10 +39232,14 @@ export class SessionManager {
     if (!this.deps.agents.has(agentId)) return
     const page = await this.readPage(record, (store) => store.page(sessionId, null, null, 'refs'))
     const model = this.modelOptionOf(page?.session.config ?? [], record.model)
-    const held = reachedLimit(this.deps.agents.status(agentId), model, this.now())
+    const agentStatus = this.deps.agents.status(agentId)
+    const held = reachedLimit(agentStatus, model, this.now())
     if (held) {
       if (held.resetsAt !== null && held.resetsAt > this.now()) {
-        this.setContinue(sessionId, held.resetsAt)
+        this.setContinue(sessionId, held.resetsAt, {
+          usage: page?.session.usage ?? null,
+          limit: lastTurnLimit(agentStatus, held),
+        })
         return
       }
       // The reset has passed but the reading has not caught up with it; look again shortly.
@@ -37684,9 +39271,15 @@ export class SessionManager {
       return
     }
     const usage = live.thread.session.usage ?? page?.session.usage ?? null
-    if (this.shouldPauseContinueForColdCache(live, current.endedAt, usage, this.now())) {
-      const contextUsed = usage?.used ?? 0
-      const contextK = `${Math.round(contextUsed / 1_000)}k`
+    const coldCacheTokens = this.coldCachePauseTokens(
+      live.record,
+      current.endedAt,
+      usage,
+      this.now(),
+      live.thread.session.context?.breakdown?.used,
+    )
+    if (coldCacheTokens !== null) {
+      const contextK = `${Math.round(coldCacheTokens / 1_000)}k`
       if (queue.length > 0 && !queuePaused) {
         this.update(live, { queuePaused: true })
       }
@@ -37703,7 +39296,7 @@ export class SessionManager {
           },
         },
       ])
-      this.dropContinue(sessionId)
+      this.dropContinue(sessionId, { reason: 'cold_cache', contextTokens: coldCacheTokens })
       if (!this.inFrontForUnread(live.id, live.sender)) {
         this.markUnread(live.id, true)
       }
@@ -37726,12 +39319,51 @@ export class SessionManager {
     }
   }
 
-  /** Moves a session's continuation to a window that resets later, said to clients. */
-  private setContinue(sessionId: string, resetsAt: number): void {
+  /**
+   * Moves a session's continuation to a window that resets later, or pauses it immediately when
+   * the new reset time is already guaranteed to trigger a cold-cache rewrite.
+   */
+  private setContinue(
+    sessionId: string,
+    resetsAt: number,
+    options: { usage?: SessionView['usage'] | null; limit?: LastTurnLimit } = {},
+  ): void {
     const live = this.live.get(sessionId)
     const record = live?.record ?? this.records.get(sessionId)
     if (!record?.lastTurn || record.lastTurn.reason !== 'limit') return
-    record.lastTurn = { ...record.lastTurn, continuesAt: resetsAt }
+    const nextLimit =
+      options.limit ?? (record.lastTurn.limit ? { ...record.lastTurn.limit, resetsAt } : undefined)
+    const usage = live?.thread.session.usage ?? options.usage ?? null
+    const plannedWakeAt = Math.max(resetsAt + CONTINUE_AFTER_RESET_MS, this.now())
+    const coldCacheTokens = this.coldCachePauseTokens(
+      record,
+      record.lastTurn.endedAt,
+      usage,
+      plannedWakeAt,
+      live?.thread.session.context?.breakdown?.used,
+    )
+    if (coldCacheTokens !== null) {
+      this.clearContinueTimer(sessionId)
+      this.continueRetries.delete(sessionId)
+      record.lastTurn = {
+        ...record.lastTurn,
+        ...(nextLimit ? { limit: nextLimit } : {}),
+        continuesAt: null,
+        continuePaused: { reason: 'cold_cache', contextTokens: coldCacheTokens },
+      }
+      if (live) this.persist(live)
+      else this.saveIndex(sessionId)
+      this.touch(sessionId)
+      this.tellStepLimit(record)
+      return
+    }
+    const nextLastTurn: LastTurn = {
+      ...record.lastTurn,
+      ...(nextLimit ? { limit: nextLimit } : {}),
+      continuesAt: resetsAt,
+    }
+    delete nextLastTurn.continuePaused
+    record.lastTurn = nextLastTurn
     if (live) this.persist(live)
     else this.saveIndex(sessionId)
     this.touch(sessionId)
@@ -37744,13 +39376,19 @@ export class SessionManager {
    * Stops a session's continuation, leaving the last turn's ending as it was: clients show that
    * it will not carry on by itself.
    */
-  private dropContinue(sessionId: string): void {
+  private dropContinue(sessionId: string, continuePaused?: ContinuePausedInfo): void {
     this.clearContinueTimer(sessionId)
     this.continueRetries.delete(sessionId)
     const live = this.live.get(sessionId)
     const record = live?.record ?? this.records.get(sessionId)
-    if (!record?.lastTurn || record.lastTurn.continuesAt == null) return
-    record.lastTurn = { ...record.lastTurn, continuesAt: null }
+    if (!record?.lastTurn || (record.lastTurn.continuesAt == null && !continuePaused)) return
+    const nextLastTurn: LastTurn = {
+      ...record.lastTurn,
+      continuesAt: null,
+    }
+    if (continuePaused) nextLastTurn.continuePaused = continuePaused
+    else delete nextLastTurn.continuePaused
+    record.lastTurn = nextLastTurn
     if (live) this.persist(live)
     else this.saveIndex(sessionId)
     this.touch(sessionId)
@@ -37946,7 +39584,8 @@ export class SessionManager {
     this.update(live, changes)
     this.logCancelCompleted(live, turn, stopReason)
     if (live.thread.session.usage?.cache) this.scheduleCacheRead(live)
-    if (harnessOf(live.record.agentId) === 'pi') void this.noteOutsideTail(live.record)
+    if (this.usesTailBaseline(harnessOf(live.record.agentId)))
+      void this.noteOutsideTail(live.record)
     const git = this.deps.git()
     if (git) {
       git.turnEnded(workDir(live.record), live.id)
@@ -38177,12 +39816,13 @@ export class SessionManager {
       // assistant reply context is available without racing or spawning redundant hidden sessions.
       this.maybeWriteTitle(live, { afterTurn: true })
     }
+    const suggestionDone = this.suggestNext(live, turn, stopReason, { localOnly: true })
     this.checkpoint(live)
     if (harnessOf(live.record.agentId) === 'antigravity') {
       startedProactiveCompact = this.maybeStartProactiveAgyAutoCompact(live)
     }
     if (!startedProactiveCompact) {
-      this.suggestNext(live, turn, stopReason)
+      if (!suggestionDone) this.suggestNext(live, turn, stopReason)
       this.refreshContext(live, 0, true)
     }
   }
@@ -38573,7 +40213,13 @@ export class SessionManager {
     options: { forceContextOverflow?: boolean; compactFailed?: boolean } = {},
   ): void {
     live.agyAutoCompact.eligibleTurn = null
-    const mapped = normalizeAgyTransientAuthError(live.record.agentId, error, agentError(error))
+    this.deps.agents.noteNetworkError?.(live.record.agentId, error)
+    const mapped = normalizeTransientAuthError(
+      live.record.agentId,
+      error,
+      agentError(error),
+      this.deps.agents.isProxyUnreachable?.(live.record.agentId) === true,
+    )
     const closed = mapped.code === 'agent_unavailable'
     const processExited =
       closed ||
@@ -38582,6 +40228,9 @@ export class SessionManager {
     if (closed && turn.cancelRequested) {
       // The user had stopped it before the agent exited, so it ends stopped, as on the exit event,
       // and a prompt Send now chose waits first in the paused queue.
+      if (live.connection && !live.connection.isClosed && live.record.acpSessionId !== '') {
+        live.connection.unregister(live.record.acpSessionId, live.target)
+      }
       live.connection = null
       live.connectionAgentId = null
       this.releaseLiveBridgeLease(live)
@@ -38737,17 +40386,25 @@ export class SessionManager {
             live.thread.session.heldOutside === true,
           )
         : null
+    const compactionError =
+      harnessOf(live.record.agentId) === 'codex' &&
+      /\b(?:remote compact|context compaction|pre-sampling compact|compaction)\b/i.test(
+        rawError ? `${failureText}\n${rawError}` : failureText,
+      )
     if (autoBackup && autoSwitchReason !== null) {
       if (authRequired) {
         this.deps.agents.authRequired(live.record.agentId, { credentialExpired: true })
       }
       const canReplayDirect = !turn.byAgent && turn.entryId !== null && hadNoAgentOutput
       if (canReplayDirect) turn.attachments = []
-      this.finishTurn(live, turn, null, null, classifiedFailure)
+      this.finishTurn(live, turn, null, null, classifiedFailure, compactionError)
       if (processExited) this.convergeSubagentsOnProcessExit(live)
       live.record.lastTurn = nextLastTurn
       if (!allowLimit) this.nonLimitFailedTurns.add(live.id)
       if (closed) {
+        if (live.connection && !live.connection.isClosed && live.record.acpSessionId !== '') {
+          live.connection.unregister(live.record.acpSessionId, live.target)
+        }
         live.connection = null
         live.connectionAgentId = null
         this.releaseLiveBridgeLease(live)
@@ -38780,7 +40437,7 @@ export class SessionManager {
       !turn.cancelRequested &&
       hadNoAgentOutput
     if (givenBack) turn.attachments = []
-    this.finishTurn(live, turn, null, null, classifiedFailure)
+    this.finishTurn(live, turn, null, null, classifiedFailure, compactionError)
     if (
       harnessOf(live.record.agentId) === 'antigravity' &&
       (autoCompact || isCompactCommand(turn.content))
@@ -38981,6 +40638,9 @@ export class SessionManager {
       })
     } else if (closed) {
       // The agent's exit, which follows, closes the session; a send before it attaches anew.
+      if (live.connection && !live.connection.isClosed && live.record.acpSessionId !== '') {
+        live.connection.unregister(live.record.acpSessionId, live.target)
+      }
       live.connection = null
       live.connectionAgentId = null
       this.releaseLiveBridgeLease(live)
@@ -39021,6 +40681,9 @@ export class SessionManager {
       this.applyPendingSwitchAfterTurn(live)
     }
     this.persist(live)
+    if (turn.promptDispatched && this.usesTailBaseline(harnessOf(live.record.agentId))) {
+      void this.noteOutsideTail(live.record)
+    }
     this.touch(live.id)
     if (live.record.origin !== 'subagent' && harnessOf(live.record.agentId) === 'antigravity') {
       this.syncAntigravitySubagentUsage(live)
@@ -39160,10 +40823,12 @@ export class SessionManager {
       })
       return
     }
-    const mappedConnect = normalizeAgyTransientAuthError(
+    this.deps.agents.noteNetworkError?.(live.record.agentId, error)
+    const mappedConnect = normalizeTransientAuthError(
       live.record.agentId,
       error,
       agentError(error),
+      this.deps.agents.isProxyUnreachable?.(live.record.agentId) === true,
     )
     const rawConnectError = error instanceof Error ? error.message : undefined
     const connectErrorClass = classifyTurnError({
@@ -39420,7 +41085,10 @@ export class SessionManager {
       // Put back restores the ending, not a continuation planned before the edit.
       const lastTurn = prior ? prior.lastTurn : live.record.lastTurn
       const stowed = lastTurn ? { ...lastTurn } : undefined
-      if (stowed) delete stowed.continuesAt
+      if (stowed) {
+        delete stowed.continuesAt
+        delete stowed.continuePaused
+      }
       const currentUsage = live.thread.session.usage
       live.record.rewound = {
         entryId: afterPrior ? prior.entryId : entryId,
@@ -39969,6 +41637,11 @@ export class SessionManager {
     live.contextOverflowNoticeShown = false
     live.agyAutoCompact = createAgyAutoCompactState()
     this.update(live, { rewound: null, cacheDrop: null })
+    if (record.acpSessionId === '') {
+      delete record.outsideTail
+    } else if (this.usesTailBaseline(harnessOf(record.agentId))) {
+      await this.noteOutsideTail(record)
+    }
     this.save(live)
     // A session cut to nothing gets its new one as the turn attaches, which writes it whole.
     if (record.acpSessionId) this.checkpoint(live)
@@ -40295,8 +41968,37 @@ export class SessionManager {
       await this.abortProactiveCompact(live)
     }
     const turn = live.turn
-    if (!turn || turn.ended || turn.cancelRequested) {
+    if (!turn || turn.ended) {
       if (live.startSignal?.aborted && live.heldFirst) live.heldFirst = null
+      // Settle out-of-turn blocking requests (such as Codex/Antigravity plan approval cards asked
+      // after the planning turn finished) so Stop returns the session cleanly to ready.
+      const hadBlockingWait =
+        this.blockingWaitingCount(live) > 0 || live.thread.session.status === 'awaiting_permission'
+      if (hadBlockingWait) {
+        this.clearPermissions(live, 'cancelled', true)
+      }
+      if (live.agentTurn && live.connection && live.record.acpSessionId) {
+        await live.connection.cancel(live.record.acpSessionId).catch((error: unknown) => {
+          throw agentError(error)
+        })
+        this.touch(live.id)
+        return
+      }
+      if (hadBlockingWait) {
+        this.persist(live)
+        this.touch(live.id)
+      }
+      return
+    }
+    if (turn.cancelRequested) {
+      if (live.startSignal?.aborted && live.heldFirst) live.heldFirst = null
+      if (this.blockingWaitingCount(live) > 0) {
+        this.clearPermissions(live, 'cancelled', true)
+        if (live.thread.session.status === 'awaiting_permission') {
+          this.update(live, { status: 'running' })
+        }
+        this.touch(live.id)
+      }
       return
     }
     turn.cancelRequested = true
@@ -40325,6 +42027,11 @@ export class SessionManager {
         live.attachAbort = null
         live.attaching = null
         if (abort && !abort.signal.aborted) abort.abort(new Error('Cancelled'))
+      }
+      if (!live.connection) {
+        void this.deps.agents
+          .probeUnresponsive?.(live.record.agentId, `cancel before attach for ${live.id}`)
+          ?.catch(() => {})
       }
       this.endTurn(live, turn, 'cancelled', null)
       return
@@ -40362,6 +42069,9 @@ export class SessionManager {
         // The agent may still report the stopped prompt's usage long after the turn is over.
         live.unansweredCancel = turn
       }
+      void this.deps.agents
+        .probeUnresponsive?.(live.record.agentId, `cancel timed out for ${live.id}`)
+        ?.catch(() => {})
       this.endTurn(live, turn, 'cancelled', null)
     }, this.timings.cancelFallbackMs)
     const cancelling = live.connection.cancel(live.record.acpSessionId).then(() => {
@@ -40627,22 +42337,24 @@ export class SessionManager {
   /**
    * Gives the next-message suggestion once a turn ended normally, for an agent without prompt
    * suggestions of its own: the one its tool or hidden marker kept, or one asked of a fork.
+   * When `localOnly` is set, only publishes already-captured local suggestions (`tool` / `marker`)
+   * without issuing any extra agent request, returning `true` when no request route remains.
    */
-  private suggestNext(live: Live, turn: Turn, stopReason: StopReason): void {
+  private suggestNext(
+    live: Live,
+    turn: Turn,
+    stopReason: StopReason,
+    options: { localOnly?: boolean } = {},
+  ): boolean {
     // A queued message that went on is the next one already.
-    if (
-      this.stopped ||
-      stopReason !== 'end_turn' ||
-      live.turn ||
-      live.proactiveCompact ||
-      live.closing
-    )
-      return
-    if (!this.wantsPromptSuggestions(live.record) || planModeOn(live.thread.session.config)) return
+    if (this.stopped || stopReason !== 'end_turn' || live.turn || live.closing) return true
+    if (!this.wantsPromptSuggestions(live.record) || planModeOn(live.thread.session.config)) {
+      return true
+    }
     const route = this.suggestionRouteOf(live.record, this.deps.agents.runtime(live.record.agentId))
     if (route === 'tool') {
       if (turn.suggestion !== null) this.update(live, { suggestion: turn.suggestion })
-      return
+      return true
     }
     if (route === 'marker') {
       const outcome = turn.markerSuggestion
@@ -40650,23 +42362,28 @@ export class SessionManager {
         this.recordMarkerSuggestMetric(live, outcome.status)
         if (outcome.text !== null) this.update(live, { suggestion: outcome.text })
       }
-      return
+      return true
     }
+    if (route === null || route === 'claude') return true
+    if (options.localOnly) return false
+    // Routes below issue an extra request on the session connection, so skip them while an
+    // idle-boundary proactive `/compact` is in flight.
+    if (live.proactiveCompact) return true
     const backgroundBotWakeup =
       live.record.origin === 'bot_main' &&
       (turn.byAgent || this.isBotWakeupTurn(live, turn)) &&
       !this.inFront(live.id)
     const hidden = (this.shown.size > 0 && !this.inFront(live.id)) || backgroundBotWakeup
     if (route === 'codex') {
-      if (!live.connection?.sampleNextMessage || this.nearPlanLimit(live)) return
+      if (!live.connection?.sampleNextMessage || this.nearPlanLimit(live)) return true
       if (hidden) {
         // Defer native Codex `thread/sample` until a reader shows this session while idle.
         live.unreadSuggestTurnId = turn.providerTurnId ?? ''
-        return
+        return true
       }
       live.unreadSuggestTurnId = null
       void this.suggestBySample(live, turn.providerTurnId)
-      return
+      return true
     }
     // A fork is a request of its own, which a plan near its limit, a background session, or a
     // long-context session (>= 80k tokens) should skip to avoid disproportionate token spend.
@@ -40685,6 +42402,7 @@ export class SessionManager {
         this.update(live, { suggestion: null, suggestionSkippedReason: 'context_limit' })
       }
     }
+    return true
   }
 
   /** Whether a window that holds back the session's model is 90% used or more. */
@@ -40708,6 +42426,7 @@ export class SessionManager {
       this.stopped ||
       live.closing ||
       live.turn ||
+      live.proactiveCompact ||
       !live.connection?.sampleNextMessage ||
       this.live.get(live.id) !== live
     ) {
@@ -42219,11 +43938,22 @@ export class SessionManager {
 
   // Permissions.
 
-  /** 判断当前定时任务首轮运行是否启用了 full-access（非 Bot 绑定），用于同步放行项目外只读访问。 */
+  /**
+   * Whether a routine run's unattended permission boundary still governs `live`:
+   * active throughout the initial run turn and any subsequent non-user continuation turns
+   * (such as background command wakeups, inter-session callbacks, or limit auto-continuations)
+   * until the human user explicitly takes over via a prompt or mode change.
+   */
+  private routineRunActive(live: Live): boolean {
+    if (live.record.origin !== 'routine') return false
+    if (!live.routineTurnEnded) return true
+    return !live.routineUserTakenOver
+  }
+
+  /** Whether a standalone full-access routine currently permits outside reads/searches. */
   private routineAllowsOutsideReads(live: Live): boolean {
     return (
-      live.record.origin === 'routine' &&
-      !live.routineTurnEnded &&
+      this.routineRunActive(live) &&
       !live.record.bot &&
       live.record.permissionPolicy?.level === 'full-access'
     )
@@ -42638,12 +44368,63 @@ export class SessionManager {
     })
   }
 
+  /**
+   * Returns a plain-text fallback reason when `live` is currently running a non-interactive or
+   * unattended turn where no human user is present to answer an interactive question card.
+   *
+   * Interactive owner sessions (`user`, personal `bot_main` main and sibling chats, and
+   * owner-typed turns in a channel chat), standalone user `routine` sessions, `bot_work` sessions
+   * (which route questions through BotManager for Bot answering or escalation), and workflow
+   * `task` sessions return `null`.
+   */
+  private unattendedQuestionReason(live: Live): string | null {
+    if (this.autoFixSessions.has(live.id)) {
+      return 'Interactive question cards are unavailable in headless AutoFix sessions; proceed autonomously or explain what is needed in plain text.'
+    }
+    if (live.channelTurn) {
+      return 'Interactive question cards are unavailable for external channel messages; ask your clarifying questions directly in plain text in your reply.'
+    }
+    if (this.routineRunActive(live) && live.record.bot !== undefined && !live.userTurn) {
+      return 'Interactive question cards are unavailable during unattended Bot routine runs; proceed autonomously or include any questions in your plain-text report.'
+    }
+    if (live.record.origin === 'bot_main') {
+      if (this.deps.botMainServingHandoff?.(live.id) === true) {
+        return 'Interactive question cards are unavailable while answering a hand-off; include any questions in plain text in your reply.'
+      }
+      if (live.turn !== null && !live.userTurn) {
+        return 'Interactive question cards are unavailable during unattended Bot turns; include any questions in plain text in your reply or escalate work requests via escalate_work_request.'
+      }
+    }
+    return null
+  }
+
   private askPermission(
     live: Live,
     request: PermissionRequest,
     signal: AbortSignal,
   ): Promise<PermissionAnswer> {
     const gateEntry = live.thread.byId[request.toolEntryId]
+    const isStructuredQuestion =
+      Boolean(request.questions) || (gateEntry?.kind === 'tool' && gateEntry.question !== undefined)
+    const unattendedQuestion = isStructuredQuestion ? this.unattendedQuestionReason(live) : null
+    if (unattendedQuestion !== null) {
+      this.deps.diagnostics.log(
+        'info',
+        `Session ${live.id} (${live.record.origin}): rejecting interactive question card on unattended turn`,
+      )
+      this.emit(live, [
+        {
+          op: 'entry.update',
+          id: request.toolEntryId,
+          changes: {
+            permission: null,
+            permissionResult: 'withdrawn',
+          },
+        },
+      ])
+      this.touch(live.id)
+      return Promise.resolve({ unsupported: unattendedQuestion })
+    }
     const blockedByStepPaths = this.isOutsideStepAllowedPaths(live, gateEntry)
     const isPlainToolGate =
       !blockedByStepPaths &&
@@ -42685,12 +44466,12 @@ export class SessionManager {
         return Promise.resolve({ optionId: allowOption.id })
       }
     }
-    // Scoped sessions (a Routine's first turn, a Bot's sessions, a task's) answer within their
-    // scope; anything outside it waits for the user.
+    // Scoped sessions (a Routine's unattended run and background continuations, a Bot's sessions,
+    // a task's) answer within their scope; anything outside it waits for the user.
     const scopeActive =
       !blockedByStepPaths &&
       live.routineScope !== null &&
-      (live.record.origin !== 'routine' || !live.routineTurnEnded)
+      (live.record.origin !== 'routine' || this.routineRunActive(live))
     if (scopeActive) {
       const optionId = this.routineAnswer(live, live.routineScope!, request)
       if (optionId !== null) {
@@ -42716,11 +44497,10 @@ export class SessionManager {
         return Promise.resolve({ optionId })
       }
     }
-    // 定时任务使用显式 permissionMode（routineScope 为 null）时，仍须放行已声明的额外可读文件夹
-    // 只读/搜索请求，并在 full-access 下同步覆盖项目外只读访问，避免卡在逐次授权审批。
+    // Standalone routines with an explicit permissionMode still allow declared readRoots and
+    // outside reads under full-access throughout the unattended run and background continuations.
     if (
-      live.record.origin === 'routine' &&
-      !live.routineTurnEnded &&
+      this.routineRunActive(live) &&
       !live.record.bot &&
       live.routineScope === null &&
       (this.routineAllowsOutsideReads(live) || live.routineReadRoots.length > 0)
@@ -42776,14 +44556,15 @@ export class SessionManager {
                 : 'full'
             const rank = live.record.origin === 'bot_main' ? this.starterRank(live.id) : null
             const workPolicyLevel =
-              live.record.origin === 'bot_work'
+              live.record.origin === 'bot_work' || live.record.origin === 'routine'
                 ? (live.record.permissionPolicy?.level ?? null)
                 : null
             const effectiveLevel: PermissionScope['level'] =
               ceiling === 'read' ||
               rank === 1 ||
               workPolicyLevel === 'ask' ||
-              (live.record.origin === 'bot_work' && this.isReadOnlyOrPlanMode(live.id))
+              ((live.record.origin === 'bot_work' || live.record.origin === 'routine') &&
+                this.isReadOnlyOrPlanMode(live.id))
                 ? 'read'
                 : ceiling === 'write' || rank === 2 || workPolicyLevel === 'accept-edits'
                   ? 'edit'
@@ -42850,8 +44631,15 @@ export class SessionManager {
     // (enabled via Full access or clicking "Always allow in this session"). Never auto-approves
     // plans, questions, MCP elicitations, non-blocking cards, or destructive requests.
     const isBotSession = Boolean(
-      live.record.bot && (live.record.origin === 'bot_main' || live.record.origin === 'bot_work'),
+      live.record.bot &&
+      (live.record.origin === 'bot_main' ||
+        live.record.origin === 'bot_work' ||
+        live.record.origin === 'routine'),
     )
+    // Only the Bot's Home Host owns persistent MCP tool grants in `bot.json`. A worker host running
+    // a remote-dispatched `bot_work` session (`homeHostId != null`) must never read or write a
+    // local/replica Bot with the same ID.
+    const isLocalBotOwner = Boolean(live.record.bot && live.record.bot.homeHostId == null)
     // Bot-level persistent MCP tool grant check (#4605): checks live Bot grants before prompting
     // across open/new sessions and agent switches. Elicitations, opaque code-exec, and destructive
     // requests are never auto-approved.
@@ -42877,7 +44665,12 @@ export class SessionManager {
       live.record.bot &&
       request.risk !== 'destructive' &&
       (ownerDirectRelaxedBotMcp ||
-        this.deps.botHasMcpToolGrant?.(live.record.bot.botId, botMcpTool.server, botMcpTool.tool))
+        (isLocalBotOwner &&
+          this.deps.botHasMcpToolGrant?.(
+            live.record.bot.botId,
+            botMcpTool.server,
+            botMcpTool.tool,
+          )))
     ) {
       const allowOnce = request.options.find((option) => option.kind === 'allow_once')
       if (allowOnce) {
@@ -42914,7 +44707,7 @@ export class SessionManager {
         live.record.origin === 'bot_work' ||
         live.record.origin === 'bot_main' ||
         (isEnforcedPiUserSubsession && !this.isReadOnlyOrPlanMode(live.id)) ||
-        (live.record.origin === 'routine' && !live.routineTurnEnded)) &&
+        this.routineRunActive(live)) &&
       request.plan === undefined &&
       !request.elicitation &&
       !request.questions &&
@@ -42990,8 +44783,8 @@ export class SessionManager {
           agentId: live.record.agentId,
           origin: live.record.origin,
           config: live.thread.session.config,
-          hasRoutineScope: live.routineScope !== null,
-          routineTurnEnded: live.routineTurnEnded,
+          hasRoutineScope: scopeActive,
+          routineTurnEnded: live.routineTurnEnded && !this.routineRunActive(live),
           isAutoFix: this.autoFixSessions.has(live.id),
           isPlainToolRequest,
           toolKind: asked?.kind === 'tool' ? asked.toolKind : undefined,
@@ -43032,6 +44825,7 @@ export class SessionManager {
       botMcpTool && live.record.bot && computedRisk !== 'destructive'
         ? (request.options.find((option) => option.kind === 'allow_once') ?? null)
         : null
+    const offerBotMcpAllow = Boolean(botMcpTool && live.record.bot && allowOnceForBotMcp)
     if (botMcpTool && live.record.bot && allowOnceForBotMcp) {
       const botMcpOption: PermissionOption = {
         id: KETTU_ALLOW_BOT_MCP_OPTION_ID,
@@ -43042,7 +44836,13 @@ export class SessionManager {
           tool: botMcpTool.tool,
         }),
       }
-      const nextOptions = [...options]
+      // Drop persistent harness-side `allow_always` options on Bot MCP requests so persistent
+      // authorization always routes through Kettu's revocable Bot grants instead of writing
+      // unrevocable rules to external agent config files.
+      const harness = harnessOf(live.record.agentId)
+      const nextOptions = options.filter(
+        (option) => !isPersistentHarnessAlwaysOption(harness, option),
+      )
       const allowIdx = nextOptions.findIndex((option) => option.kind === 'allow_once')
       if (allowIdx >= 0) nextOptions.splice(allowIdx + 1, 0, botMcpOption)
       else nextOptions.unshift(botMcpOption)
@@ -43110,6 +44910,9 @@ export class SessionManager {
               ...(request.risk ? { risk: request.risk } : {}),
               ...(request.reason ? { reason: request.reason } : {}),
               ...(request.autoReview ? { autoReview: request.autoReview } : {}),
+              ...(offerBotMcpAllow && botMcpTool
+                ? { mcpTool: { server: botMcpTool.server, tool: botMcpTool.tool } }
+                : {}),
             },
             permissionResult: null,
             ...(request.autoReview ? { autoReview: request.autoReview } : {}),
@@ -43433,8 +45236,17 @@ export class SessionManager {
     }
     const nextStatus: SessionStatus = live.turn || live.childRunning ? 'running' : 'ready'
     this.update(live, { status: nextStatus })
-    if (nextStatus === 'running' && this.hasQueuedWake(live) && this.canWakeInterruptible(live)) {
-      void this.drainInterruptibleWait(live)
+    if (nextStatus === 'running') {
+      if (this.hasQueuedWake(live) && this.canWakeInterruptible(live)) {
+        void this.drainInterruptibleWait(live)
+      }
+      if (
+        live.pendingInterSession.length > 0 &&
+        this.canSteerInterSession(live) &&
+        !this.shouldPrioritizeUserQueueOverInterSession(live)
+      ) {
+        this.scheduleInterSessionDelivery(live, true)
+      }
     }
   }
 
@@ -43445,6 +45257,7 @@ export class SessionManager {
       { optionId: string; note?: string } | { answers: QuestionAnswer[] } | { values: FormValues },
     device?: FromDevice,
     relayed?: PermissionRelay,
+    options?: { remoteBotMcpPersisted?: boolean },
   ): void | Promise<void> {
     this.recordOf(sessionId)
     const live = this.live.get(sessionId)
@@ -43582,43 +45395,71 @@ export class SessionManager {
           this.touch(live.id)
         })
     }
-    if (botMcpAllow && this.deps.grantBotMcpTool) {
+    if (botMcpAllow) {
       const { botId, server, tool, allowOnceId } = botMcpAllow
-      return this.deps
-        .grantBotMcpTool(botId, server, tool)
-        .then(
-          () => undefined,
-          (error: unknown) => {
-            this.deps.diagnostics.log(
-              'warn',
-              `Session ${live.id} could not persist Bot MCP tool grant ${server} · ${tool} for ${botId}: ${agentError(error).message}`,
-            )
-            // Reflect truthfully on the folded card that only this single request was allowed.
-            if (this.live.get(live.id) === live) {
-              this.emit(live, [
-                {
-                  op: 'entry.update',
-                  id: pending.toolEntryId,
-                  changes: {
-                    permissionResult: {
-                      ...result,
-                      optionId: allowOnceId,
-                      kind: 'allow_once',
-                    },
-                  },
+      const rollbackToAllowOnce = (): void => {
+        // Reflect truthfully on the folded card that only this single request was allowed.
+        if (this.live.get(live.id) === live) {
+          this.emit(live, [
+            {
+              op: 'entry.update',
+              id: pending.toolEntryId,
+              changes: {
+                permissionResult: {
+                  ...result,
+                  optionId: allowOnceId,
+                  kind: 'allow_once',
                 },
-              ])
-            }
-          },
+              },
+            },
+          ])
+        }
+      }
+      if (live.record.bot?.homeHostId != null) {
+        // A remote worker host never writes Bot grants into a local/replica Bot; Home Host owns
+        // `bot.json` and persists before calling `sessions.toolRespondPermission` (`respondFromBot`).
+        if (!options?.remoteBotMcpPersisted) {
+          this.deps.diagnostics.log(
+            'warn',
+            `Session ${live.id} could not persist Bot MCP tool grant ${server} · ${tool} for remote Bot ${botId}: answer did not originate from the Bot's Home Host`,
+          )
+          rollbackToAllowOnce()
+        }
+      } else if (!this.deps.grantBotMcpTool) {
+        this.deps.diagnostics.log(
+          'warn',
+          `Session ${live.id} could not persist Bot MCP tool grant ${server} · ${tool} for ${botId}: Bot grant store is unavailable`,
         )
-        .finally(() => {
-          pending.answer(given)
-          if (pending.outsideTurn) this.afterAnswer(live)
-          if (live.pendingInterSession.length > 0 && this.blockingWaitingCount(live) === 0) {
-            this.scheduleInterSessionDelivery(live, true)
-          }
-          this.touch(live.id)
-        })
+        rollbackToAllowOnce()
+      } else {
+        return Promise.resolve(this.deps.grantBotMcpTool(botId, server, tool))
+          .then(
+            (granted) => {
+              if (granted === false) {
+                this.deps.diagnostics.log(
+                  'warn',
+                  `Session ${live.id} could not persist Bot MCP tool grant ${server} · ${tool} for ${botId}: Bot was not found`,
+                )
+                rollbackToAllowOnce()
+              }
+            },
+            (error: unknown) => {
+              this.deps.diagnostics.log(
+                'warn',
+                `Session ${live.id} could not persist Bot MCP tool grant ${server} · ${tool} for ${botId}: ${agentError(error).message}`,
+              )
+              rollbackToAllowOnce()
+            },
+          )
+          .finally(() => {
+            pending.answer(given)
+            if (pending.outsideTurn) this.afterAnswer(live)
+            if (live.pendingInterSession.length > 0 && this.blockingWaitingCount(live) === 0) {
+              this.scheduleInterSessionDelivery(live, true)
+            }
+            this.touch(live.id)
+          })
+      }
     }
     pending.answer(given)
     if (pending.outsideTurn) this.afterAnswer(live)
@@ -43651,9 +45492,13 @@ export class SessionManager {
         .join('\n')
       const settledAnswers =
         !pending.nonBlocking && isQuestionEntry && hasSettledAnswersPayload(resultText)
+      // Out-of-turn plan approvals (such as Codex and Antigravity proposed plans) are asked on
+      // an already-completed plan tool entry after the planning turn ends, so `completed` alone
+      // must not withdraw the pending approval card.
+      const completedBeforeAsk = pending.plan && pending.outsideTurn && entry.status === 'completed'
       const alreadySettled =
         entry.permissionResult !== null ||
-        (!pending.nonBlocking && (terminalStatus || settledAnswers))
+        (!pending.nonBlocking && !completedBeforeAsk && (terminalStatus || settledAnswers))
       if (!alreadySettled) continue
       const emptyQuestionSettlement =
         pending.questions !== undefined && (entry.status === 'completed' || settledAnswers)
@@ -44095,7 +45940,12 @@ export class SessionManager {
         if (live.saved) this.persist(live)
         this.touch(live.id)
         if (opts.remember && this.shouldRememberOption(live, option)) {
-          this.deps.options?.chose(live.record.agentId, option, value, next)
+          this.deps.options?.chose(
+            live.record.agentId,
+            option,
+            value,
+            this.configForOptionRemember(live, next),
+          )
         }
         return
       }
@@ -44117,6 +45967,11 @@ export class SessionManager {
         this.update(live, { config: this.withPendingModel(live, next) })
         if (live.record.origin === 'task') {
           this.syncTaskModeOverride(live, value)
+        } else if (!opts.fromBotLevel && live.record.origin === 'routine') {
+          live.routineScope = null
+          live.routineMode = null
+          live.routineUserTakenOver = true
+          this.syncTaskModeOverride(live, value)
         }
         if (live.saved) this.persist(live)
         if (
@@ -44134,7 +45989,12 @@ export class SessionManager {
         if (live.saved) await this.flushed(live)
         this.touch(live.id)
         if (opts.remember && this.shouldRememberOption(live, option)) {
-          this.deps.options?.chose(live.record.agentId, option, value, next)
+          this.deps.options?.chose(
+            live.record.agentId,
+            option,
+            value,
+            this.configForOptionRemember(live, next),
+          )
         }
         return
       }
@@ -44233,6 +46093,12 @@ export class SessionManager {
           const next = live.thread.session.config.map((o): ConfigOption =>
             o.id === SYNTHETIC_MODE_ID ? { ...o, value } : o,
           )
+          if (isTakeoverCarry(live.record.carry)) {
+            live.record.carry = {
+              ...live.record.carry,
+              values: { ...live.record.carry.values, [SYNTHETIC_MODE_ID]: value },
+            }
+          }
           this.update(live, { config: this.withPendingModel(live, next) })
           if (live.saved) this.persist(live)
           if (opts.remember && this.shouldRememberOption(live, option)) {
@@ -44259,11 +46125,17 @@ export class SessionManager {
                 : null)
             if (resolved !== null) effectiveValue = resolved
           }
+          const currentOption = liveOption ?? option
           let config: ConfigOption[]
           let recreated = false
-          if (this.shouldRecreateEmptyAgyMode(live, connection, option, effectiveValue)) {
+          if (this.shouldRecreateEmptyAgyMode(live, connection, currentOption, effectiveValue)) {
             recreated = true
-            config = await this.recreateEmptyAgyMode(live, connection, option, effectiveValue)
+            config = await this.recreateEmptyAgyMode(
+              live,
+              connection,
+              currentOption,
+              effectiveValue,
+            )
           } else {
             try {
               config = await connection.setConfigOption(
@@ -44372,8 +46244,20 @@ export class SessionManager {
             appliedOption.category === 'model' && typeof appliedOption.value === 'string'
               ? appliedOption.value
               : effectiveValue
+          if (isTakeoverCarry(live.record.carry)) {
+            live.record.carry = {
+              ...live.record.carry,
+              values: { ...live.record.carry.values, [appliedOption.id]: rememberedValue },
+            }
+            if (live.saved) this.save(live)
+          }
           if (opts.remember && this.shouldRememberOption(live, appliedOption)) {
-            this.deps.options?.chose(live.record.agentId, appliedOption, rememberedValue, next)
+            this.deps.options?.chose(
+              live.record.agentId,
+              appliedOption,
+              rememberedValue,
+              this.configForOptionRemember(live, next),
+            )
           }
         }
         // Keep persisted permissionPolicy synchronized when the user switches mode directly on a
@@ -44387,6 +46271,16 @@ export class SessionManager {
           option.category === 'mode' &&
           typeof value === 'string'
         ) {
+          this.syncTaskModeOverride(live, value)
+        } else if (
+          !opts.fromBotLevel &&
+          live.record.origin === 'routine' &&
+          option.category === 'mode' &&
+          typeof value === 'string'
+        ) {
+          live.routineScope = null
+          live.routineMode = null
+          live.routineUserTakenOver = true
           this.syncTaskModeOverride(live, value)
         }
         // Bot 对话或 project 协作态 Bot 工作会话由用户主动切换原生权限模式后，解除历史 routineScope/routineMode 束缚并持久化。
@@ -44461,8 +46355,27 @@ export class SessionManager {
   }
 
   /**
-   * 判断在未发过消息的空 Antigravity 会话（包含预热会话、新建空会话及复制出的空会话）上切换审批模式
-   * 是否跨越完全访问边界：此类会话尚未落盘，应通过 `session/new` 重建，而非调用必败的 `session/resume`。
+   * Returns whether `record.carry` points to a freshly created native session that has never
+   * received a prompt yet (fork carry, fresh takeover, or missing-history renewal).
+   */
+  private isUnpromptedCarry(record: SessionRecord): boolean {
+    const carry = record.carry
+    if (!carry) return false
+    if (carry.entryId.startsWith(FORK_CARRY_PREFIX)) return true
+    if (carry.fromTurn !== 1) return false
+    const resumedEarlier = Boolean(
+      record.acpSessionId &&
+      record.earlier?.some(
+        (item) => item.agentId === record.agentId && item.acpSessionId === record.acpSessionId,
+      ),
+    )
+    return !resumedEarlier
+  }
+
+  /**
+   * Returns whether switching approval mode across the Full access boundary on an unprompted
+   * Antigravity session (prepared, empty new, forked, or freshly taken-over) should recreate the
+   * session via `session/new` rather than calling `session/resume` on an unpersisted id.
    */
   private shouldRecreateEmptyAgyMode(
     live: Live,
@@ -44470,12 +46383,12 @@ export class SessionManager {
     option: ConfigOption,
     value: string | boolean,
   ): value is string {
-    const unprompted = live.thread.order.length === 0 || isForkCarry(live.record.carry)
+    const unpromptedCarry = this.isUnpromptedCarry(live.record)
+    const unprompted = (live.thread.order.length === 0 && !live.record.imported) || unpromptedCarry
     if (
-      live.record.imported ||
       live.turn !== null ||
       !unprompted ||
-      (live.setAside ?? []).length > 0 ||
+      (!unpromptedCarry && (live.setAside ?? []).length > 0) ||
       (!live.prepared && live.thread.session.status !== 'ready') ||
       !live.connection
     ) {
@@ -44561,6 +46474,9 @@ export class SessionManager {
       connection.unregister(oldAcpSessionId, live.target)
     }
     live.record.acpSessionId = setup.sessionId
+    delete live.record.outsideTail
+    delete live.record.codexStuckCompactionModel
+    live.codexLastCompletedModel = null
     live.scope = newTurnScope()
     this.noteSystemPrompt(live.record, attach, setup.sessionId, runtime)
     this.stampConfig(live.record)
@@ -45604,18 +47520,26 @@ export class SessionManager {
     const saved = record.config
     if (!saved) return false
     const harness = harnessOf(record.agentId)
+    const rawMode = this.storedModeOf(record)
+    const planning =
+      rawMode === 'plan' || (harness === 'codex' && saved[CODEX_COLLABORATION_OPTION_ID] === 'plan')
+    return planning || (rawMode !== undefined && isReadOnlyModeValue(rawMode))
+  }
+
+  /** The permission mode a session's stored options hold, for a session with no live mode yet. */
+  private storedModeOf(record: SessionRecord): string | undefined {
+    const saved = record.config
+    if (!saved) return undefined
     const knownId = modeOptionIdFor(record.agentId)
     const cachedModeId =
       knownId === null
         ? this.deps.options?.get(record.agentId)?.config.find((o) => o.category === 'mode')?.id
         : null
-    const rawMode =
+    return (
       (knownId !== null && typeof saved[knownId] === 'string' ? saved[knownId] : undefined) ??
       (typeof saved[SYNTHETIC_MODE_ID] === 'string' ? saved[SYNTHETIC_MODE_ID] : undefined) ??
       (cachedModeId && typeof saved[cachedModeId] === 'string' ? saved[cachedModeId] : undefined)
-    const planning =
-      rawMode === 'plan' || (harness === 'codex' && saved[CODEX_COLLABORATION_OPTION_ID] === 'plan')
-    return planning || (rawMode !== undefined && isReadOnlyModeValue(rawMode))
+    )
   }
 
   /**
@@ -45681,22 +47605,19 @@ export class SessionManager {
     return false
   }
 
-  /** Maps a session's active harness permission mode and origin for Managed SSH policy checks. */
-  sshSessionMode(sessionId: string): {
-    mode: SshSessionMode
-    unattended: boolean
-    agentName: string
-  } {
-    const record = this.records.get(sessionId) ?? this.live.get(sessionId)?.record
-    if (!record) return { mode: 'unknown', unattended: true, agentName: 'Agent' }
+  /**
+   * The session's permission mode on the shared 1..4 scale and whether it plans: a live ranked
+   * mode first, a live Full access mode of an unranked harness, then the session's persisted task
+   * permission policy, then the mode its stored options hold (before an attach brings a live
+   * one). Null rank when none of them says.
+   */
+  private modeRankOf(sessionId: string): { rank: ModeRank | null; planning: boolean } {
+    const record = this.recordOf(sessionId)
     const live = this.live.get(sessionId)
-    const agentName = this.deps.agents.name(record.agentId)
-    const unattended = record.origin === 'routine'
     const harness = harnessOf(record.agentId)
     const config = live?.thread.session.config ?? []
     const effective = effectiveModeOf(record.agentId, config)
-    if (effective?.planning) return { mode: 'plan', unattended, agentName }
-    const policy = live?.taskPermission ?? record.permissionPolicy ?? null
+    if (effective?.planning) return { rank: null, planning: true }
     const liveRank =
       effective !== null
         ? isRanked(harness)
@@ -45705,8 +47626,71 @@ export class SessionManager {
             ? FULL_ACCESS_RANK
             : null
         : null
-    const rank: ModeRank | null =
-      liveRank ?? (policy?.level ? workflowPermissionRank(policy.level) : null)
+    const policy = live?.taskPermission ?? record.permissionPolicy ?? null
+    const policyRank = policy?.level ? workflowPermissionRank(policy.level) : null
+    const savedMode = effective === null ? this.storedModeOf(record) : undefined
+    const savedRank =
+      savedMode === undefined || savedMode === 'plan'
+        ? null
+        : isRanked(harness)
+          ? starterRank(harness, savedMode, false)
+          : isFullAccessMode(savedMode)
+            ? FULL_ACCESS_RANK
+            : null
+    return { rank: liveRank ?? policyRank ?? savedRank, planning: false }
+  }
+
+  /**
+   * The tier Kettu's own confirmation cards follow for `sessionId` (see `gateFor`): `full` for
+   * Full access; `auto` for a ranked harness's rank 3 mode (Claude Code auto, Codex agent,
+   * Antigravity/Pi/omp/Grok auto) while Strict permissions is off and no external channel or
+   * webhook drives the session; `ask` for everything else, unknown ids and plan mode included.
+   * Unranked harnesses only tell Full access from the rest.
+   */
+  accessTier(sessionId: string): AccessTier {
+    if (!this.live.has(sessionId) && !this.records.has(sessionId)) return 'ask'
+    const { rank, planning } = this.modeRankOf(sessionId)
+    if (planning) return 'ask'
+    if (rank === FULL_ACCESS_RANK) return 'full'
+    if (rank !== 3) return 'ask'
+    const live = this.live.get(sessionId)
+    const record = live?.record ?? this.records.get(sessionId)
+    if (!record || !isRanked(harnessOf(record.agentId))) return 'ask'
+    if (this.deps.settings().strictPermissions === true) return 'ask'
+    if (live?.channelTurn) return 'ask'
+    if (
+      record.bot &&
+      (record.bot.sourceKind === 'channel' || isExternalBotSource(record.bot.sourceKind))
+    ) {
+      return 'ask'
+    }
+    return 'auto'
+  }
+
+  /** What Kettu's gate for `action` does in `sessionId`: the one shared rule, `gateFor`. */
+  gate(sessionId: string, action: GateAction): GateDecision {
+    return gateFor(this.accessTier(sessionId), action)
+  }
+
+  /** Whether Kettu's gate for `action` lets `sessionId` through without a card. */
+  gatePasses(sessionId: string, action: GateAction): boolean {
+    return this.gate(sessionId, action) === 'allow'
+  }
+
+  /** Maps a session's active harness permission mode and origin for Managed SSH policy checks. */
+  sshSessionMode(sessionId: string): {
+    mode: SshSessionMode
+    tier: AccessTier
+    unattended: boolean
+    agentName: string
+  } {
+    const record = this.records.get(sessionId) ?? this.live.get(sessionId)?.record
+    if (!record) return { mode: 'unknown', tier: 'ask', unattended: true, agentName: 'Agent' }
+    const agentName = this.deps.agents.name(record.agentId)
+    const unattended = record.origin === 'routine'
+    const tier = this.accessTier(sessionId)
+    const { rank, planning } = this.modeRankOf(sessionId)
+    if (planning) return { mode: 'plan', tier, unattended, agentName }
     const mode: SshSessionMode =
       rank === 4
         ? 'full_access'
@@ -45715,7 +47699,7 @@ export class SessionManager {
           : rank === 1
             ? 'ask'
             : 'unknown'
-    return { mode, unattended, agentName }
+    return { mode, tier, unattended, agentName }
   }
 
   /**
@@ -45724,30 +47708,14 @@ export class SessionManager {
    * persisted task permission policy when no live ranked mode is active.
    */
   surfaceAccessOf(sessionId: string): { fullAccess: boolean; planning: boolean } {
-    const record = this.recordOf(sessionId)
-    const live = this.live.get(sessionId)
-    const harness = harnessOf(record.agentId)
-    const config = live?.thread.session.config ?? []
-    const effective = effectiveModeOf(record.agentId, config)
-    const planning = effective?.planning === true
+    const { rank, planning } = this.modeRankOf(sessionId)
     if (planning) return { fullAccess: false, planning: true }
-    if (effective !== null) {
-      if (isRanked(harness)) {
-        const rank = starterRank(harness, effective.value, false)
-        return { fullAccess: rank === 4, planning: false }
-      }
-      if (isFullAccessMode(effective.value)) {
-        return { fullAccess: true, planning: false }
-      }
-    }
-    const policy = live?.taskPermission ?? record.permissionPolicy ?? null
-    return { fullAccess: policy?.level === 'full-access', planning: false }
+    return { fullAccess: rank === FULL_ACCESS_RANK, planning: false }
   }
 
   /** Whether `sessionId` is currently running in Full access mode (never throws for unknown ids). */
   isSessionFullAccess(sessionId: string): boolean {
-    if (!this.live.has(sessionId) && !this.records.has(sessionId)) return false
-    return this.surfaceAccessOf(sessionId).fullAccess
+    return this.accessTier(sessionId) === 'full'
   }
 
   /** A session's options, from memory or its stored thread (falling back to `record.config`). */
@@ -45839,7 +47807,7 @@ export class SessionManager {
     }
     const record = this.recordOf(sessionId)
     const store = this.deps.threads
-    if (!store || !record.acpSessionId) return null
+    if (!store || !hasReadableStoredThread(record)) return null
     if (typeof store.latestTurnReply !== 'function') {
       const stored = await this.readThread(record)
       return stored ? latestTurnReply(stored.entries.map((item) => item.entry)) : null
@@ -47028,6 +48996,7 @@ export class SessionManager {
       live.thread.session.status === 'running' &&
       live.turn !== null &&
       !live.turn.ended &&
+      live.turn.promptDispatched === true &&
       !live.turn.autoCompact &&
       live.connection !== null &&
       this.blockingWaitingCount(live) === 0 &&
@@ -47260,6 +49229,9 @@ export class SessionManager {
     live.pendingInterSession = live.pendingInterSession.filter((item) => !batchIds.has(item.id))
     this.syncPendingInterSessionView(live)
     const now = this.now()
+    if (fromWaiting && live.turn && !live.turn.ended) {
+      this.recordTurnReportEntry(live, live.turn, live.turn.entryId)
+    }
     let lastEntryId: string | null = null
     for (const item of batch) {
       const entry: ThreadEntry = {
@@ -47274,14 +49246,8 @@ export class SessionManager {
       this.emit(live, [{ op: 'entry.add', entry }])
       this.keepOrigin(live, entry)
       lastEntryId = entry.id
-      if (
-        live.turn &&
-        !live.turn.ended &&
-        live.record.startedBy &&
-        item.from?.sessionId === live.record.startedBy &&
-        item.from.report !== false
-      ) {
-        live.turn.reportEntryId = entry.id
+      if (live.turn && !live.turn.ended) {
+        this.recordTurnReportEntry(live, live.turn, entry.id)
       }
     }
     this.commitAttachments(live, resolved)
@@ -47311,14 +49277,20 @@ export class SessionManager {
       ...(fromWaiting
         ? {
             waitingBackground: false,
+            modelWait: null,
             turnStartedAt: now,
             turnStartUsed: knownUsed(live.thread.session.usage),
             updatedAt: now,
           }
         : live.thread.session.waitingBackground
-          ? { waitingBackground: false }
-          : {}),
+          ? { waitingBackground: false, modelWait: null }
+          : live.thread.session.modelWait
+            ? { modelWait: null }
+            : {}),
     })
+    if (live.turn && !live.turn.ended) {
+      this.noteModelActivity(live, live.turn, { deferTouch: true })
+    }
     this.persist(live)
     this.touch(live.id)
     return 'injected'
@@ -47423,7 +49395,7 @@ export class SessionManager {
     }
     const content: UserContent[] = [{ type: 'text', text }]
     await this.unarchive(sessionId)
-    const live = await this.revive(sessionId)
+    const live = await this.reviveForSend(sessionId)
     if (live.record.worktree?.removed === 'branch') {
       throw new HostError('restricted', t('session.worktreeGone'), { worktreeGone: true })
     }
@@ -48005,13 +49977,11 @@ export class SessionManager {
           params.summarize === true,
           explicitProvider,
           activeHandoff,
+          undefined,
+          effectiveMaxRank,
         )
         if (!this.isHandoffOwned(live, activeHandoff.token, activeHandoff.generation)) {
           throw busyError(live.thread.session.status)
-        }
-        if (effectiveMaxRank !== undefined && live.record.carry) {
-          live.record.carry = { ...live.record.carry, maxRank: effectiveMaxRank }
-          this.save(live)
         }
         switched = true
         if (params.text !== undefined && !(params.botUserSession && params.from?.bot)) {
@@ -48128,6 +50098,12 @@ export class SessionManager {
     const starterIds = new Set<string>()
     for (const item of [...childSessionRecords, record]) {
       if (item.startedBy) starterIds.add(item.startedBy)
+      const itemLive = this.live.get(item.id)
+      if (itemLive?.turn) {
+        for (const target of this.turnReportTargets(itemLive, itemLive.turn)) {
+          starterIds.add(target.starterId)
+        }
+      }
     }
     for (const starterId of starterIds) {
       this.dropPendingReports(starterId, stoppedSessionIds, null)
@@ -48314,6 +50290,7 @@ export class SessionManager {
   private clearQueuedForStop(sessionId: string): number {
     this.dropContinue(sessionId)
     void this.discardHeldUnqueued(sessionId)
+    this.discardHeldEdit(sessionId)
     const live = this.live.get(sessionId)
     if (!live) {
       const stored = this.records.get(sessionId)
@@ -48753,9 +50730,86 @@ export class SessionManager {
   }
 
   /**
-   * Tells the session that started this one that a turn it asked for ended: one whose first
-   * message (or a steered follow-up prompt) came from it without `report: false`. Not while the
-   * session closes, which the user or the host chose.
+   * Resolves the local caller session that should receive a turn-end completion report for
+   * `entryId`, or null when the entry is ineligible or guarded against local reporting.
+   */
+  private reportableCallerOf(
+    live: Live,
+    entryId: string,
+  ): { starterId: string; senderKey: string } | null {
+    const entry = live.thread.byId[entryId]
+    if (entry?.kind !== 'user' || !entry.from) return null
+    // Never report back for a turn woken by a completion report, avoiding ping-pong loops.
+    if (entry.from.ended !== undefined) return null
+    // Cross-host messages are reported by the origin host's SessionDispatcher, not locally.
+    if (entry.from.hostId) return null
+    // Synthetic Kettu event entries (inbox answers, decision/file-access prompts) never report.
+    if (entry.from.event !== undefined) return null
+    const starterId = entry.from.sessionId
+    if (!starterId || starterId === live.id) return null
+    if (entry.from.report === false) return null
+    if (
+      live.record.origin === 'bot_work' &&
+      (this.deps.botWorkReportsTo?.(live.id, starterId) ||
+        (live.record.bot?.botId !== undefined && entry.from.bot?.id === live.record.bot.botId))
+    ) {
+      return null
+    }
+    return {
+      starterId,
+      senderKey: `${entry.from.hostId ?? ''}\0${starterId}`,
+    }
+  }
+
+  /**
+   * Records a reportable user entry id on the active turn in chronological order. A later
+   * `report: false` steer is ignored and never cancels an earlier `report: true` subscription
+   * from the same or another sender.
+   */
+  private recordTurnReportEntry(live: Live, turn: Turn, entryId: string | null): void {
+    if (entryId === null || turn.ended) return
+    if (!this.reportableCallerOf(live, entryId)) return
+    const list = (turn.reportEntryIds ??= [])
+    if (!list.includes(entryId)) list.push(entryId)
+  }
+
+  /**
+   * Resolves the ordered, sender-deduplicated local report targets for `turn`: keeps the latest
+   * eligible entry per `(hostId, sessionId)` sender while preserving first-seen sender order and
+   * ordering `startedBy` first when present.
+   */
+  private turnReportTargets(live: Live, turn: Turn): Array<{ starterId: string; entryId: string }> {
+    const candidates: string[] = []
+    if (turn.entryId !== null && !turn.reportEntryIds?.includes(turn.entryId)) {
+      candidates.push(turn.entryId)
+    }
+    if (turn.reportEntryIds) candidates.push(...turn.reportEntryIds)
+    if (candidates.length === 0) return []
+
+    const bySender = new Map<string, { starterId: string; entryId: string }>()
+    for (const entryId of candidates) {
+      const target = this.reportableCallerOf(live, entryId)
+      if (!target) continue
+      bySender.set(target.senderKey, { starterId: target.starterId, entryId })
+    }
+    if (bySender.size === 0) return []
+
+    const targets = [...bySender.values()]
+    const startedBy = live.record.startedBy
+    if (startedBy && targets.length > 1) {
+      const idx = targets.findIndex((target) => target.starterId === startedBy)
+      if (idx > 0) {
+        const [starter] = targets.splice(idx, 1)
+        targets.unshift(starter!)
+      }
+    }
+    return targets
+  }
+
+  /**
+   * Tells every local caller session that asked for a report on this turn (its opening prompt or
+   * any steered inter-session follow-up without `report: false`) that the turn ended. Not while
+   * the session closes, which the user or the host chose.
    */
   private reportTurn(
     live: Live,
@@ -48763,58 +50817,50 @@ export class SessionManager {
     stopReason: StopReason | null,
     failure: SessionEndedFailure | null = null,
   ): void {
-    if (turn.suppressReport) return
-    const entryId = turn.reportEntryId ?? turn.entryId
-    if (entryId === null || this.stopped || live.closing) return
-    const entry = live.thread.byId[entryId]
-    if (entry?.kind !== 'user' || !entry.from) return
-    // 回报消息本身唤醒的一轮绝不反向回报给回报者，避免会话间双向回报乒乓。
-    if (entry.from.ended !== undefined) return
-    // 跨主机来源的消息由发起方主机的 SessionDispatcher 负责回报，本机仅直接回报同机源会话。
-    if (entry.from.hostId) return
-    const starterId = entry.from.sessionId
-    if (!starterId || starterId === live.id) return
-    if (entry.from.report === false) return
-    if (
-      live.record.origin === 'bot_work' &&
-      (this.deps.botWorkReportsTo?.(live.id, starterId) ||
-        (live.record.bot?.botId !== undefined && entry.from.bot?.id === live.record.bot.botId))
-    ) {
-      return
-    }
+    if (turn.suppressReport || this.stopped || live.closing) return
+    const targets = this.turnReportTargets(live, turn)
+    if (targets.length === 0) return
+
     const agent = this.agentName(live.id)
     const completedAt = this.now()
-    const round = turnRoundOf(live.thread, entryId)
-    const pos = live.positions.get(entryId)
     const endedFailure =
       stopReason === null ? sanitizeSessionEndedFailure(failure, completedAt) : null
-    this.reportsOwed.set(starterId, (this.reportsOwed.get(starterId) ?? 0) + 1)
-    const from: FromSession = {
-      sessionId: live.id,
-      title: this.toolName(live.id),
-      ended: {
-        agent,
-        stopReason,
-        ...(round !== undefined ? { round } : {}),
-        completedAt,
-        entryId,
-        ...(pos !== undefined ? { pos } : {}),
-        ...(endedFailure
-          ? {
-              failureReason: endedFailure.reason,
-              ...(endedFailure.retryAt !== undefined ? { retryAt: endedFailure.retryAt } : {}),
-            }
-          : {}),
-      },
-    }
     const stopEpoch = this.reportStopEpoch.get(live.id) ?? 0
     const isStillValid = (): boolean => (this.reportStopEpoch.get(live.id) ?? 0) === stopEpoch
+
+    const planned = targets.map(({ starterId, entryId }) => {
+      const round = turnRoundOf(live.thread, entryId)
+      const pos = live.positions.get(entryId)
+      this.reportsOwed.set(starterId, (this.reportsOwed.get(starterId) ?? 0) + 1)
+      const from: FromSession = {
+        sessionId: live.id,
+        title: this.toolName(live.id),
+        ended: {
+          agent,
+          stopReason,
+          ...(round !== undefined ? { round } : {}),
+          completedAt,
+          entryId,
+          ...(pos !== undefined ? { pos } : {}),
+          ...(endedFailure
+            ? {
+                failureReason: endedFailure.reason,
+                ...(endedFailure.retryAt !== undefined ? { retryAt: endedFailure.retryAt } : {}),
+              }
+            : {}),
+        },
+      }
+      return { starterId, round, from }
+    })
+
     queueMicrotask(() => {
       if (!isStillValid()) {
-        const owed = (this.reportsOwed.get(starterId) ?? 1) - 1
-        if (owed > 0) this.reportsOwed.set(starterId, owed)
-        else this.reportsOwed.delete(starterId)
-        this.touch(starterId)
+        for (const { starterId } of planned) {
+          const owed = (this.reportsOwed.get(starterId) ?? 1) - 1
+          if (owed > 0) this.reportsOwed.set(starterId, owed)
+          else this.reportsOwed.delete(starterId)
+          this.touch(starterId)
+        }
         return
       }
       // Snapshot pending work after finishTurn/endTurn finish synchronously so cancelled blocking
@@ -48826,20 +50872,22 @@ export class SessionManager {
             waitingRequests: this.waitingRequestsOf(currentRecord, currentLive),
           })
         : null
-      const text = reportText(agent, live.id, stopReason, round, endedFailure, { pendingWork })
-      void this.deliverReport(starterId, text, from, isStillValid)
-        .catch((error: unknown) => {
-          this.deps.diagnostics.log(
-            'warn',
-            `Could not report to session ${starterId}: ${(error as Error).message}`,
-          )
-        })
-        .finally(() => {
-          const owed = (this.reportsOwed.get(starterId) ?? 1) - 1
-          if (owed > 0) this.reportsOwed.set(starterId, owed)
-          else this.reportsOwed.delete(starterId)
-          this.touch(starterId)
-        })
+      for (const { starterId, round, from } of planned) {
+        const text = reportText(agent, live.id, stopReason, round, endedFailure, { pendingWork })
+        void this.deliverReport(starterId, text, from, isStillValid)
+          .catch((error: unknown) => {
+            this.deps.diagnostics.log(
+              'warn',
+              `Could not report to session ${starterId}: ${(error as Error).message}`,
+            )
+          })
+          .finally(() => {
+            const owed = (this.reportsOwed.get(starterId) ?? 1) - 1
+            if (owed > 0) this.reportsOwed.set(starterId, owed)
+            else this.reportsOwed.delete(starterId)
+            this.touch(starterId)
+          })
+      }
     })
   }
 
@@ -49012,25 +51060,8 @@ export class SessionManager {
   private isProjectArchived(
     record: Pick<SessionRecord, 'projectPath' | 'projectOwner' | 'scratch'>,
   ): boolean {
-    const { projectPath } = record
     if (this.isScratchRecord(record)) return false
-    const { projects, platform } = this.deps
-    if (typeof projects.find === 'function') {
-      const owner =
-        projects.find(projectPath) ??
-        (record.projectOwner !== undefined ? projects.findPrimary(record.projectOwner) : undefined)
-      return owner?.archivedAt != null
-    }
-    const owner = projects
-      .list()
-      .find(
-        (project) =>
-          samePath(project.path, projectPath, platform) ||
-          (project.folders?.some((folder) => samePath(folder, projectPath, platform)) ?? false) ||
-          (record.projectOwner !== undefined &&
-            samePath(project.path, record.projectOwner, platform)),
-      )
-    return owner?.archivedAt != null
+    return this.owningProjectOf(record)?.archivedAt != null
   }
 
   /**
@@ -49086,6 +51117,7 @@ export class SessionManager {
       ...(kept && kept.length > 0 ? { kept: kept.map((entry) => ({ ...entry })) } : {}),
       state,
       ...(failure ? { failure } : {}),
+      ...(worktree.externalWorktree ? { externalWorktree: true as const } : {}),
     }
   }
 
@@ -49147,6 +51179,13 @@ export class SessionManager {
       this.missingWorktrees.delete(key)
       return targetCwd
     }
+    if (worktree.externalWorktree === true || live.record.externalWorktree === true) {
+      this.missingWorktrees.add(key)
+      throw new HostError('restricted', t('session.importCwdMissing', { path: targetCwd }), {
+        worktreeGone: true,
+        externalWorktree: true,
+      })
+    }
     const manager = this.deps.worktrees
     if (!manager) throw new HostError('restricted', t('session.worktreeGone'))
     try {
@@ -49178,7 +51217,7 @@ export class SessionManager {
   private async recoverGoneWorktree(live: Live, hintText?: string): Promise<WorktreeRecord> {
     const { record } = live
     const previous = record.worktree
-    if (!previous || isWorktreeUnreadable(previous)) {
+    if (!previous || isWorktreeUnreadable(previous) || isExternalWorktreeRecord(record)) {
       throw new HostError('restricted', t('session.worktreeGone'), { worktreeGone: true })
     }
     const manager = this.deps.worktrees
@@ -49298,6 +51337,7 @@ export class SessionManager {
 
   /** Removes a worktree made for a session that never came to be, when nothing is in it yet. */
   private async discardWorktree(projectPath: string, worktree: WorktreeRecord): Promise<void> {
+    if (worktree.externalWorktree === true) return
     const manager = this.deps.worktrees
     if (!manager) return
     try {
@@ -49363,6 +51403,69 @@ export class SessionManager {
       if (pathKey(record.worktree.path, this.deps.platform) === key) out.push(record)
     }
     return out
+  }
+
+  /**
+   * Validates an explicit `sessions.create({ worktree: { path } })` request against existing
+   * Kettu-managed worktree users: accepts only when `worktreeUsers(path)` is non-empty, belongs to
+   * the same project, and the worktree is neither removed, missing, nor failed.
+   */
+  private async resolveRequestedExistingWorktree(
+    projectPath: string,
+    rawPath: string,
+  ): Promise<WorktreeRecord> {
+    const { platform } = this.deps
+    let users = this.worktreeUsers(rawPath).filter((user) => !this.live.get(user.id)?.prepared)
+    if (users.length === 0) {
+      const canonical = await this.deps.projects.resolveDirectory(rawPath).catch(() => null)
+      if (canonical && canonical !== rawPath) {
+        users = this.worktreeUsers(canonical).filter((user) => !this.live.get(user.id)?.prepared)
+      }
+    }
+    if (users.length === 0) {
+      throw notFound(t('session.worktreeNotFound'))
+    }
+    const targetOwner = this.projectOwnerOf(projectPath) ?? projectPath
+    const matchingProject = users.filter((user) => {
+      if (samePath(user.projectPath, projectPath, platform)) return true
+      const userOwner =
+        user.projectOwner ?? this.projectOwnerOf(user.projectPath) ?? user.projectPath
+      return samePath(userOwner, targetOwner, platform)
+    })
+    if (matchingProject.length === 0) {
+      throw invalidParams(t('worktree.notOfProject'))
+    }
+    const chosen =
+      matchingProject.find(
+        (user) => !this.isArchived(user) && samePath(user.projectPath, projectPath, platform),
+      ) ??
+      matchingProject.find((user) => !this.isArchived(user)) ??
+      matchingProject.find((user) => samePath(user.projectPath, projectPath, platform)) ??
+      matchingProject[0]!
+    const source = chosen.worktree!
+    const summary = this.worktreeSummary(source)
+    if (summary.state === 'removed' || summary.state === 'gone') {
+      throw new HostError('restricted', t('session.worktreeRemoved'))
+    }
+    if (summary.state === 'setup-failed') {
+      throw new HostError('conflict', t('session.worktreeSetupFailed'))
+    }
+    if (summary.state === 'missing') {
+      throw notFound(t('session.worktreeMissing'))
+    }
+    const targetCwd = source.cwd ?? source.path
+    const foldersExist =
+      (await isFolder(source.path)) && (targetCwd === source.path || (await isFolder(targetCwd)))
+    const intact =
+      foldersExist &&
+      (this.deps.worktrees?.isIntact ? await this.deps.worktrees.isIntact(source) : true)
+    if (!intact) {
+      const key = pathKey(source.path, platform)
+      this.missingWorktrees.add(key)
+      for (const user of this.worktreeUsers(source.path)) this.touch(user.id)
+      throw notFound(t('session.worktreeMissing'))
+    }
+    return cloneWorktreeRecord(source)
   }
 
   /**
@@ -49643,6 +51746,14 @@ export class SessionManager {
     return { ...state, others }
   }
 
+  /** Throws `restricted` if `sessionId` is an imported external worktree (never eligible for cleanup). */
+  assertNotExternalWorktree(sessionId: string): void {
+    const record = this.recordOf(sessionId)
+    if (isExternalWorktreeRecord(record)) {
+      throw new HostError('restricted', t('session.externalWorktreeProtected'))
+    }
+  }
+
   /**
    * Removes the session's worktree, and its branch when asked and safe, once its sessions' agents
    * have stopped. `expected` is what the user was shown: anything changed since stops it.
@@ -49654,6 +51765,9 @@ export class SessionManager {
     reason = 'manual',
   ): Promise<SessionSummary> {
     const record = this.recordOf(sessionId)
+    if (isExternalWorktreeRecord(record)) {
+      throw new HostError('restricted', t('session.externalWorktreeProtected'))
+    }
     const { worktree } = record
     const manager = this.deps.worktrees
     if (!worktree || worktree.path === '' || worktree.removed !== undefined || !manager) {
@@ -49752,6 +51866,9 @@ export class SessionManager {
     if (!worktree || worktree.path === '' || worktree.removed !== undefined || !manager) {
       throw notFound(t('session.noWorktree'))
     }
+    if (isExternalWorktreeRecord(record)) {
+      throw new HostError('restricted', t('session.externalWorktreeProtected'))
+    }
     if (!worktree.repositories || worktree.repositories.length === 0) {
       throw invalidParams(t('worktree.notTaskFolder'))
     }
@@ -49809,6 +51926,9 @@ export class SessionManager {
     const record = this.recordOf(sessionId)
     const { worktree } = record
     if (!worktree || worktree.removed !== undefined) throw notFound(t('session.noWorktree'))
+    if (isExternalWorktreeRecord(record)) {
+      throw new HostError('restricted', t('session.externalWorktreeProtected'))
+    }
     if (this.deps.worktrees?.isPreparing(worktree.path)) return
     this.prepareWorktree(record.projectPath, worktree)
   }
@@ -49818,6 +51938,9 @@ export class SessionManager {
     const record = this.recordOf(sessionId)
     const { worktree } = record
     if (!worktree || worktree.removed !== undefined) throw notFound(t('session.noWorktree'))
+    if (isExternalWorktreeRecord(record)) {
+      throw new HostError('restricted', t('session.externalWorktreeProtected'))
+    }
     this.deps.worktrees?.stop(worktree.path)
     this.afterBranchName(record.projectPath, worktree.path, () => {
       this.preparing.delete(pathKey(worktree.path, this.deps.platform))
@@ -49849,7 +51972,9 @@ export class SessionManager {
       seen.add(key)
       if (await isFolder(worktree.path)) continue
       this.missingWorktrees.add(key)
-      await this.deps.worktrees?.prune(record.projectPath, worktree).catch(() => {})
+      if (!isExternalWorktreeRecord(record)) {
+        await this.deps.worktrees?.prune(record.projectPath, worktree).catch(() => {})
+      }
       for (const user of this.worktreeUsers(worktree.path)) this.touch(user.id)
     }
   }
@@ -49887,9 +52012,18 @@ export class SessionManager {
     const { projectPath } = record
     const { projects, platform } = this.deps
     if (typeof projects.find === 'function') {
+      const hasFindPrimary = typeof projects.findPrimary === 'function'
+      const explicitOwner =
+        hasFindPrimary && record.projectOwner !== undefined
+          ? projects.findPrimary(record.projectOwner)
+          : undefined
       const owner =
+        (hasFindPrimary ? projects.findPrimary(projectPath) : undefined) ??
+        (explicitOwner?.folders?.some((folder) => samePath(folder, projectPath, platform))
+          ? explicitOwner
+          : undefined) ??
         projects.find(projectPath) ??
-        (record.projectOwner !== undefined ? projects.findPrimary(record.projectOwner) : undefined)
+        explicitOwner
       // Never auto-register a Bot workspace or extra folder as a sidebar project on unarchive.
       const isBotNonProject =
         record.origin === 'bot_work' || (record.origin === 'routine' && record.bot !== undefined)
@@ -49903,15 +52037,7 @@ export class SessionManager {
         projects.unarchive(owner)
       }
     } else {
-      const listed = projects
-        .list()
-        .some(
-          (project) =>
-            samePath(project.path, projectPath, platform) ||
-            (project.folders?.some((folder) => samePath(folder, projectPath, platform)) ?? false) ||
-            (record.projectOwner !== undefined &&
-              samePath(project.path, record.projectOwner, platform)),
-        )
+      const listed = this.owningProjectOf(record) !== undefined
       if (
         !listed &&
         !this.isScratchRecord(record) &&
@@ -50078,7 +52204,11 @@ export class SessionManager {
    * Closes sessions in order; none of them takes updates once this starts. Those `kept` store
    * their threads first; the others are on their way out of the index.
    */
-  private async closeAll(records: readonly SessionRecord[], kept: boolean): Promise<void> {
+  private async closeAll(
+    records: readonly SessionRecord[],
+    kept: boolean,
+    options?: { preserveOutsideTail?: boolean },
+  ): Promise<void> {
     this.endSide(
       records.map((record) => record.id),
       false,
@@ -50106,7 +52236,7 @@ export class SessionManager {
       for (const record of records) {
         const prior = prev.get(record.id)
         if (prior) await prior
-        await this.closeOne(record.id, kept)
+        await this.closeOne(record.id, kept, options)
       }
     } finally {
       for (const id of tracked) {
@@ -50116,7 +52246,11 @@ export class SessionManager {
     }
   }
 
-  private async closeOne(sessionId: string, kept: boolean): Promise<void> {
+  private async closeOne(
+    sessionId: string,
+    kept: boolean,
+    options?: { preserveOutsideTail?: boolean },
+  ): Promise<void> {
     const live = this.live.get(sessionId)
     if (!live) return
     live.handoffGeneration = (live.handoffGeneration ?? 0) + 1
@@ -50157,8 +52291,13 @@ export class SessionManager {
     }
     this.endCallsRunningOn(live)
     if (kept) {
-      // Pi 会话关闭释放后刷新 JSONL 尾部基线，避免将 Kettu 自身写入误判为外部追加。
-      if (harnessOf(live.record.agentId) === 'pi') {
+      // Refresh the JSONL tail baseline after closing a connected Codex/Pi session so Kettu's own
+      // writes are never mistaken for external appends, unless closing to resync outside writes.
+      if (
+        !options?.preserveOutsideTail &&
+        connection !== null &&
+        this.usesTailBaseline(harnessOf(live.record.agentId))
+      ) {
         await this.noteOutsideTail(live.record)
       }
       // 落盘前兜底结算任何残留的 bot_target_access 卡片，确保关闭后的持久化状态不含 outcome=null。
@@ -50765,6 +52904,7 @@ export class SessionManager {
   private forget(sessionId: string, portIds?: readonly string[]): void {
     this.endSide([sessionId], true)
     void this.discardHeldUnqueued(sessionId)
+    this.discardHeldEdit(sessionId)
     const record = this.live.get(sessionId)?.record ?? this.records.get(sessionId)
     const hadPrefix =
       record?.promptPrefixRef !== undefined || record?.promptPrefixSnapshot !== undefined
@@ -50786,6 +52926,10 @@ export class SessionManager {
     const pendingTitleSync = this.upstreamTitleSyncs.get(sessionId)
     if (pendingTitleSync) pendingTitleSync.pending = null
     this.lastSyncedUpstreamTitles.delete(sessionId)
+    const queuePrefix = `${sessionId}\0`
+    for (const key of this.queueRequestsCompleted.keys()) {
+      if (key.startsWith(queuePrefix)) this.queueRequestsCompleted.delete(key)
+    }
     if (record?.origin === 'routine') this.deps.routine?.current?.sessionGone(sessionId)
     if (record?.origin === 'task') this.deps.task?.current?.sessionGone(sessionId)
     this.resolveAutoFixTurn(sessionId, { ok: false, error: 'Session closed' })
@@ -50818,6 +52962,34 @@ export class SessionManager {
     this.removeThreads([...ids])
   }
 
+  /** Whether a session belongs to the project rooted at `projectPath` under primary-path precedence. */
+  private sessionBelongsToProjectRoot(
+    item: {
+      projectPath: string
+      projectOwner?: string | null
+      scratch?: boolean
+    },
+    primaryKey: string,
+    fallbackKeys: ReadonlySet<string>,
+  ): boolean {
+    if (item.scratch === true || this.isScratchRecord({ projectPath: item.projectPath })) {
+      return false
+    }
+    const owner = this.owningProjectOf({
+      projectPath: item.projectPath,
+      ...(item.projectOwner ? { projectOwner: item.projectOwner } : {}),
+    })
+    if (owner) {
+      return pathKey(owner.path, this.deps.platform) === primaryKey
+    }
+    return (
+      fallbackKeys.has(pathKey(item.projectPath, this.deps.platform)) ||
+      (item.projectOwner !== undefined &&
+        item.projectOwner !== null &&
+        pathKey(item.projectOwner, this.deps.platform) === primaryKey)
+    )
+  }
+
   /**
    * Stops live and prepared sessions belonging to a project while keeping its session index,
    * thread history, and per-session archive state intact.
@@ -50828,10 +53000,11 @@ export class SessionManager {
       primaryKey,
       ...extraFolders.map((folder) => pathKey(folder, this.deps.platform)),
     ])
-    const belongs = (item: Pick<SessionRecord, 'projectPath' | 'projectOwner'>): boolean =>
-      keys.has(pathKey(item.projectPath, this.deps.platform)) ||
-      (item.projectOwner !== undefined &&
-        pathKey(item.projectOwner, this.deps.platform) === primaryKey)
+    const belongs = (item: {
+      projectPath: string
+      projectOwner?: string | null
+      scratch?: boolean
+    }): boolean => this.sessionBelongsToProjectRoot(item, primaryKey, keys)
     await Promise.all(
       [...this.live.values()]
         .filter((l) => l.prepared && belongs(l.record))
@@ -50860,10 +53033,11 @@ export class SessionManager {
       primaryKey,
       ...extraFolders.map((folder) => pathKey(folder, this.deps.platform)),
     ])
-    const belongs = (item: Pick<SessionRecord, 'projectPath' | 'projectOwner'>): boolean =>
-      keys.has(pathKey(item.projectPath, this.deps.platform)) ||
-      (item.projectOwner !== undefined &&
-        pathKey(item.projectOwner, this.deps.platform) === primaryKey)
+    const belongs = (item: {
+      projectPath: string
+      projectOwner?: string | null
+      scratch?: boolean
+    }): boolean => this.sessionBelongsToProjectRoot(item, primaryKey, keys)
     const resolveRoot = (record: SessionRecord): SessionRecord => {
       let current = record
       const visited = new Set<string>([current.id])
@@ -51037,6 +53211,97 @@ export class SessionManager {
     )
   }
 
+  /**
+   * Looks up whether an external session has already been imported into Kettu (Tier A native,
+   * Tier B resumable, or Tier C replica) using canonical `(harnessId, canonicalConfigDir, nativeSessionId)`.
+   */
+  findImportedSession(lookup: {
+    harnessId: HarnessId
+    agentId: AgentId | null
+    canonicalConfigDir: string
+    nativeSessionId: string
+    remoteSessionId?: string | null
+    requireTargetAgent?: boolean
+  }): ImportedLookupMatch | null {
+    const matchIds = new Set<string>([lookup.nativeSessionId])
+    if (lookup.remoteSessionId) matchIds.add(lookup.remoteSessionId)
+    const lookupDirKey = canonicalConfigDirKey(lookup.canonicalConfigDir, this.deps.platform)
+
+    for (const record of this.allRecords()) {
+      // 1. Direct match by agentId + acpSessionId (Tier A & Tier B).
+      if (
+        lookup.agentId &&
+        record.agentId === lookup.agentId &&
+        record.acpSessionId !== '' &&
+        matchIds.has(record.acpSessionId)
+      ) {
+        return { sessionId: record.id, projectPath: record.projectPath }
+      }
+      // 2. Match via earlier agents list.
+      if (
+        lookup.agentId &&
+        record.earlier?.some(
+          (item) =>
+            item.agentId === lookup.agentId &&
+            item.acpSessionId !== '' &&
+            matchIds.has(item.acpSessionId),
+        )
+      ) {
+        return { sessionId: record.id, projectPath: record.projectPath }
+      }
+      // 3. Match via persisted Session Import 2.0 provenance (Tier B & Tier C replica/switch-agent).
+      if (
+        record.importInfo?.sourceHarness === lookup.harnessId &&
+        record.importInfo.sourceSessionId &&
+        matchIds.has(record.importInfo.sourceSessionId)
+      ) {
+        if (lookup.requireTargetAgent && lookup.agentId && record.agentId !== lookup.agentId) {
+          continue
+        }
+        const storedDirKey = record.importInfo.sourceConfigDir
+          ? canonicalConfigDirKey(record.importInfo.sourceConfigDir, this.deps.platform)
+          : ''
+        if (!storedDirKey || !lookupDirKey || storedDirKey === lookupDirKey) {
+          return { sessionId: record.id, projectPath: record.projectPath }
+        }
+      }
+    }
+    return null
+  }
+
+  /** Unified Session Import 2.0 dual-channel discovery across harnesses and config directories. */
+  async discoverImportable(
+    params: DiscoverImportableParams = {},
+  ): Promise<DiscoverImportableResult> {
+    if (!this.deps.importDiscovery) {
+      return {
+        sessions: [],
+        projects: [],
+        unregisteredConfigDirs: [],
+        warnings: [],
+        total: 0,
+        nextCursor: null,
+      }
+    }
+    return this.deps.importDiscovery.discover(params)
+  }
+
+  /** Ephemeral on-demand preview for a candidate session (never persisted or logged). */
+  async previewImportable(params: PreviewImportableParams): Promise<SessionImportPreview> {
+    if (!this.deps.importDiscovery) {
+      throw notFound(t('session.notInAgent', { agent: params.harnessId }))
+    }
+    const preview = await this.deps.importDiscovery.preview(params)
+    if (!preview) {
+      const label =
+        params.agentId && this.deps.agents.has(params.agentId)
+          ? this.deps.agents.name(params.agentId)
+          : params.harnessId
+      throw notFound(t('session.notInAgent', { agent: label }))
+    }
+    return preview
+  }
+
   async listImportable(
     agentId: AgentId,
     projectPath: string,
@@ -51044,6 +53309,70 @@ export class SessionManager {
     allFolders = false,
   ): Promise<{ sessions: ImportableSession[]; nextCursor: string | null }> {
     const canonical = await this.deps.projects.resolveDirectory(projectPath)
+    const harness = harnessOf(agentId)
+
+    // Primary channel: read-only disk discovery (no agent process spawn, unlocks allFolders & ZCode).
+    if (this.deps.importDiscovery && supportsDiskDiscovery(harness)) {
+      const diskPage = await this.deps.importDiscovery.listForAgent({
+        agentId,
+        projectPath: canonical,
+        allFolders,
+        cursor,
+      })
+      const runtime = this.deps.agents.runtime(agentId)
+      const protocolOnlyFallbackNeeded =
+        diskPage.sessions.length === 0 &&
+        cursor === null &&
+        harness !== 'zcode' &&
+        harness !== 'cline' &&
+        harness !== 'cursor' &&
+        (!runtime || runtime.init.capabilities.listSessions)
+
+      if (!protocolOnlyFallbackNeeded) {
+        for (const item of diskPage.sessions) {
+          this.remember(agentId, {
+            sessionId: item.acpSessionId,
+            title: item.title,
+            updatedAt: item.updatedAt,
+            cwd: item.cwd ?? canonical,
+          })
+        }
+        return {
+          sessions: diskPage.sessions.map((item): ImportableSession => ({
+            acpSessionId: item.acpSessionId,
+            title: isIgnoredCodexTitle(agentId, item.title) ? null : sanitizedTitle(item.title),
+            updatedAt: item.updatedAt,
+            imported: item.imported,
+            ...(item.cwd ? { cwd: item.cwd } : {}),
+            ...(item.importedProjectPath ? { importedProjectPath: item.importedProjectPath } : {}),
+            ...(item.cache !== undefined ? { cache: item.cache } : {}),
+            ...(item.held !== undefined ? { held: item.held } : {}),
+            harnessId: item.harnessId,
+            ...(item.createdAt !== null ? { createdAt: item.createdAt } : {}),
+            ...(item.firstPrompt !== null ? { firstPrompt: item.firstPrompt } : {}),
+            ...(item.model !== null ? { model: item.model } : {}),
+            ...(item.messageCount !== null ? { messageCount: item.messageCount } : {}),
+            ...(item.configDir !== null ? { configDir: item.configDir } : {}),
+            canonicalConfigDir: item.canonicalConfigDir,
+            ...(item.unregisteredConfigDir ? { unregisteredConfigDir: true } : {}),
+            ...(item.attributedProjectPath
+              ? { attributedProjectPath: item.attributedProjectPath }
+              : {}),
+            ...(item.worktreePath ? { worktreePath: item.worktreePath } : {}),
+            ...(item.worktreeBranch ? { worktreeBranch: item.worktreeBranch } : {}),
+            ...(item.externalWorktree ? { externalWorktree: true } : {}),
+            tier: item.tier,
+            ...(item.historyInOriginalTool ? { historyInOriginalTool: true } : {}),
+            ...(item.remoteSessionId ? { remoteSessionId: item.remoteSessionId } : {}),
+            channel: item.channel,
+            dedupeKey: item.dedupeKey,
+            ...(!item.cwdExists && item.cwd ? { cwdMissing: true } : {}),
+          })),
+          nextCursor: diskPage.nextCursor,
+        }
+      }
+    }
+
     const runtime = await this.deps.agents.ensureReady(agentId)
     if (!runtime.init.capabilities.listSessions) {
       throw new HostError(
@@ -51093,7 +53422,10 @@ export class SessionManager {
         return cwd === item.cwd ? item : { ...item, cwd }
       })
       for (const item of sessions) this.remember(agentId, item)
-      nextCursor = page.nextCursor
+      nextCursor = page.nextCursor || null
+      if (nextCursor !== null && seenCursors.has(nextCursor)) {
+        nextCursor = null
+      }
       if (listAll) {
         matched.push(...sessions)
         break
@@ -51184,17 +53516,269 @@ export class SessionManager {
     }
   }
 
-  async importSession(params: {
-    agentId: AgentId
-    projectPath: string
-    acpSessionId: string
-    fork?: boolean
-  }): Promise<SessionSummary> {
-    if (!this.deps.agents.has(params.agentId))
+  /**
+   * Seeds persisted thread entries for Tier B resumable placeholders and Tier C transcript
+   * replicas so opening displays immediately without spawning an agent process.
+   */
+  private async seedImportedThread(
+    record: SessionRecord,
+    turns: readonly DiskReplicaTurn[],
+    options: {
+      tier: 'resumable' | 'replica'
+      sourceLabel: string
+      takeoverEntryId?: string
+    },
+  ): Promise<void> {
+    const store = this.deps.threads
+    if (!store) return
+    const entries: PositionedEntry[] = []
+    let seq = 1
+    const push = (entry: ThreadEntry): void => {
+      entries.push({ pos: seq++, entry })
+    }
+
+    if (options.tier === 'resumable') {
+      push({
+        kind: 'notice',
+        id: `imp-n-${seq}`,
+        severity: 'info',
+        title: t('session.importedResumableTitle', { agent: options.sourceLabel }),
+        description: t('session.importedResumableDescription', { agent: options.sourceLabel }),
+        cause: 'imported_resumable',
+      })
+    } else {
+      push({
+        kind: 'notice',
+        id: `imp-n-${seq}`,
+        severity: 'info',
+        title: t('session.importedReplicaTitle', { agent: options.sourceLabel }),
+        description: t('session.importedReplicaDescription', { agent: options.sourceLabel }),
+        cause: 'imported_replica',
+      })
+    }
+
+    for (const turn of turns) {
+      const text = turn.text.trim()
+      if (!text) continue
+      if (turn.role === 'user') {
+        push({
+          kind: 'user',
+          id: `imp-u-${seq}`,
+          content: [{ type: 'text', text }],
+          ...(turn.at !== undefined ? { at: turn.at } : {}),
+        })
+      } else {
+        push({
+          kind: 'agent',
+          id: `imp-a-${seq}`,
+          markdown: text,
+          attachments: [],
+          streaming: false,
+          ...(turn.at !== undefined ? { at: turn.at } : {}),
+        })
+      }
+    }
+
+    if (options.tier === 'replica' && options.takeoverEntryId) {
+      const lastEntryId = entries[entries.length - 1]?.entry.id ?? null
+      const turnCount = turns.filter((turn) => turn.role === 'user').length
+      push({
+        kind: 'takeover',
+        id: options.takeoverEntryId,
+        agentId: record.agentId,
+        turns: turnCount,
+        omitted: 0,
+        carried: '',
+        after: lastEntryId,
+      })
+    }
+
+    const view = this.closedView(record)
+    await store.write(record.id, {
+      head: { agentId: record.agentId, acpSessionId: record.acpSessionId },
+      entries,
+      session: storedSession(view, null),
+      replace: true,
+      checkpoint: true,
+    })
+  }
+
+  async importSession(params: SessionImportParams): Promise<SessionSummary> {
+    const targetAgentId: AgentId = params.continueWithAgentId ?? params.agentId
+    if (!this.deps.agents.has(targetAgentId)) {
+      throw invalidParams(t('agent.unknown', { agent: targetAgentId }))
+    }
+    this.deps.agents.assertEnabled(targetAgentId)
+    if (!this.deps.agents.has(params.agentId) && params.continueWithAgentId === undefined) {
       throw invalidParams(t('agent.unknown', { agent: params.agentId }))
-    this.deps.agents.assertEnabled(params.agentId)
-    const projectPath = await this.deps.projects.resolveDirectory(params.projectPath)
-    const existing = this.findByAcp(params.agentId, params.acpSessionId)
+    }
+
+    const sourceHarnessId: HarnessId = params.sourceHarnessId ?? harnessOf(params.agentId)
+    const switchingAgent =
+      params.continueWithAgentId !== undefined &&
+      (params.continueWithAgentId !== params.agentId ||
+        harnessOf(params.continueWithAgentId) !== sourceHarnessId ||
+        params.configDir !== undefined)
+    const autoAddProject = params.autoAddProject !== false
+
+    // Resolve candidate from disk/cache first (no protocol re-pagination per item).
+    const candidate = this.deps.importDiscovery
+      ? await this.deps.importDiscovery.resolveCandidate({
+          harnessId: sourceHarnessId,
+          agentId: this.deps.agents.has(params.agentId) ? params.agentId : null,
+          configDir: params.configDir ?? null,
+          nativeSessionId: params.acpSessionId,
+        })
+      : null
+
+    // Guard unregistered isolated config directories unless continuing as a Tier C replica.
+    if (
+      candidate?.session.unregisteredConfigDir &&
+      params.tier !== 'replica' &&
+      !switchingAgent &&
+      !params.replica
+    ) {
+      throw new HostError(
+        'restricted',
+        t('session.unregisteredConfigDir', {
+          agent: sourceHarnessId,
+          path: candidate.session.configDir ?? '',
+        }),
+        {
+          importCode: 'unregistered_config_dir',
+          configDir: candidate.session.configDir,
+        },
+      )
+    }
+
+    // Decide effective import tier: Tier A (native), Tier B (resumable), or Tier C (replica).
+    const requestedTier: SessionImportTier | null = params.tier ?? null
+    let effectiveTier: SessionImportTier
+    if (requestedTier) {
+      effectiveTier = requestedTier
+    } else if (
+      switchingAgent ||
+      params.replica !== undefined ||
+      candidate?.session.unregisteredConfigDir
+    ) {
+      effectiveTier = 'replica'
+    } else if (
+      sourceHarnessId === 'zcode' ||
+      candidate?.session.tier === 'resumable' ||
+      params.remoteSessionId !== undefined
+    ) {
+      effectiveTier = 'resumable'
+    } else if (candidate?.session.tier === 'replica') {
+      effectiveTier = 'replica'
+    } else {
+      effectiveTier = 'native'
+    }
+
+    // Resolve execution directory & main project attribution (strictly read-only `.git` check).
+    const rawExecCwd = params.overrideCwd ?? candidate?.session.cwd ?? params.projectPath ?? null
+    if (!rawExecCwd) {
+      throw invalidParams('projectPath or overrideCwd is required')
+    }
+
+    let execCwd: string
+    let attributedProjectPath: string
+    let externalWorktreeRecord: WorktreeRecord | undefined
+
+    const execAttr = await attributeDirectory(rawExecCwd, this.deps.platform)
+    if (!execAttr.cwdExists) {
+      if (candidate === null && params.overrideCwd === undefined) {
+        // Classic v1 `sessions.import` (or unit tests with mocked project directories): let
+        // `projects.resolveDirectory` own existence checks and canonicalization.
+        execCwd = await this.deps.projects.resolveDirectory(rawExecCwd)
+        attributedProjectPath = params.projectPath
+          ? await this.deps.projects.resolveDirectory(params.projectPath)
+          : execCwd
+      } else if (params.projectPath && params.overrideCwd === undefined) {
+        // If caller passed an explicit existing `projectPath` while discovered `cwd` is gone,
+        // allow Tier C replica import under `projectPath`, otherwise report structured `cwd_missing`.
+        const fallbackAttr = await attributeDirectory(params.projectPath, this.deps.platform)
+        if (
+          fallbackAttr.cwdExists &&
+          (effectiveTier === 'replica' || params.replica !== undefined)
+        ) {
+          execCwd = await this.deps.projects.resolveDirectory(params.projectPath)
+          attributedProjectPath = fallbackAttr.externalWorktree
+            ? fallbackAttr.attributedProjectPath
+            : execCwd
+        } else {
+          throw new HostError('not_found', t('session.importCwdMissing', { path: rawExecCwd }), {
+            importCode: 'cwd_missing',
+            needsOverrideCwd: true,
+            missingCwd: rawExecCwd,
+          })
+        }
+      } else {
+        throw new HostError('not_found', t('session.importCwdMissing', { path: rawExecCwd }), {
+          importCode: 'cwd_missing',
+          needsOverrideCwd: true,
+          missingCwd: rawExecCwd,
+        })
+      }
+    } else {
+      execCwd = await this.deps.projects.resolveDirectory(rawExecCwd)
+      if (execAttr.externalWorktree && execAttr.worktreePath) {
+        const worktreeRoot = await this.deps.projects.resolveDirectory(execAttr.worktreePath)
+        const mainRoot = await this.deps.projects
+          .resolveDirectory(execAttr.attributedProjectPath)
+          .catch(() => execAttr.attributedProjectPath)
+        attributedProjectPath =
+          params.projectPath && !samePath(params.projectPath, worktreeRoot, this.deps.platform)
+            ? await this.deps.projects.resolveDirectory(params.projectPath)
+            : mainRoot
+        externalWorktreeRecord = {
+          path: worktreeRoot,
+          ...(samePath(execCwd, worktreeRoot, this.deps.platform) ? {} : { cwd: execCwd }),
+          branch: execAttr.branch ?? 'HEAD',
+          base: '',
+          baseOid: execAttr.headOid ?? '',
+          externalWorktree: true,
+        }
+      } else {
+        attributedProjectPath = params.projectPath
+          ? await this.deps.projects.resolveDirectory(params.projectPath)
+          : execCwd
+        if (params.externalWorktree === true) {
+          externalWorktreeRecord = {
+            path: execCwd,
+            branch: execAttr.branch ?? 'HEAD',
+            base: '',
+            baseOid: execAttr.headOid ?? '',
+            externalWorktree: true,
+          }
+        }
+      }
+    }
+
+    const projectPath = attributedProjectPath
+    const remoteResumeId =
+      params.remoteSessionId?.trim() ||
+      candidate?.session.remoteSessionId?.trim() ||
+      params.acpSessionId
+    const lookupSessionId = effectiveTier === 'resumable' ? remoteResumeId : params.acpSessionId
+
+    // Deduplicate against already-imported sessions (unless forking a copy).
+    const existing =
+      this.findByAcp(targetAgentId, lookupSessionId) ??
+      (() => {
+        const foundImported = this.findImportedSession({
+          harnessId: sourceHarnessId,
+          agentId: targetAgentId,
+          canonicalConfigDir: candidate?.session.canonicalConfigDir ?? params.configDir ?? '',
+          nativeSessionId: params.acpSessionId,
+          remoteSessionId: remoteResumeId,
+          requireTargetAgent: switchingAgent,
+        })
+        return foundImported
+          ? (this.live.get(foundImported.sessionId)?.record ??
+              this.records.get(foundImported.sessionId))
+          : undefined
+      })()
+
     if (existing && !params.fork) {
       let changed = false
       const live = this.live.get(existing.id)
@@ -51231,9 +53815,13 @@ export class SessionManager {
         this.takeBackSubSessions(existing)
         changed = true
       }
-      const listed = this.listed.get(`${params.agentId}\n${params.acpSessionId}`)
+      const listed = this.listed.get(`${targetAgentId}\n${lookupSessionId}`)
       const listedImportTitle =
-        listed?.title && !isIgnoredCodexTitle(params.agentId, listed.title) ? listed.title : null
+        listed?.title && !isIgnoredCodexTitle(targetAgentId, listed.title)
+          ? listed.title
+          : candidate?.session.title && !isIgnoredCodexTitle(targetAgentId, candidate.session.title)
+            ? candidate.session.title
+            : null
       if (existing.title === null && listedImportTitle) {
         existing.title = listedImportTitle
         existing.titleSource = 'agent'
@@ -51246,73 +53834,255 @@ export class SessionManager {
         changed = true
       }
       if (changed) {
-        await this.deps.projects.add(existing.projectPath)
+        if (autoAddProject) await this.deps.projects.add(existing.projectPath)
         this.saveIndex(existing.id)
         this.writeIndexNow()
         this.touch(existing.id)
       }
       return this.summary(existing.id)
     }
-    if (this.takenEarlier(params.agentId, params.acpSessionId) && !params.fork) {
+
+    if (
+      effectiveTier !== 'replica' &&
+      this.takenEarlier(targetAgentId, lookupSessionId) &&
+      !params.fork
+    ) {
       throw new HostError('busy', t('session.alreadyInSession'))
     }
-    // A fork reads the session itself and fails when it is gone.
-    const found = params.fork
-      ? null
-      : await this.assertListed(params.agentId, projectPath, params.acpSessionId)
-    const claude = harnessOf(params.agentId) === 'claude-code'
-    const configDir = this.deps.agents.runningConfig(params.agentId)?.chosen ?? null
+
+    const now = this.now()
+    const sourceLabel =
+      this.deps.agents.has(params.agentId) && typeof this.deps.agents.name === 'function'
+        ? this.deps.agents.name(params.agentId)
+        : sourceHarnessId
+    const sourceConfigDir =
+      candidate?.session.canonicalConfigDir ||
+      (params.configDir ? canonicalConfigDirKey(params.configDir, this.deps.platform) : undefined)
+
+    // --- Tier C: Transcript Replica + Switch-Agent Continuation ---
+    if (effectiveTier === 'replica') {
+      const turns: DiskReplicaTurn[] = params.replica
+        ? params.replica.turns
+        : this.deps.importDiscovery
+          ? await this.deps.importDiscovery.extractTurns({
+              harnessId: sourceHarnessId,
+              configDir: candidate?.session.configDir ?? params.configDir ?? null,
+              nativeSessionId: params.acpSessionId,
+              sourceFile: candidate?.sourceFile,
+            })
+          : []
+      if (autoAddProject) await this.deps.projects.add(projectPath)
+      const projectOwner = this.projectOwnerOf(projectPath)
+      const rawTitle =
+        params.replica?.title ??
+        candidate?.session.title ??
+        this.listed.get(`${params.agentId}\n${params.acpSessionId}`)?.title ??
+        null
+      const importedTitle =
+        rawTitle && !isIgnoredCodexTitle(targetAgentId, rawTitle) ? sanitizedTitle(rawTitle) : null
+      const createdAt =
+        params.replica?.createdAt ??
+        (candidate?.session.createdAt ? Date.parse(candidate.session.createdAt) : NaN)
+      const updatedAt =
+        params.replica?.updatedAt ??
+        (candidate?.session.updatedAt ? Date.parse(candidate.session.updatedAt) : NaN)
+      const model = params.replica?.model ?? candidate?.session.model ?? undefined
+      const takeoverId = `imp-to-${randomUUID().slice(0, 8)}`
+      const importInfo: SessionImportInfo = {
+        tier: 'replica',
+        sourceHarness: sourceHarnessId,
+        sourceSessionId: params.acpSessionId,
+        ...(sourceConfigDir ? { sourceConfigDir } : {}),
+        ...(externalWorktreeRecord ? { externalWorktree: true as const } : {}),
+      }
+      const record: SessionRecord = {
+        id: randomUUID(),
+        agentId: targetAgentId,
+        acpSessionId: '',
+        projectPath,
+        ...(projectOwner ? { projectOwner } : {}),
+        title: importedTitle,
+        ...(importedTitle ? { titleSource: 'agent' as const } : {}),
+        createdAt: Number.isFinite(createdAt) ? createdAt : now,
+        updatedAt: Number.isFinite(updatedAt) ? updatedAt : now,
+        lastViewedAt: now,
+        parentId: null,
+        origin: 'user',
+        description: null,
+        branch: externalWorktreeRecord?.branch ?? execAttr.branch ?? null,
+        ...(model ? { model } : {}),
+        ...(externalWorktreeRecord
+          ? { worktree: externalWorktreeRecord, externalWorktree: true as const }
+          : {}),
+        earlier: [{ agentId: sourceHarnessId, acpSessionId: '', endedAt: takeoverId }],
+        ...(turns.length > 0
+          ? { carry: { entryId: takeoverId, fromTurn: 1 }, hasMessages: true as const }
+          : {}),
+        imported: true,
+        importInfo,
+      }
+      this.stampConfig(record)
+      this.records.set(record.id, record)
+      this.indexRecordLinks(record)
+      await this.seedImportedThread(record, turns, {
+        tier: 'replica',
+        sourceLabel,
+        ...(turns.length > 0 ? { takeoverEntryId: takeoverId } : {}),
+      })
+      this.saveIndex(record.id)
+      this.writeIndexNow()
+      this.touch(record.id)
+      return this.summary(record.id)
+    }
+
+    // --- Tier B: Resumable Placeholder (e.g. ZCode via `--resume <zcodeSid>`) ---
+    if (effectiveTier === 'resumable') {
+      if (autoAddProject) await this.deps.projects.add(projectPath)
+      const projectOwner = this.projectOwnerOf(projectPath)
+      const listed = this.listed.get(`${targetAgentId}\n${params.acpSessionId}`)
+      const rawTitle = candidate?.session.title ?? listed?.title ?? null
+      const importedTitle =
+        rawTitle && !isIgnoredCodexTitle(targetAgentId, rawTitle) ? sanitizedTitle(rawTitle) : null
+      const createdAt = candidate?.session.createdAt ? Date.parse(candidate.session.createdAt) : NaN
+      const updatedAt = candidate?.session.updatedAt
+        ? Date.parse(candidate.session.updatedAt)
+        : listed?.updatedAt
+          ? Date.parse(listed.updatedAt)
+          : NaN
+      const localTurns = this.deps.importDiscovery
+        ? await this.deps.importDiscovery.extractTurns({
+            harnessId: sourceHarnessId,
+            configDir: candidate?.session.configDir ?? params.configDir ?? null,
+            nativeSessionId: remoteResumeId,
+            sourceFile: candidate?.sourceFile,
+          })
+        : []
+      const historyInOriginalTool =
+        candidate?.session.historyInOriginalTool ?? localTurns.length === 0
+      const importInfo: SessionImportInfo = {
+        tier: 'resumable',
+        sourceHarness: sourceHarnessId,
+        sourceSessionId: params.acpSessionId,
+        ...(sourceConfigDir ? { sourceConfigDir } : {}),
+        ...(historyInOriginalTool ? { historyInOriginalTool: true as const } : {}),
+        ...(externalWorktreeRecord ? { externalWorktree: true as const } : {}),
+      }
+      const record: SessionRecord = {
+        id: randomUUID(),
+        agentId: targetAgentId,
+        acpSessionId: remoteResumeId,
+        projectPath,
+        ...(projectOwner ? { projectOwner } : {}),
+        title: importedTitle,
+        ...(importedTitle ? { titleSource: 'agent' as const } : {}),
+        createdAt: Number.isFinite(createdAt) ? createdAt : now,
+        updatedAt: Number.isFinite(updatedAt) ? updatedAt : now,
+        lastViewedAt: now,
+        parentId: null,
+        origin: 'user',
+        description: null,
+        branch: externalWorktreeRecord?.branch ?? execAttr.branch ?? null,
+        ...(candidate?.session.model ? { model: candidate.session.model } : {}),
+        ...(externalWorktreeRecord
+          ? { worktree: externalWorktreeRecord, externalWorktree: true as const }
+          : {}),
+        ...(localTurns.length > 0 ? { hasMessages: true as const } : {}),
+        imported: true,
+        importInfo,
+      }
+      this.stampConfig(record)
+      this.records.set(record.id, record)
+      this.indexRecordLinks(record)
+      await this.seedImportedThread(record, localTurns, {
+        tier: 'resumable',
+        sourceLabel,
+      })
+      this.saveIndex(record.id)
+      this.writeIndexNow()
+      this.touch(record.id)
+      return this.summary(record.id)
+    }
+
+    // --- Tier A: Native Hot Resume (with optional Fork Copy & Claude Prompt-Cache Preservation) ---
+    // Skip re-paginating protocol `listSessions` when already confirmed via disk discovery or cache.
+    const found: ListedSession | null =
+      params.fork || candidate !== null
+        ? null
+        : await this.assertListed(targetAgentId, execCwd, params.acpSessionId)
+    const claude = harnessOf(targetAgentId) === 'claude-code'
+    const configDir =
+      this.deps.agents.runningConfig(targetAgentId)?.chosen ?? candidate?.session.configDir ?? null
     let acpSessionId = params.acpSessionId
     if (params.fork) {
-      const runtime = await this.deps.agents.ensureReady(params.agentId)
+      const runtime = await this.deps.agents.ensureReady(targetAgentId)
       if (!runtime.connection.copySession) {
         throw new HostError(
           'agent_unavailable',
-          t('session.cannotFork', { agent: this.deps.agents.name(params.agentId) }),
+          t('session.cannotFork', { agent: this.deps.agents.name(targetAgentId) }),
         )
       }
       try {
-        acpSessionId = await runtime.connection.copySession(params.acpSessionId, projectPath)
+        acpSessionId = await runtime.connection.copySession(params.acpSessionId, execCwd)
       } catch (error) {
         throw agentError(error)
       }
     } else if (claude) {
-      await this.refuseHeld(params.agentId, acpSessionId, configDir)
+      await this.refuseHeld(targetAgentId, acpSessionId, configDir)
     }
     // Read from the original: a copy has its history but not its settings rows.
     const last = claude
       ? await this.deps.outside
-          ?.lastRequest(params.agentId, projectPath, params.acpSessionId, configDir)
+          ?.lastRequest(targetAgentId, execCwd, params.acpSessionId, configDir)
           .catch(() => null)
       : null
-    await this.deps.projects.add(projectPath)
+    if (autoAddProject) await this.deps.projects.add(projectPath)
     const projectOwner = this.projectOwnerOf(projectPath)
-    const listed = found ?? this.listed.get(`${params.agentId}\n${params.acpSessionId}`)
+    const listed = found ?? this.listed.get(`${targetAgentId}\n${params.acpSessionId}`)
+    const rawTitle = listed?.title ?? candidate?.session.title ?? null
     const importedTitle =
-      listed?.title && !isIgnoredCodexTitle(params.agentId, listed.title) ? listed.title : null
-    const now = this.now()
-    const updatedAt = listed?.updatedAt ? Date.parse(listed.updatedAt) : NaN
+      rawTitle && !isIgnoredCodexTitle(targetAgentId, rawTitle) ? rawTitle : null
+    const createdAt = candidate?.session.createdAt ? Date.parse(candidate.session.createdAt) : NaN
+    const updatedAt = listed?.updatedAt
+      ? Date.parse(listed.updatedAt)
+      : candidate?.session.updatedAt
+        ? Date.parse(candidate.session.updatedAt)
+        : NaN
     const outside = last ? outsideValuesOf(last) : null
+    const cache = last
+      ? { lastRequestAt: last.at, ttl: last.ttl }
+      : (candidate?.session.cache ?? null)
+    const importInfo: SessionImportInfo = {
+      tier: 'native',
+      sourceHarness: sourceHarnessId,
+      sourceSessionId: params.acpSessionId,
+      ...(sourceConfigDir ? { sourceConfigDir } : {}),
+      ...(externalWorktreeRecord ? { externalWorktree: true as const } : {}),
+    }
     const record: SessionRecord = {
       id: randomUUID(),
-      agentId: params.agentId,
+      agentId: targetAgentId,
       acpSessionId,
       projectPath,
       ...(projectOwner ? { projectOwner } : {}),
       title: importedTitle,
       ...(importedTitle ? { titleSource: 'agent' as const } : {}),
-      createdAt: now,
+      createdAt: Number.isFinite(createdAt) ? createdAt : now,
       updatedAt: Number.isFinite(updatedAt) ? updatedAt : now,
       lastViewedAt: now,
       parentId: null,
       origin: 'user',
       description: null,
-      branch: null,
-      ...(last ? { cache: { lastRequestAt: last.at, ttl: last.ttl } } : {}),
+      branch: externalWorktreeRecord?.branch ?? execAttr.branch ?? null,
+      ...(candidate?.session.model ? { model: candidate.session.model } : {}),
+      ...(cache ? { cache } : {}),
       ...(outside ? { outside } : {}),
       // Claude Code keeps the instructions it recorded outside Kettu, which have nothing of Kettu's.
       ...(claude ? { instructionsAhead: true as const } : {}),
+      ...(externalWorktreeRecord
+        ? { worktree: externalWorktreeRecord, externalWorktree: true as const }
+        : {}),
       imported: true,
+      importInfo,
     }
     this.stampConfig(record)
     this.records.set(record.id, record)
@@ -51321,6 +54091,104 @@ export class SessionManager {
     this.writeIndexNow()
     this.touch(record.id)
     return this.summary(record.id)
+  }
+
+  /**
+   * Bounded concurrent batch import (default concurrency = 4) without re-paginating
+   * `listSessions` per item, with per-item error classification and optional project registration.
+   */
+  async importBatch(
+    params: SessionImportBatchParams,
+  ): Promise<SessionImportBatchResult<SessionSummary>> {
+    const concurrency = Math.max(
+      1,
+      Math.min(
+        params.concurrency ?? DEFAULT_IMPORT_BATCH_CONCURRENCY,
+        MAX_IMPORT_BATCH_CONCURRENCY,
+      ),
+    )
+    const defaultAutoAdd = params.autoAddProject === true
+    const registeredBefore = new Set(
+      this.deps.projects.list().map((p) => pathKey(p.path, this.deps.platform)),
+    )
+    const addedProjects = new Map<string, string>()
+
+    const results = await mapLimit(
+      params.items,
+      concurrency,
+      async (item, index): Promise<SessionImportBatchItemResult<SessionSummary>> => {
+        const autoAddProject = item.autoAddProject ?? defaultAutoAdd
+        const effectiveAgentId: AgentId | undefined =
+          item.agentId ?? item.harnessId ?? item.continueWithAgentId
+        if (!effectiveAgentId) {
+          return {
+            index,
+            ...(item.clientKey !== undefined ? { clientKey: item.clientKey } : {}),
+            acpSessionId: item.acpSessionId,
+            ok: false,
+            error: {
+              code: 'invalid_params',
+              message: 'agentId, continueWithAgentId, or harnessId is required',
+            },
+          }
+        }
+        try {
+          const summary = await this.importSession({
+            agentId: effectiveAgentId,
+            acpSessionId: item.acpSessionId,
+            ...(item.projectPath !== undefined ? { projectPath: item.projectPath } : {}),
+            ...(item.overrideCwd !== undefined ? { overrideCwd: item.overrideCwd } : {}),
+            ...(item.harnessId !== undefined ? { sourceHarnessId: item.harnessId } : {}),
+            ...(item.configDir !== undefined ? { configDir: item.configDir } : {}),
+            ...(item.fork === true ? { fork: true } : {}),
+            ...(item.tier !== undefined ? { tier: item.tier } : {}),
+            ...(item.continueWithAgentId !== undefined
+              ? { continueWithAgentId: item.continueWithAgentId }
+              : {}),
+            ...(item.remoteSessionId !== undefined
+              ? { remoteSessionId: item.remoteSessionId }
+              : {}),
+            ...(item.replica !== undefined ? { replica: item.replica } : {}),
+            autoAddProject,
+          })
+          if (autoAddProject) {
+            const pKey = pathKey(summary.projectPath, this.deps.platform)
+            if (!registeredBefore.has(pKey) && !addedProjects.has(pKey)) {
+              addedProjects.set(pKey, summary.projectPath)
+            }
+          }
+          return {
+            index,
+            ...(item.clientKey !== undefined ? { clientKey: item.clientKey } : {}),
+            acpSessionId: item.acpSessionId,
+            ok: true,
+            session: summary,
+            tier: summary.importInfo?.tier ?? 'native',
+          }
+        } catch (error) {
+          return {
+            index,
+            ...(item.clientKey !== undefined ? { clientKey: item.clientKey } : {}),
+            acpSessionId: item.acpSessionId,
+            ok: false,
+            error: classifyImportBatchError(error),
+          }
+        }
+      },
+    )
+
+    let importedCount = 0
+    let failedCount = 0
+    for (const r of results) {
+      if (r.ok) importedCount++
+      else failedCount++
+    }
+    return {
+      results,
+      importedCount,
+      failedCount,
+      addedProjects: [...addedProjects.values()],
+    }
   }
 
   /**
@@ -51407,7 +54275,8 @@ export class SessionManager {
     const holder = await this.deps.outside
       .holder(agentId, acpSessionId, configDir)
       .catch(() => null)
-    if (holder) throw new HostError('busy', t('session.heldOutside'))
+    if (holder)
+      throw new HostError('busy', t('session.heldOutside'), { importCode: 'held_outside' })
   }
 
   // Git.
@@ -52452,6 +55321,9 @@ export class SessionManager {
     for (const sessionId of [...this.unqueuedUndo.keys()]) {
       void this.discardHeldUnqueued(sessionId)
     }
+    for (const sessionId of [...this.unqueuedEdits.keys()]) {
+      this.discardHeldEdit(sessionId)
+    }
     for (const run of this.sideRuns.values()) run.controller.abort()
     this.sideRuns.clear()
     this.sideQueues.clearAll()
@@ -52588,9 +55460,15 @@ export function opensWithCommand(
     }
   }
   if (AGENT_CONTROL_COMMANDS.has(lower)) return true
-  const hasBody =
-    match[2]!.trim().length > 0 ||
-    wire.slice(1).some((block) => block.type !== 'text' || block.text.trim().length > 0)
+  const hasTrailingContent = wire
+    .slice(1)
+    .some((block) => block.type !== 'text' || block.text.trim().length > 0)
+  const restText = match[2]!.trim()
+  if ((lower === 'plan' || lower === '\u8ba1\u5212') && !hasTrailingContent) {
+    const restLower = restText.toLowerCase()
+    if (restLower === '' || restLower === 'on' || restLower === 'off') return true
+  }
+  const hasBody = restText.length > 0 || hasTrailingContent
   return !hasBody
 }
 
@@ -53035,7 +55913,14 @@ export function forkCut(
 /** The plan limit that stopped a session's last turn, and when it carries on; null for none. */
 function stepLimit(record: SessionRecord): StepLimit | null {
   const turn = record.lastTurn
-  return turn?.reason === 'limit' ? { continuesAt: turn.continuesAt ?? null } : null
+  if (turn?.reason !== 'limit') return null
+  return {
+    continuesAt: turn.continuesAt ?? null,
+    ...(turn.continuePaused ? { continuePaused: { ...turn.continuePaused } } : {}),
+    ...(turn.continuePaused && typeof turn.limit?.resetsAt === 'number'
+      ? { limitResetsAt: turn.limit.resetsAt }
+      : {}),
+  }
 }
 
 function turnEndText(stopReason: StopReason): string {
@@ -53645,27 +56530,37 @@ function hasUnendedThreadEntries(entries: readonly ThreadEntry[]): boolean {
 }
 
 /**
- * Defense-in-depth guard ensuring an Antigravity transient OAuth network/proxy error never trips
- * `auth_required` or flips the global account sign-in state, while preserving explicit rejections.
+ * Defense-in-depth guard ensuring transient network or proxy disconnects across any agent never
+ * trip `auth_required` or flip global sign-in state, while preserving explicit auth rejections
+ * when the proxy is reachable.
  */
-function normalizeAgyTransientAuthError(
+function normalizeTransientAuthError(
   agentId: AgentId,
   raw: unknown,
   mapped: HostError,
+  proxyUnreachable = false,
 ): HostError {
-  if (harnessOf(agentId) !== 'antigravity' || mapped.code !== 'auth_required') return mapped
-  const rawMessage = raw instanceof Error ? raw.message : ''
-  if (
-    isAgyExplicitAuthRejection(mapped.message) ||
-    (rawMessage !== '' && isAgyExplicitAuthRejection(rawMessage))
-  ) {
-    return mapped
-  }
-  if (
-    isAgyTransientNetworkError(mapped.message) ||
-    (rawMessage !== '' && isAgyTransientNetworkError(rawMessage))
-  ) {
+  if (mapped.code !== 'auth_required') return mapped
+  if (proxyUnreachable) {
     return new HostError('agent_error', mapped.message, mapped.data)
+  }
+  if (isTransientOrProxyNetworkError(raw) || isTransientOrProxyNetworkError(mapped.message)) {
+    return new HostError('agent_error', mapped.message, mapped.data)
+  }
+  if (harnessOf(agentId) === 'antigravity') {
+    const rawMessage = raw instanceof Error ? raw.message : ''
+    if (
+      isAgyExplicitAuthRejection(mapped.message) ||
+      (rawMessage !== '' && isAgyExplicitAuthRejection(rawMessage))
+    ) {
+      return mapped
+    }
+    if (
+      isAgyTransientNetworkError(mapped.message) ||
+      (rawMessage !== '' && isAgyTransientNetworkError(rawMessage))
+    ) {
+      return new HostError('agent_error', mapped.message, mapped.data)
+    }
   }
   return mapped
 }
@@ -53726,6 +56621,22 @@ export function sameSummaryValue(a: unknown, b: unknown): boolean {
 }
 
 /**
+ * Harness-managed persistent `allow_always` options that write outside Kettu's revocable Bot
+ * grants (e.g. Claude Code `.claude/settings.local.json`, Codex persistent approval store,
+ * OpenCode persistent permission rules, Cline auto-approve rules). Stripped on Bot MCP prompts
+ * where Kettu offers its own revocable Bot-scoped `KETTU_ALLOW_BOT_MCP_OPTION_ID`.
+ */
+function isPersistentHarnessAlwaysOption(harness: HarnessId, option: PermissionOption): boolean {
+  if (option.kind !== 'allow_always') return false
+  return (
+    (harness === 'claude-code' && option.id === 'allow-with-updates') ||
+    (harness === 'codex' && option.id === 'allow_always') ||
+    (harness === 'opencode' && option.id === 'allow-always') ||
+    (harness === 'cline' && option.id === 'allow-always')
+  )
+}
+
+/**
  * Merges cumulative `.jsonl` usage collected for a Pi subagent into its existing `SessionUsage`,
  * returning `null` when nothing changed so repeated terminal syncs are strictly idempotent.
  */
@@ -53749,6 +56660,40 @@ function mergePiSubagentUsage(
   return next
 }
 
+/** Classifies an error thrown during `sessions.importBatch` into a structured per-item result error. */
+function classifyImportBatchError(error: unknown): {
+  code: SessionImportItemErrorCode
+  message: string
+  needsOverrideCwd?: boolean
+  missingCwd?: string
+} {
+  const message = error instanceof Error ? error.message : String(error)
+  if (isHostError(error)) {
+    const data =
+      typeof error.data === 'object' && error.data !== null && !Array.isArray(error.data)
+        ? (error.data as Record<string, unknown>)
+        : null
+    const importCode = typeof data?.importCode === 'string' ? data.importCode : null
+    if (importCode === 'cwd_missing') {
+      return {
+        code: 'cwd_missing',
+        message,
+        needsOverrideCwd: true,
+        ...(typeof data?.missingCwd === 'string' ? { missingCwd: data.missingCwd } : {}),
+      }
+    }
+    if (importCode === 'held_outside') return { code: 'held_outside', message }
+    if (importCode === 'unregistered_config_dir') {
+      return { code: 'unregistered_config_dir', message }
+    }
+    if (error.code === 'not_found') return { code: 'not_found', message }
+    if (error.code === 'busy') return { code: 'busy', message }
+    if (error.code === 'agent_unavailable') return { code: 'agent_unavailable', message }
+    if (error.code === 'invalid_params') return { code: 'invalid_params', message }
+  }
+  return { code: 'internal', message }
+}
+
 /** Decouples fields that may be mutated in place on a record or live session before caching. */
 export function snapshotSummaryForDiff(summary: SessionSummary): SessionSummary {
   if (
@@ -53758,7 +56703,8 @@ export function snapshotSummaryForDiff(summary: SessionSummary): SessionSummary 
     !summary.task &&
     !summary.cache &&
     !summary.activity &&
-    !summary.prepared
+    !summary.prepared &&
+    !summary.importInfo
   ) {
     return summary
   }
@@ -53778,5 +56724,6 @@ export function snapshotSummaryForDiff(summary: SessionSummary): SessionSummary 
     ...(summary.cache ? { cache: { ...summary.cache } } : {}),
     ...(summary.activity ? { activity: { ...summary.activity } } : {}),
     ...(summary.prepared ? { prepared: structuredClone(summary.prepared) } : {}),
+    ...(summary.importInfo ? { importInfo: { ...summary.importInfo } } : {}),
   }
 }

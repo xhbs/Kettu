@@ -8,6 +8,7 @@ import {
   isSessionSortMode,
   MAX_PINNED_PROJECT_ORDER,
   MAX_SESSION_ORDER,
+  sanitizeContinuePaused,
   type AgentAccount,
   type AgentUpdate,
   type LastTurn,
@@ -32,6 +33,8 @@ import {
   type BotGrantLevel,
   type BotSessionRef,
 } from '@shared/bots'
+import { isSessionImportTier, type SessionImportInfo } from '@shared/session-import'
+import { isHarnessId } from '@shared/agents'
 import type { RemoteStarterRef } from '@shared/host-dispatch'
 import {
   isTaskPermissionPolicy,
@@ -576,6 +579,11 @@ export interface WorktreeRecord {
   repositories?: WorktreeRepositoryRecord[]
   removed?: 'worktree' | 'branch'
   pending?: true // its preparation has not finished, so a restart shows it as failed
+  /**
+   * True when this worktree was imported from an external CLI session rather than created by Kettu.
+   * External worktrees are strictly read-only to Kettu's lifecycle and must never be auto-cleaned.
+   */
+  externalWorktree?: true
 }
 
 export interface ProjectsFile {
@@ -664,6 +672,12 @@ export interface SessionRecord {
   provider?: SessionProviderView
   /** 仅当用户显式从第三方服务商切回官方订阅时置为 true，此时允许隔离终端第三方配置。 */
   explicitOfficial?: true
+  /**
+   * Codex model pinned on the thread when compaction failed or was cancelled. Switching to a
+   * different model renews the Codex thread with carried history so pre-turn compaction runs on
+   * the new model instead of retrying the failing previous model.
+   */
+  codexStuckCompactionModel?: string
   /** Last known config option values (mode, model, effort, etc.), kept across wakes without a stored thread. */
   config?: Record<string, string | boolean>
   pinnedAt?: number // when the user pinned it, which orders pinned sessions
@@ -755,6 +769,10 @@ export interface SessionRecord {
   branchLeafId?: string | null
   /** Brought into Kettu via `sessions.import`, so its history comes from the agent on first open. */
   imported?: true
+  /** Explicit marker persisted on imported external worktree sessions; never auto-cleaned. */
+  externalWorktree?: true
+  /** Session Import 2.0 metadata (tier, original tool history flag, source harness/id). */
+  importInfo?: SessionImportInfo
   /** Entry ids of non-blocking decision cards still waiting for an answer while not live. */
   waitingDecisions?: string[]
   /** True once the session has recorded at least one conversation message or dispatch card. */
@@ -824,6 +842,11 @@ export interface PendingCarry {
   summarize?: boolean
   /** The values chosen for it, set once its session opens. */
   values?: Record<string, string | boolean>
+  /**
+   * Lowest-precedence takeover fallbacks (below remembered options and startMode), such as
+   * same-harness mode/thought_level carryover or Bot chat level defaults.
+   */
+  fallbackValues?: Record<string, string | boolean>
   /** Server-authoritative permission ceiling enforced when the takeover opens (from tool switches). */
   maxRank?: ModeRank
 }
@@ -1456,6 +1479,11 @@ function lastTurnOf(value: unknown): { lastTurn?: LastTurn } {
     isFailure && isSessionFailureReason(value.failureReason) ? value.failureReason : undefined
   const retryAt =
     failureReason !== undefined ? sanitizeRetryAt(value.retryAt, value.endedAt) : undefined
+  const continuesAt = isNullable(isTime)(value.continuesAt) ? value.continuesAt : undefined
+  const continuePaused =
+    value.reason === 'limit' && typeof continuesAt !== 'number'
+      ? sanitizeContinuePaused(value.continuePaused)
+      : undefined
   return {
     lastTurn: {
       reason: value.reason as LastTurn['reason'],
@@ -1477,7 +1505,8 @@ function lastTurnOf(value: unknown): { lastTurn?: LastTurn } {
       ...(isString(value.error) ? { error: value.error } : {}),
       ...(failureReason !== undefined ? { failureReason } : {}),
       ...(retryAt !== undefined ? { retryAt } : {}),
-      ...(isNullable(isTime)(value.continuesAt) ? { continuesAt: value.continuesAt } : {}),
+      ...(continuesAt !== undefined ? { continuesAt } : {}),
+      ...(continuePaused !== undefined ? { continuePaused } : {}),
       ...(isRecord(limit) &&
       isString(limit.window) &&
       isString(limit.label) &&
@@ -1803,6 +1832,14 @@ function carryOf(value: unknown): { carry?: PendingCarry } {
         ),
       )
     : null
+  const fallbackValues = isRecord(value.fallbackValues)
+    ? Object.fromEntries(
+        Object.entries(value.fallbackValues).filter(
+          (entry): entry is [string, string | boolean] =>
+            typeof entry[1] === 'string' || typeof entry[1] === 'boolean',
+        ),
+      )
+    : null
   const maxRank =
     value.maxRank === 1 || value.maxRank === 2 || value.maxRank === 3 || value.maxRank === 4
       ? (value.maxRank as ModeRank)
@@ -1813,6 +1850,7 @@ function carryOf(value: unknown): { carry?: PendingCarry } {
       fromTurn: value.fromTurn,
       ...(value.summarize === true ? { summarize: true } : {}),
       ...(values && Object.keys(values).length > 0 ? { values } : {}),
+      ...(fallbackValues && Object.keys(fallbackValues).length > 0 ? { fallbackValues } : {}),
       ...(maxRank !== undefined ? { maxRank } : {}),
     },
   }
@@ -1892,6 +1930,7 @@ function worktreeRepositoriesOf(value: unknown): WorktreeRepositoryRecord[] | nu
 
 function worktreeOf(value: unknown): { worktree?: WorktreeRecord } {
   if (value === undefined) return {}
+  const isExternal = isRecord(value) && value.externalWorktree === true
   if (
     !isRecord(value) ||
     !isString(value.path) ||
@@ -1900,7 +1939,8 @@ function worktreeOf(value: unknown): { worktree?: WorktreeRecord } {
     value.branch === '' ||
     !isString(value.base) ||
     !isString(value.baseOid) ||
-    !OBJECT_ID.test(value.baseOid) ||
+    (!isExternal && !OBJECT_ID.test(value.baseOid)) ||
+    (isExternal && value.baseOid !== '' && !OBJECT_ID.test(value.baseOid)) ||
     (value.cwd !== undefined && (!isString(value.cwd) || value.cwd === '')) ||
     (value.removed !== undefined && value.removed !== 'worktree' && value.removed !== 'branch')
   ) {
@@ -1924,6 +1964,25 @@ function worktreeOf(value: unknown): { worktree?: WorktreeRecord } {
       ...(repositories ? { repositories } : {}),
       ...(value.removed === undefined ? {} : { removed: value.removed }),
       ...(value.pending === true ? { pending: true as const } : {}),
+      ...(isExternal ? { externalWorktree: true as const } : {}),
+    },
+  }
+}
+
+function importInfoOf(value: unknown): { importInfo?: SessionImportInfo } {
+  if (!isRecord(value) || !isSessionImportTier(value.tier)) return {}
+  return {
+    importInfo: {
+      tier: value.tier,
+      ...(isHarnessId(value.sourceHarness) ? { sourceHarness: value.sourceHarness } : {}),
+      ...(isString(value.sourceSessionId) && value.sourceSessionId !== ''
+        ? { sourceSessionId: value.sourceSessionId }
+        : {}),
+      ...(isString(value.sourceConfigDir) && value.sourceConfigDir !== ''
+        ? { sourceConfigDir: value.sourceConfigDir }
+        : {}),
+      ...(value.historyInOriginalTool === true ? { historyInOriginalTool: true as const } : {}),
+      ...(value.externalWorktree === true ? { externalWorktree: true as const } : {}),
     },
   }
 }
@@ -2046,6 +2105,9 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
       ...(isString(item.model) ? { model: item.model } : {}),
       ...sessionProviderOf(item.provider),
       ...(item.explicitOfficial === true ? { explicitOfficial: true as const } : {}),
+      ...(isString(item.codexStuckCompactionModel) && item.codexStuckCompactionModel.trim() !== ''
+        ? { codexStuckCompactionModel: item.codexStuckCompactionModel.trim() }
+        : {}),
       ...configValuesOf(item.config),
       ...(isTime(item.pinnedAt) ? { pinnedAt: item.pinnedAt } : {}),
       ...(isTime(item.pinnedAt) &&
@@ -2101,6 +2163,8 @@ export function parseSessionsFile(data: Record<string, unknown>): SessionsFile |
         ? { branchLeafId: item.branchLeafId }
         : {}),
       ...(item.imported === true ? { imported: true as const } : {}),
+      ...(item.externalWorktree === true ? { externalWorktree: true as const } : {}),
+      ...importInfoOf(item.importInfo),
       ...waitingDecisionsOf(item.waitingDecisions),
       ...(item.hasMessages === true ? { hasMessages: true as const } : {}),
       ...interruptedOf(item.interrupted),

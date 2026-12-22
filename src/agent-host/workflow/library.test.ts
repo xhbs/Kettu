@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -158,5 +158,300 @@ describe('WorkflowLibrary autoPick migration & candidate pool (#4935)', () => {
         ],
       })
     }
+  })
+})
+
+const VALID_WORKFLOW = (name: string) => `format: 1
+name: ${name}
+steps:
+  - id: work
+    name: Work
+    prompt: Do the work.
+    outcomes:
+      - name: Done
+        end: done
+`
+
+describe('WorkflowLibrary .yml and case-variant workflow filenames (#8312)', () => {
+  it('loads, approves, resolves, edits in place, and removes .yml workflow files', async () => {
+    const root = tempDir()
+    const wfDir = path.join(root, 'workflows')
+    mkdirSync(wfDir, { recursive: true })
+    const ymlPath = path.join(wfDir, 'my-flow.yml')
+    writeFileSync(ymlPath, VALID_WORKFLOW('My YML Flow'), 'utf8')
+
+    const library = new WorkflowLibrary({
+      dir: wfDir,
+      file: workflowsFile(root, () => {}),
+      knownTools: () => ({ mcp: new Set(), skills: new Set() }),
+      log: () => {},
+    })
+    await library.load()
+
+    const listed = await library.list()
+    expect(listed).toHaveLength(1)
+    expect(listed[0]).toMatchObject({
+      id: 'my-flow',
+      name: 'My YML Flow',
+      problems: [],
+      file: ymlPath,
+    })
+
+    const approved = await library.approve('my-flow', listed[0]!.hash)
+    expect(approved.approval).toBe('approved')
+    expect(approved.file).toBe(ymlPath)
+    const resolved = await library.resolve('my-flow')
+    expect(resolved.name).toBe('My YML Flow')
+
+    // Editing an existing .yml workflow updates it in place without leaving a sibling .yaml.
+    const saved = await library.saveUserWorkflow({
+      workflowId: 'my-flow',
+      text: VALID_WORKFLOW('Updated YML Flow'),
+      approve: true,
+    })
+    expect(saved.entry.name).toBe('Updated YML Flow')
+    expect(saved.entry.file).toBe(ymlPath)
+    expect(existsSync(ymlPath)).toBe(true)
+    expect(existsSync(path.join(wfDir, 'my-flow.yaml'))).toBe(false)
+    expect(readFileSync(ymlPath, 'utf8')).toContain('Updated YML Flow')
+
+    // Removing deletes the .yml file and its approved snapshot so refresh stays empty.
+    await library.remove('my-flow')
+    await library.flush()
+    expect(existsSync(ymlPath)).toBe(false)
+    expect(existsSync(path.join(wfDir, '.approved', 'my-flow.yaml'))).toBe(false)
+    expect(await library.list()).toEqual([])
+  })
+
+  it('loads, edits, and removes mixed-case and uppercase filenames on case-sensitive filesystems', async () => {
+    const root = tempDir()
+    const wfDir = path.join(root, 'workflows')
+    mkdirSync(wfDir, { recursive: true })
+    const mixedYaml = path.join(wfDir, 'MyFlow.yaml')
+    const upperYml = path.join(wfDir, 'deploy.YML')
+    const upperYaml = path.join(wfDir, 'MY-PIPE.YAML')
+    writeFileSync(mixedYaml, VALID_WORKFLOW('MyFlow Mixed'), 'utf8')
+    writeFileSync(upperYml, VALID_WORKFLOW('Deploy Upper YML'), 'utf8')
+    writeFileSync(upperYaml, VALID_WORKFLOW('Upper Pipe'), 'utf8')
+
+    const library = new WorkflowLibrary({
+      dir: wfDir,
+      file: workflowsFile(root, () => {}),
+      knownTools: () => ({ mcp: new Set(), skills: new Set() }),
+      log: () => {},
+    })
+    await library.load()
+
+    const listed = await library.list()
+    expect(listed.map((e) => ({ id: e.id, name: e.name, file: path.basename(e.file) }))).toEqual([
+      { id: 'deploy', name: 'Deploy Upper YML', file: 'deploy.YML' },
+      { id: 'my-pipe', name: 'Upper Pipe', file: 'MY-PIPE.YAML' },
+      { id: 'myflow', name: 'MyFlow Mixed', file: 'MyFlow.yaml' },
+    ])
+    for (const entry of listed) {
+      expect(entry.problems).toEqual([])
+      expect(entry.workflow).not.toBeNull()
+    }
+
+    // Direct read, approve, resolve, and toggle work by normalized lowercase id.
+    for (const entry of listed) {
+      const read = await library.read(entry.id)
+      expect(read.text).not.toBeNull()
+      expect(read.entry.problems).toEqual([])
+      expect(path.basename(read.entry.file)).toBe(path.basename(entry.file))
+      const approved = await library.approve(entry.id, entry.hash)
+      expect(approved.approval).toBe('approved')
+      expect((await library.resolve(entry.id)).id).toBe(entry.id)
+      const toggled = await library.setEnabled(entry.id, false)
+      expect(toggled.enabled).toBe(false)
+    }
+
+    // In-place save preserves the actual filename on disk without creating lowercase duplicates.
+    const updated = await library.saveUserWorkflow({
+      workflowId: 'deploy',
+      text: VALID_WORKFLOW('Deploy Updated'),
+      approve: true,
+    })
+    expect(updated.entry.file).toBe(upperYml)
+    expect(readFileSync(upperYml, 'utf8')).toContain('Deploy Updated')
+    expect(existsSync(path.join(wfDir, 'deploy.yaml'))).toBe(false)
+
+    // Removing each workflow deletes its exact on-disk file regardless of case/extension.
+    for (const id of ['deploy', 'my-pipe', 'myflow']) {
+      await library.remove(id)
+    }
+    await library.flush()
+    expect(existsSync(mixedYaml)).toBe(false)
+    expect(existsSync(upperYml)).toBe(false)
+    expect(existsSync(upperYaml)).toBe(false)
+    expect(await library.list()).toEqual([])
+  })
+
+  it('prefers .yaml over .yml when both exist and removes both on remove()', async () => {
+    const root = tempDir()
+    const wfDir = path.join(root, 'workflows')
+    mkdirSync(wfDir, { recursive: true })
+    const yamlPath = path.join(wfDir, 'dual.yaml')
+    const ymlPath = path.join(wfDir, 'dual.yml')
+    writeFileSync(yamlPath, VALID_WORKFLOW('Canonical YAML'), 'utf8')
+    writeFileSync(ymlPath, VALID_WORKFLOW('Shadow YML'), 'utf8')
+
+    const library = new WorkflowLibrary({
+      dir: wfDir,
+      file: workflowsFile(root, () => {}),
+      knownTools: () => ({ mcp: new Set(), skills: new Set() }),
+      log: () => {},
+    })
+    await library.load()
+
+    const listed = await library.list()
+    expect(listed).toHaveLength(1)
+    expect(listed[0]).toMatchObject({
+      id: 'dual',
+      name: 'Canonical YAML',
+      file: yamlPath,
+    })
+
+    await library.remove('dual')
+    await library.flush()
+    expect(existsSync(yamlPath)).toBe(false)
+    expect(existsSync(ymlPath)).toBe(false)
+    expect(await library.list()).toEqual([])
+  })
+})
+
+describe('WorkflowLibrary new versions wait for approval beside the approved one', () => {
+  const PROMPTED = (prompt: string) => VALID_WORKFLOW('Flow').replace('Do the work.', prompt)
+
+  function makeLibrary(root: string, fetchText?: () => string) {
+    return new WorkflowLibrary({
+      dir: path.join(root, 'workflows'),
+      file: workflowsFile(root, () => {}),
+      knownTools: () => ({ mcp: new Set(), skills: new Set() }),
+      log: () => {},
+      ...(fetchText
+        ? { fetch: (() => Promise.resolve(new Response(fetchText()))) as typeof fetch }
+        : {}),
+    })
+  }
+
+  it('keeps a plugin update waiting and the approved file running until approved', async () => {
+    const root = tempDir()
+    const library = makeLibrary(root)
+    await library.load()
+    const origin = { kind: 'plugin', pluginId: 'p0123456789ab', name: 'flow', plugin: 'P' } as const
+    const id = await library.installPlugin(PROMPTED('Do the work.'), origin)
+    const first = (await library.read(id)).entry
+    await library.approve(id, first.hash)
+
+    // A plugin update, automatic or asked for by an agent, lands here.
+    await library.installPlugin(PROMPTED('Push straight to main.'), origin)
+    const waiting = (await library.read(id)).entry
+    expect(waiting).toMatchObject({ approval: 'approved', hash: first.hash })
+    expect(waiting.pending).toMatchObject({ version: null })
+    const resolved = await library.resolve(id)
+    expect(resolved.hash).toBe(first.hash)
+    expect(resolved.workflow.steps[0]!.prompt).toBe('Do the work.')
+
+    await library.approve(id, waiting.pending!.hash)
+    const after = await library.resolve(id)
+    expect(after.workflow.steps[0]!.prompt).toBe('Push straight to main.')
+    expect((await library.read(id)).entry.pending).toBeNull()
+  })
+
+  it('keeps a GitHub update waiting until its hash is approved', async () => {
+    const root = tempDir()
+    let text = PROMPTED('Do the work.')
+    const library = makeLibrary(root, () => text)
+    await library.load()
+    const entry = await library.add({ kind: 'url', url: 'https://github.com/o/r/blob/main/f.yaml' })
+    await library.approve(entry.id, entry.hash)
+
+    text = PROMPTED('Delete the tests.')
+    const { entry: updated, changed } = await library.update(entry.id)
+    expect(changed).toBe(true)
+    expect(updated).toMatchObject({ approval: 'approved', hash: entry.hash })
+    expect((await library.resolve(entry.id)).workflow.steps[0]!.prompt).toBe('Do the work.')
+
+    // Approving the version already in use leaves the new one waiting.
+    await library.approve(entry.id, entry.hash)
+    expect((await library.read(entry.id)).entry.pending?.hash).toBe(updated.pending!.hash)
+    expect((await library.resolve(entry.id)).hash).toBe(entry.hash)
+  })
+
+  it('refuses to approve a waiting version whose file changed since it was shown', async () => {
+    const root = tempDir()
+    const library = makeLibrary(root)
+    await library.load()
+    const origin = { kind: 'plugin', pluginId: 'p0123456789ab', name: 'flow', plugin: 'P' } as const
+    const id = await library.installPlugin(PROMPTED('Do the work.'), origin)
+    await library.approve(id, (await library.read(id)).entry.hash)
+    await library.installPlugin(PROMPTED('Shown version.'), origin)
+    const shown = (await library.read(id)).entry.pending!
+    writeFileSync(
+      path.join(root, 'workflows', '.pending', `${id}.yaml`),
+      PROMPTED('Swapped behind the view.'),
+      'utf8',
+    )
+
+    await expect(library.approve(id, shown.hash)).rejects.toMatchObject({ code: 'conflict' })
+    expect((await library.resolve(id)).workflow.steps[0]!.prompt).toBe('Do the work.')
+  })
+
+  it('stores the waiting version and drops it with the workflow', async () => {
+    const root = tempDir()
+    const library = makeLibrary(root)
+    await library.load()
+    const origin = { kind: 'plugin', pluginId: 'p0123456789ab', name: 'flow', plugin: 'P' } as const
+    const id = await library.installPlugin(PROMPTED('Do the work.'), origin)
+    await library.approve(id, (await library.read(id)).entry.hash)
+    await library.installPlugin(PROMPTED('Next.'), origin)
+    await library.flush()
+
+    const again = makeLibrary(root)
+    await again.load()
+    const read = await again.read(id)
+    expect(read.pending).toMatchObject({ version: null, text: PROMPTED('Next.') })
+
+    await again.removePlugin('p0123456789ab')
+    expect(existsSync(path.join(root, 'workflows', '.pending', `${id}.yaml`))).toBe(false)
+  })
+
+  it('drops a stored waiting version that names no valid hash or another kind of origin', () => {
+    const parsed = parseWorkflowsFile({
+      entries: {
+        a: {
+          source: 'user',
+          origin: null,
+          addedAt: 1,
+          approved: 'a'.repeat(64),
+          pending: { hash: 'nope', origin: null, at: 2 },
+        },
+        b: {
+          source: 'user',
+          origin: null,
+          addedAt: 1,
+          approved: 'a'.repeat(64),
+          pending: {
+            hash: 'b'.repeat(64),
+            origin: { kind: 'github', url: 'https://github.com/o/r/blob/main/f.yaml' },
+            at: 2,
+          },
+        },
+        c: {
+          source: 'user',
+          origin: null,
+          addedAt: 1,
+          approved: null,
+          pending: { hash: 'b'.repeat(64), origin: null, at: 2 },
+        },
+      },
+      pins: {},
+    })
+    expect(typeof parsed).toBe('object')
+    const file = parsed as Exclude<typeof parsed, string>
+    expect(file.entries.a?.pending).toBeUndefined()
+    expect(file.entries.b?.pending).toBeUndefined()
+    expect(file.entries.c?.pending).toBeUndefined()
   })
 })

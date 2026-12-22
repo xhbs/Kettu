@@ -728,7 +728,10 @@ export function buildSessionProviderLaunch(
   const baseUrl = validateBaseUrl(input.baseUrl, input.protocol)
   const contextWindow = resolveBindingContextWindow(input.provider, input.binding, model)
   const modelMeta = input.provider.models.find((m) => m.id === model) ?? null
-  const effortLevels = providerModelEffortLevels(input.harnessId, modelMeta)
+  const effortLevels = providerModelEffortLevels(
+    input.harnessId,
+    modelMeta ?? (input.harnessId === 'antigravity' ? { id: model } : null),
+  )
   const providerKey = managedProviderKey(input.provider.id)
   const customHeaders = sanitizeCustomHeaders(input.provider.headers)
 
@@ -1133,6 +1136,21 @@ export function buildSessionProviderLaunch(
     }
 
     default: {
+      const modelEfforts: Record<string, readonly string[]> = {}
+      for (const entry of input.provider.models) {
+        if (!entry.enabled && entry.id !== model) continue
+        const levels = providerModelEffortLevels(input.harnessId, entry)
+        if (levels.length > 0) {
+          modelEfforts[entry.id] = levels
+        } else if (input.harnessId === 'hermes' && entry.reasoning === false) {
+          // Explicitly pin non-reasoning Hermes models to `none` so Hermes does not fall back to
+          // its full 8-level reasoning ladder on an empty per-model entry.
+          modelEfforts[entry.id] = ['none']
+        }
+      }
+      if (effortLevels.length > 0 && !(model in modelEfforts)) {
+        modelEfforts[model] = effortLevels
+      }
       const launch = buildAcpProviderLaunch({
         harnessId: input.harnessId,
         protocol: input.protocol,
@@ -1145,6 +1163,7 @@ export function buildSessionProviderLaunch(
         contextWindow,
         authKind: input.provider.authKind,
         efforts: effortLevels,
+        ...(Object.keys(modelEfforts).length > 0 ? { modelEfforts } : {}),
         ...(input.user ? { user: input.user } : {}),
       })
       if (!launch) return { env: {} }

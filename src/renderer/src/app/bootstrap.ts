@@ -31,7 +31,8 @@ import {
 } from '@renderer/lib/host'
 import { whenHostHas } from '@renderer/lib/host-features'
 import { hostOfPath } from '@renderer/lib/host-paths'
-import { syncPlatformStyles } from '@renderer/lib/conditional-styles'
+import { syncScrollbarStyles } from '@renderer/lib/conditional-styles'
+import { installScrollbars } from '@renderer/lib/scrollbars'
 import { isHosted, isWeb, platform } from '@renderer/lib/platform'
 import {
   followPageVisibility,
@@ -40,6 +41,7 @@ import {
   subscribeWindowBlurred,
 } from '@renderer/lib/page-visibility'
 import { setWindowFullScreen } from '@renderer/lib/window-fullscreen'
+import { receiveMigrationProgress } from '@renderer/stores/migration'
 import { initAccount, useAccountStore } from '@renderer/stores/account'
 import { toast } from '@renderer/components/ui/toast'
 import { identityOf } from '@renderer/features/account/model'
@@ -79,6 +81,7 @@ import {
   receiveSignInLink,
   useAgentsStore,
 } from '@renderer/stores/agents'
+import { loadProxyHealth, receiveProxyHealth } from '@renderer/stores/proxy-health'
 import { clearArtifactViewerState } from '@renderer/stores/artifact-viewer'
 import {
   artifactsAccountChanged,
@@ -219,6 +222,7 @@ import {
   usageChanged,
 } from '@renderer/stores/usage'
 import {
+  clearLayoutForPageRecovery,
   closeHiddenArtifacts,
   lastSessionId,
   layoutSessions,
@@ -437,6 +441,9 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
     case 'protocolBridge.changed':
       useProtocolBridgeStore.getState().receive(hostId, event.status)
       return
+    case 'migration.progress':
+      receiveMigrationProgress(hostId, event.progress)
+      return
     case 'host.load':
       receiveLoad(hostId, event.load)
       return
@@ -477,6 +484,9 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
   switch (event.type) {
     case 'environment.changed':
       useAgentsStore.setState({ environment: event.info })
+      break
+    case 'proxy.healthChanged':
+      receiveProxyHealth(event.status)
       break
     case 'usage.changed':
       usageChanged()
@@ -591,6 +601,7 @@ export async function loadHostState(): Promise<void> {
   await Promise.allSettled([
     loadSessionState(),
     loadAgents(),
+    loadProxyHealth(),
     loadGitTools(),
     loadAutoFixSnapshot(null),
     loadGitHubStar(),
@@ -761,7 +772,7 @@ function showFront(again = false): void {
     : botMainSessionId && !layoutShown.includes(botMainSessionId)
       ? [...layoutShown, botMainSessionId]
       : layoutShown
-  const layoutIds = layoutSessions(state.layout)
+  const layoutIds = state.main.kind === 'launch' ? [] : layoutSessions(state.layout)
   keepWatched(
     botMainSessionId && !layoutIds.includes(botMainSessionId)
       ? [...layoutIds, botMainSessionId]
@@ -835,12 +846,14 @@ let wasDisconnected = false
  */
 export function bootstrap(): Promise<unknown> {
   recoveredFromPageCrash = consumePageRecoveryHash(window.location, window.history)
-  // Platform styles, such as the Windows scrollbars, key off these.
+  if (recoveredFromPageCrash) clearLayoutForPageRecovery()
   document.documentElement.dataset.platform = platform
-  syncPlatformStyles(platform)
+  syncScrollbarStyles()
+  installScrollbars()
   document.documentElement.dataset.client = window.kettu.client
   registerOpenSessionIdsReader(() => {
     const state = useViewStore.getState()
+    if (state.main.kind === 'launch') return new Set<string>()
     const ids = new Set<string>(layoutSessions(state.layout))
     if (state.main.kind === 'session') ids.add(state.main.sessionId)
     return ids

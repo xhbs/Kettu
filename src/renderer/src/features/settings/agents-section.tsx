@@ -2,13 +2,25 @@
 // folder and a name, with its account, sign-in, API key, usage and configuration. Installs and
 // updates are Settings > Harnesses'.
 
-import { useEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react'
 import {
   Add01Icon,
   Alert02Icon,
   Cancel01Icon,
   CheckmarkCircle02Icon,
   ComputerTerminal01Icon,
+  DragDropVerticalIcon,
   Edit02Icon,
   Exchange01Icon,
   FolderOpenIcon,
@@ -38,15 +50,18 @@ import {
 import {
   CODEBUDDY_SITES,
   isFullAccessMode,
+  isUnrestrictedSandboxMode,
   KEY_ONLY_ADDED_HARNESSES,
+  reorderAgentOrder,
   signsInWithKeyOnly,
+  sortAgentIds,
   takesClaudeSettings,
   takesCodebuddySettings,
   takesOptionalPermissionModes,
   takesStartMode,
   type CodebuddySite,
 } from '@shared/agents'
-import { takesAutoCompact } from '@shared/auto-compact'
+import { sortAgentsForSettingsList } from '@shared/agent-availability'
 import { summarizeAgentPlanLimits } from '@shared/plan-limits'
 import {
   AGENT_COLORS,
@@ -95,6 +110,7 @@ import { newestLimits } from '@renderer/lib/plan-readings'
 import { isWeb } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
+import { SortableGroup, SortableList } from '@renderer/features/sidebar/sortable-list'
 import { clearFirstRead, readFirstOptions } from '@renderer/features/session/new-session/prepared'
 import {
   optionsLoaded,
@@ -122,7 +138,12 @@ import {
 import { useHostScope } from '@renderer/stores/host-scope'
 import { ensureProtocolBridge } from '@renderer/stores/protocol-bridge'
 import { hostOfSession, useSessionsStore } from '@renderer/stores/sessions'
-import { openAgentSettings, openHarnessSettings, openMarketplace } from '@renderer/stores/view'
+import {
+  openAgentSettings,
+  openHarnessSettings,
+  openMarketplace,
+  resetNewSessionDefaultAgent,
+} from '@renderer/stores/view'
 import {
   Fact,
   ListMeter,
@@ -164,7 +185,6 @@ import {
 } from './controls'
 import { AntigravityLoginDialog } from './antigravity-login-dialog'
 import { consumePendingAgyLogin, requestAgyLoginDialog } from './antigravity-login-state'
-import { AutoCompactRows } from './auto-compact-rows'
 import { AgentCapabilitiesGroup } from './agent-capabilities'
 import { AgentProxyRow } from './agent-proxy-row'
 import { ClaudeSettingsRows } from './claude-settings-rows'
@@ -193,7 +213,7 @@ import {
   RowShell,
   RowText,
 } from './rows'
-import { entryText } from './model'
+import { entryText, type RowDef } from './model'
 import { useApply } from './use-apply'
 
 /** How long the dialog waits for the host to list an agent it just added, before giving up. */
@@ -259,14 +279,41 @@ function accountIdentity(
 }
 
 /** Subscribes to a single agent's status only while the Agents list row is mounted. */
-export function AgentListItemById({ agentId }: { agentId: AgentStatus['id'] }) {
+export function AgentListItemById({
+  agentId,
+  dragHandleRef,
+  canReorder,
+  onKeyDown,
+}: {
+  agentId: AgentStatus['id']
+  dragHandleRef?: (element: Element | null) => void
+  canReorder?: boolean
+  onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void
+}) {
   const { useAgentsStore } = useHostScope()
   const status = useAgentsStore((s) => s.byId[agentId])
-  return status ? <AgentListItem status={status} /> : null
+  return status ? (
+    <AgentListItem
+      status={status}
+      dragHandleRef={dragHandleRef}
+      canReorder={canReorder}
+      onKeyDown={onKeyDown}
+    />
+  ) : null
 }
 
 /** One agent in the list: its name, then its account and plan, and its plan usage at the end. */
-export function AgentListItem({ status }: { status: AgentStatus }) {
+export function AgentListItem({
+  status,
+  dragHandleRef,
+  canReorder = false,
+  onKeyDown,
+}: {
+  status: AgentStatus
+  dragHandleRef?: (element: Element | null) => void
+  canReorder?: boolean
+  onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void
+}) {
   const { t } = useTranslation('settings')
   const { hostId } = useHostScope()
   const { providers: hostProviders, config: providerConfig } = useAgentProviderConfig(
@@ -322,11 +369,34 @@ export function AgentListItem({ status }: { status: AgentStatus }) {
   ) : status.capabilities.reports ? (
     <ListMeter limits={[]} harnessId={status.harnessId} now={now} reading={reading} />
   ) : null
+  const moveLabel = t('agents.order.move', { name: status.name })
+  const lead =
+    dragHandleRef !== undefined ? (
+      <span className="k-agent-sort-lead">
+        {canReorder ? (
+          <button
+            ref={dragHandleRef}
+            type="button"
+            className="k-agent-sort-handle"
+            data-agent-sort-handle={status.id}
+            aria-label={moveLabel}
+            aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+            title={moveLabel}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <Icon icon={DragDropVerticalIcon} size={12} />
+          </button>
+        ) : null}
+      </span>
+    ) : undefined
   return (
     <ItemRow
       item={status.id}
       label={status.name}
+      lead={lead}
+      className={dragHandleRef !== undefined ? 'k-item--sortable' : undefined}
       onOpen={() => openAgentSettings(status.id)}
+      onKeyDown={onKeyDown}
       tile={
         <span className={cn('k-agent-mark', off && 'k-off')}>
           <AgentTile agent={status.id} size={32} dot={dot} />
@@ -352,6 +422,173 @@ export function AgentListItem({ status }: { status: AgentStatus }) {
         </small>
       )}
     </ItemRow>
+  )
+}
+
+/**
+ * Settings > Agents list card: drag handles (visible on hover/focus) and Alt+Up/Down keyboard
+ * reordering persisted per host in `agentOrder`.
+ */
+export function AgentsSortableCard({ rows }: { rows: RowDef[] }) {
+  const { hostId, useAgentsStore, useSettingsStore } = useHostScope()
+  const storedOrder = useSettingsStore((s) => s.settings.agentOrder)
+  const [apply, error] = useApply()
+  const cardRef = useRef<HTMLDivElement>(null)
+  const pendingFocusRef = useRef<{ agentId: AgentId; control: 'handle' | 'row' } | null>(null)
+  const [sent, setSent] = useState<{
+    hostId: string | null
+    over: readonly AgentId[]
+    next: AgentId[]
+  } | null>(null)
+  const activeOrder =
+    sent && sent.hostId === hostId && sent.over === storedOrder ? sent.next : storedOrder
+
+  // Encode row id + disabled state as a primitive string so Zustand's snapshot comparison
+  // remains stable (returning freshly allocated objects inside `useShallow` loops infinitely).
+  const statusMetaKey = useAgentsStore((s) =>
+    rows
+      .map((row) => `${row.id}\0${s.byId[row.id as AgentId]?.disabled === true ? '1' : '0'}`)
+      .join('\n'),
+  )
+
+  const orderedItems = useMemo(() => {
+    const entries = statusMetaKey
+      ? statusMetaKey.split('\n').map((line) => {
+          const sep = line.indexOf('\0')
+          const id = line.slice(0, sep) as AgentId
+          return { id, disabled: line.slice(sep + 1) === '1' }
+        })
+      : []
+    const disabledById = new Map(entries.map((item) => [item.id, item.disabled]))
+    const sortedIds = sortAgentIds(
+      entries.map((item) => item.id),
+      activeOrder,
+    )
+    return sortAgentsForSettingsList(
+      sortedIds.map((id) => ({ id, disabled: disabledById.get(id) === true })),
+    )
+  }, [statusMetaKey, activeOrder])
+
+  const enabledCount = orderedItems.reduce((count, item) => count + (item.disabled ? 0 : 1), 0)
+  const disabledCount = orderedItems.length - enabledCount
+  const showLeadingGutter = enabledCount > 1 || disabledCount > 1
+
+  const orderedRef = useRef(orderedItems)
+  const activeOrderRef = useRef(activeOrder)
+  const storedOrderRef = useRef(storedOrder)
+  useLayoutEffect(() => {
+    orderedRef.current = orderedItems
+    activeOrderRef.current = activeOrder
+    storedOrderRef.current = storedOrder
+  }, [orderedItems, activeOrder, storedOrder])
+
+  useLayoutEffect(() => {
+    const target = pendingFocusRef.current
+    if (!target) return
+    pendingFocusRef.current = null
+    const container = cardRef.current
+    if (!container) return
+    const selector =
+      target.control === 'handle'
+        ? `[data-agent-sort-handle="${CSS.escape(target.agentId)}"]`
+        : `[data-item-row="${CSS.escape(target.agentId)}"]`
+    container.querySelector<HTMLElement>(selector)?.focus()
+  }, [orderedItems])
+
+  const commitMove = useCallback(
+    (
+      from: number,
+      to: number,
+      focusTarget?: { agentId: AgentId; control: 'handle' | 'row' },
+    ): boolean => {
+      const nextOrder = reorderAgentOrder({
+        visible: orderedRef.current,
+        from,
+        to,
+        currentOrder: activeOrderRef.current,
+      })
+      if (!nextOrder) return false
+      const over = storedOrderRef.current
+      if (focusTarget) pendingFocusRef.current = focusTarget
+      setSent({ hostId, over, next: nextOrder })
+      void apply({ agentOrder: nextOrder }).then((ok) => {
+        if (!ok) {
+          setSent((prev) => (prev?.next === nextOrder ? null : prev))
+        }
+      })
+      return true
+    },
+    [apply, hostId],
+  )
+
+  const handleDragMove = useCallback(
+    (from: number, to: number) => {
+      commitMove(from, to)
+    },
+    [commitMove],
+  )
+
+  const handleRowKeyDown = useCallback(
+    (index: number, agentId: AgentId, event: KeyboardEvent<HTMLDivElement>) => {
+      if (
+        !event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey ||
+        event.nativeEvent.isComposing ||
+        (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')
+      ) {
+        return
+      }
+      const to = index + (event.key === 'ArrowUp' ? -1 : 1)
+      const targetEl = event.target as HTMLElement | null
+      const control = targetEl?.closest('[data-agent-sort-handle]') ? 'handle' : 'row'
+      if (commitMove(index, to, { agentId, control })) {
+        event.preventDefault()
+        event.stopPropagation()
+      }
+    },
+    [commitMove],
+  )
+
+  return (
+    <>
+      <RowGroup ref={cardRef} rowId="agent-order">
+        <SortableList className="k-sort-rows" onMove={handleDragMove}>
+          {orderedItems.map((item, index) => {
+            const partitionSize = item.disabled ? disabledCount : enabledCount
+            const canReorder = partitionSize > 1
+            return (
+              <SortableGroup
+                key={item.id}
+                id={item.id}
+                index={index}
+                disabled={!canReorder}
+                className="k-sort-row k-agent-sort-row"
+              >
+                {(handleRef) => (
+                  <RowShell id={item.id}>
+                    <AgentListItemById
+                      agentId={item.id}
+                      dragHandleRef={showLeadingGutter ? handleRef : undefined}
+                      canReorder={canReorder}
+                      onKeyDown={
+                        canReorder ? (event) => handleRowKeyDown(index, item.id, event) : undefined
+                      }
+                    />
+                  </RowShell>
+                )}
+              </SortableGroup>
+            )
+          })}
+        </SortableList>
+      </RowGroup>
+      {error && (
+        <p role="alert" className="ui-sg-hint k-error" data-wrap="">
+          {error}
+        </p>
+      )}
+    </>
   )
 }
 
@@ -2216,7 +2453,9 @@ function AgentPageBody({ status }: { status: AgentStatus }) {
 
         <FavoriteModelsGroup key={status.id} status={status} />
 
-        <ConfigurationGroup status={status} />
+        <RunGroup status={status} />
+
+        <FilesAndServersGroup status={status} />
 
         <AgentCapabilitiesGroup status={status} />
 
@@ -2230,7 +2469,7 @@ function AgentPageBody({ status }: { status: AgentStatus }) {
         />
       )}
       {/* Signing out of an agent that shares its sign-in signs its vendor's own apps out too. */}
-      <AlertDialog open={signingOut} onOpenChange={setSigningOut}>
+      <AlertDialog protected surface="sign-in" open={signingOut} onOpenChange={setSigningOut}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
@@ -2280,6 +2519,12 @@ function EnableGroup({ status }: { status: AgentStatus }) {
   const set = (disabled: boolean) => {
     const others = (stored ?? []).filter((id) => id !== status.id)
     apply({ disabledAgents: disabled ? [...others, status.id] : others })
+    if (
+      hostId !== null &&
+      useSettingsStore.getState().settings.general.defaultAgent === status.id
+    ) {
+      resetNewSessionDefaultAgent(hostId)
+    }
   }
   return (
     <section className="k-group">
@@ -2462,18 +2707,17 @@ function ApiKeyDialog({
   )
 }
 
-/** Where the agent reads its configuration, and the harness it runs on. */
-function ConfigurationGroup({ status }: { status: AgentStatus }) {
-  const { hostId, useAgentsStore, useSettingsStore } = useHostScope()
+/** Settings › Agents › [Agent] › Run: harness link, start mode, proxy, and harness runtime options. */
+function RunGroup({ status }: { status: AgentStatus }) {
+  const { useSettingsStore } = useHostScope()
   const { t } = useTranslation('settings')
-  const details = useAgentsStore((s) => s.details[status.id])
   const piModesEnabled = useSettingsStore((s) => piPermissionModesEnabled(s.settings))
   const version = harnessVersion(status)
   const optionalModes = takesOptionalPermissionModes(status.id)
   const showStartMode = takesStartMode(status.id) && (!optionalModes || piModesEnabled)
   return (
-    <section className="k-group" aria-label={t('agents.configuration')}>
-      <GroupLabel group={{ id: 'configuration', label: t('agents.configuration') }} />
+    <section className="k-group" aria-label={t('agents.runGroup')}>
+      <GroupLabel group={{ id: 'run', label: t('agents.runGroup') }} />
       <RowGroup>
         <RowFrame text={<RowText name={t('agents.harness')} />}>
           <span className="k-fact">
@@ -2488,9 +2732,6 @@ function ConfigurationGroup({ status }: { status: AgentStatus }) {
         )}
         {showStartMode && <StartModeRow key={`start-mode-${status.id}`} status={status} />}
         <AgentProxyRow key={`proxy-${status.id}`} status={status} />
-        {takesAutoCompact(status.id) && (
-          <AutoCompactRows key={`auto-compact-${status.id}`} status={status} />
-        )}
         {takesClaudeSettings(status.id) && (
           <ClaudeSettingsRows key={`claude-settings-${status.id}`} status={status} />
         )}
@@ -2500,7 +2741,28 @@ function ConfigurationGroup({ status }: { status: AgentStatus }) {
         {!status.isDefault && status.harnessId === 'antigravity' && status.isolation && (
           <AntigravityIsolationRows key={`agy-isolation-${status.id}`} status={status} />
         )}
-        {/* 解除旧版 hostId === null 限制，远程主机也可直接管理自身的 MCP 服务器与终端同步 */}
+      </RowGroup>
+    </section>
+  )
+}
+
+/** Settings › Agents › [Agent] › Files & servers: config folder/files and MCP servers. */
+function FilesAndServersGroup({ status }: { status: AgentStatus }) {
+  const { hostId, useAgentsStore } = useHostScope()
+  const { t } = useTranslation('settings')
+  const details = useAgentsStore((s) => s.details[status.id])
+  return (
+    <section className="k-group" aria-label={t('agents.filesAndServersGroup')}>
+      <GroupLabel group={{ id: 'files-and-servers', label: t('agents.filesAndServersGroup') }} />
+      <RowGroup>
+        {details?.config.map((item) => (
+          <PlaceRow
+            key={item.id}
+            name={t(`agents.config.${item.id}`)}
+            item={item}
+            note={item.id === 'folder' && status.configDir?.created && t('agents.createdByKettu')}
+          />
+        ))}
         <RowFrame
           id="mcp-servers"
           text={
@@ -2517,19 +2779,6 @@ function ConfigurationGroup({ status }: { status: AgentStatus }) {
             {t('agents.mcpServers.open')}
           </SetButton>
         </RowFrame>
-        {details?.config.map((item) => (
-          <PlaceRow
-            key={item.id}
-            name={t(`agents.config.${item.id}`)}
-            item={item}
-            note={item.id === 'folder' && status.configDir?.created && t('agents.createdByKettu')}
-          />
-        ))}
-        {details && details.config.length === 0 && (
-          <RowShell>
-            <p className="ui-ss-empty">{t('agents.noConfig')}</p>
-          </RowShell>
-        )}
       </RowGroup>
     </section>
   )
@@ -2701,7 +2950,7 @@ function StartModeRow({ status }: { status: AgentStatus }) {
                 label: choice.offered
                   ? choice.name
                   : t('agents.startMode.unoffered', { mode: choice.name }),
-                danger: isFullAccessMode(choice.value),
+                danger: isFullAccessMode(choice.value) || isUnrestrictedSandboxMode(choice.value),
               })),
             ]}
             onChange={(next) =>
@@ -2824,7 +3073,7 @@ function RemoveDialog({
   const created = !!status.configDir?.created
   const [trash, setTrash] = useState(false)
   return (
-    <AlertDialog open={open} onOpenChange={onOpenChange}>
+    <AlertDialog protected surface="confirm" open={open} onOpenChange={onOpenChange}>
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>{t('agents.remove.title', { name: status.name })}</AlertDialogTitle>

@@ -1,3 +1,4 @@
+import { join } from 'node:path'
 import {
   isKettuBuiltinGroup,
   KETTU_BUILTIN_GROUPS,
@@ -45,7 +46,8 @@ import {
   AUTO_EXPAND_TOOLS,
   applyListEdit,
   checkCustomProxyUrl,
-  CODE_SIZES,
+  CODE_SIZE_MAX,
+  CODE_SIZE_MIN,
   CONFIG_VARIABLES,
   CONVERSATION_WIDTHS,
   DEFAULT_SETTINGS,
@@ -55,11 +57,20 @@ import {
   INBOX_MIN_FREE_BYTES_MIN,
   AGENT_COLORS,
   isAgentColor,
+  isTerminalFontSize,
+  migrateCodeSize,
   nextAgentColor,
   DEFAULT_TRAY_ICON_COLOR,
   normalizeAppIcon,
+  normalizeCodeSize,
+  normalizeTextSize,
   normalizeTrayIconColor,
   normalizeTrayIconStyle,
+  normalizeZoom,
+  TERMINAL_FONT_SIZE_MAX,
+  TERMINAL_FONT_SIZE_MIN,
+  TEXT_SIZE_MAX,
+  TEXT_SIZE_MIN,
   TRAY_ICON_STYLES,
   isFontFamilyName,
   isLinkSite,
@@ -87,7 +98,7 @@ import {
   ONBOARDING_STEPS,
   RUNNING_SENDS,
   SIDEBAR_PAGES,
-  SIDEBAR_PINS_MODES,
+  SIDEBAR_ARRANGEMENTS,
   SIDEBAR_STYLES,
   THIS_COMPUTER_NAMES,
   THOUGHT_EXPAND_MODES,
@@ -118,10 +129,12 @@ import {
   type TerminalSettings,
   UPDATE_CHANNELS,
   USER_FONT_KEYS,
-  ZOOM_LEVELS,
+  ZOOM_PERCENT_MAX,
+  ZOOM_PERCENT_MIN,
 } from '@shared/settings'
 import { isComputerApp, isStopShortcut } from '@shared/computer-use'
 import { REMOTE_DESKTOP_QUALITIES } from '@shared/remote-desktop'
+import { sanitizeHostWorkspaces, validateHostWorkspaces } from '@shared/host-workspaces'
 import {
   CUSTOMIZABLE_SHORTCUT_MAP,
   isCustomizableShortcutId,
@@ -189,6 +202,8 @@ import {
   validateScratchRootPath,
   type ScratchRootIssue,
 } from '../agent-host/scratch'
+import { parseProjectsFile } from '../agent-host/storage'
+import { readJsonFile } from './json-file'
 import { isRetiredHarness } from '@shared/agents'
 import {
   AUTO_AGENT_HARNESSES,
@@ -401,6 +416,26 @@ const isTrayIconColorChoice: Check = (value, path) =>
   normalizeTrayIconColor(value) !== null
     ? null
     : `"${path}" must be a valid hex color (#RGB or #RRGGBB)`
+
+const isTextSizeChoice: Check = (value, path) =>
+  normalizeTextSize(value) !== null
+    ? null
+    : `"${path}" must be a whole number from ${TEXT_SIZE_MIN} to ${TEXT_SIZE_MAX}`
+
+const isCodeSizeChoice: Check = (value, path) =>
+  normalizeCodeSize(value) !== null
+    ? null
+    : `"${path}" must be a whole number from ${CODE_SIZE_MIN} to ${CODE_SIZE_MAX}`
+
+const isZoomChoice: Check = (value, path) =>
+  normalizeZoom(value) !== null
+    ? null
+    : `"${path}" must be a zoom factor representing a whole percent from ${ZOOM_PERCENT_MIN}% to ${ZOOM_PERCENT_MAX}%`
+
+const isTerminalFontSizeChoice: Check = (value, path) =>
+  isTerminalFontSize(value)
+    ? null
+    : `"${path}" must be a whole number from ${TERMINAL_FONT_SIZE_MIN} to ${TERMINAL_FONT_SIZE_MAX}`
 
 const isStopShortcutValue: Check = (value, path) =>
   isStopShortcut(value)
@@ -675,7 +710,7 @@ const LENIENT_FIELDS: Partial<Record<FieldSection, Record<string, (value: unknow
   },
 }
 
-/** 将无项目会话根目录安全校验失败码转为当前语言的清晰报错文案。 */
+/** Converts a scratch root validation issue code into a localized user-facing error message. */
 export function scratchRootErrorMessage(issue: ScratchRootIssue): string {
   switch (issue) {
     case 'system-root':
@@ -694,21 +729,76 @@ export function scratchRootErrorMessage(issue: ScratchRootIssue): string {
       return t('settings.scratchRoot.notDirectory')
     case 'empty':
       return t('settings.scratchRoot.empty')
+    case 'registered-project':
+      return t('settings.scratchRoot.registeredProject')
+    case 'project-ancestor':
+      return t('settings.scratchRoot.projectAncestor')
   }
 }
 
-/** 校验无项目（Scratch）会话默认根目录：允许 null（默认目录）或通过严格安全校验的绝对路径。 */
+/** Validates the custom no-project session root path (null for default, or a safe absolute path). */
 function isScratchRoot(value: unknown): string | null {
   if (value === null) return null
   const issue = validateScratchRootPath(value)
   return issue ? scratchRootErrorMessage(issue) : null
 }
 
-/** 对磁盘上的无项目会话根目录执行符号链接与非目录复核，失败时抛出本地化 SettingsError。 */
-export async function assertSafeScratchRootOnDisk(dir: string | null): Promise<void> {
+export interface ScratchRootDiskCheckOptions {
+  /** Direct mode (`scratchSessionSubdirs === false`) rejects registered projects and their ancestors. */
+  directMode?: boolean
+  /** Explicit registered project folders; falls back to `state/projects.json` under `userDataPath`. */
+  registeredProjectPaths?: readonly string[]
+  /** Host data folder used to read `state/projects.json` when `registeredProjectPaths` is omitted. */
+  userDataPath?: string | null
+}
+
+/** Reads all registered project folders (primary + additional) from `state/projects.json`. */
+export async function readRegisteredProjectPaths(userDataPath: string): Promise<string[]> {
+  const file = join(userDataPath, 'state', 'projects.json')
+  const read = await readJsonFile(file)
+  if (read.kind !== 'ok' || !isRecord(read.value)) return []
+  const parsed = parseProjectsFile(read.value)
+  if (typeof parsed === 'string') return []
+  const out: string[] = []
+  for (const project of parsed.projects) {
+    out.push(project.path)
+    if (project.folders) out.push(...project.folders)
+  }
+  return out
+}
+
+/** Verifies scratch root safety on disk (symlinks, folder type, and direct-mode project conflicts). */
+export async function assertSafeScratchRootOnDisk(
+  dir: string | null,
+  options: ScratchRootDiskCheckOptions = {},
+): Promise<void> {
   if (dir === null) return
-  const checked = await validateScratchRootOnDisk(dir)
+  const registeredProjectPaths = options.directMode
+    ? (options.registeredProjectPaths ??
+      (options.userDataPath ? await readRegisteredProjectPaths(options.userDataPath) : undefined))
+    : undefined
+  const checked = await validateScratchRootOnDisk(dir, {
+    ...(registeredProjectPaths && registeredProjectPaths.length > 0
+      ? { registeredProjectPaths }
+      : {}),
+  })
   if (!checked.ok) throw new SettingsError(scratchRootErrorMessage(checked.issue))
+}
+
+/** Validates scratch root and direct-mode boundaries whenever a patch changes either setting. */
+export async function assertSafeScratchSettingsOnDisk(
+  next: SettingsFile,
+  validated: SettingsPatch,
+  options: Omit<ScratchRootDiskCheckOptions, 'directMode'> = {},
+): Promise<void> {
+  const rootChanged = typeof validated.general?.scratchRoot === 'string'
+  const directToggledOn =
+    validated.general?.scratchSessionSubdirs === false && next.general.scratchRoot !== null
+  if (!rootChanged && !directToggledOn) return
+  await assertSafeScratchRootOnDisk(next.general.scratchRoot, {
+    ...options,
+    directMode: !next.general.scratchSessionSubdirs,
+  })
 }
 
 /** Null, or an absolute path on this computer that has no NUL. */
@@ -778,6 +868,7 @@ const SECTION_FIELDS = {
     sessionTitleConstraints: isSessionTitleConstraintsValue,
     thinkingTranslationModel: isThinkingTranslationModel,
     scratchRoot: isScratchRoot,
+    scratchSessionSubdirs: isBoolean,
   },
   thread: {
     outlineSummaries: isBoolean,
@@ -813,20 +904,20 @@ const SECTION_FIELDS = {
     trayIconColor: isTrayIconColorChoice,
     effortStyle: oneOf(...EFFORT_STYLES),
     effortGlow: isBoolean,
-    textSize: oneOf('small', 'default', 'large'),
-    codeSize: oneOf(...CODE_SIZES),
+    textSize: isTextSizeChoice,
+    codeSize: isCodeSizeChoice,
     conversationWidth: oneOf(...CONVERSATION_WIDTHS),
     codeBlockWrap: isBoolean,
     codeBlockExpand: isBoolean,
     reduceMotion: oneOf('system', 'always'),
-    zoom: oneOf(...ZOOM_LEVELS),
+    zoom: isZoomChoice,
     alwaysOnTop: isBoolean,
     sidebarStyle: oneOf(...SIDEBAR_STYLES),
     sidebarHover: isBoolean,
     sidebarAutoFollow: isBoolean,
     sidebarActivityTime: isBoolean,
     closeSidePanelWithLastTab: isBoolean,
-    sidebarPins: oneOf(...SIDEBAR_PINS_MODES),
+    sidebarArrangement: oneOf(...SIDEBAR_ARRANGEMENTS),
     projectSort: oneOf(...PROJECT_SORT_MODES),
     thisComputerName: oneOf(...THIS_COMPUTER_NAMES),
     sidebarOrder: isSidebarOrder,
@@ -933,7 +1024,6 @@ const SECTION_FIELDS = {
 type FieldSection = keyof typeof SECTION_FIELDS
 
 const FIELD_SECTIONS = Object.keys(SECTION_FIELDS) as FieldSection[]
-const FONT_SIZES = [12, 13, 14] as const
 const MAX_PATH_LENGTH = 4096
 const MAX_URL_LENGTH = 2048
 const MAX_NO_PROXY_LENGTH = 4096
@@ -2459,6 +2549,12 @@ export function validateSettingsPatch(raw: unknown): SettingsPatch {
     } else if (section === 'disabledAgents') {
       const problem = checkAgentIds(value, 'disabledAgents')
       if (problem) problems.push(problem)
+    } else if (section === 'agentOrder') {
+      const problem = checkAgentIds(value, 'agentOrder')
+      if (problem) problems.push(problem)
+    } else if (section === 'hostWorkspaces') {
+      const problem = validateHostWorkspaces(value, 'hostWorkspaces')
+      if (problem) problems.push(problem)
     } else if (section === 'startModes') {
       const problem = checkStartModes(value, 'startModes')
       if (problem) problems.push(problem)
@@ -2471,7 +2567,7 @@ export function validateSettingsPatch(raw: unknown): SettingsPatch {
       }
       for (const [key, fieldValue] of Object.entries(value)) {
         if (key === 'fontSize') {
-          const problem = oneOf(...FONT_SIZES)(fieldValue, 'terminal.fontSize')
+          const problem = isTerminalFontSizeChoice(fieldValue, 'terminal.fontSize')
           if (problem) problems.push(problem)
         } else if (key === 'fontFamily') {
           const problem =
@@ -2646,6 +2742,18 @@ export function mergeSettings(
   if (normalizedTrayColor !== next.appearance.trayIconColor) {
     edit('appearance').trayIconColor = normalizedTrayColor
   }
+  const normalizedTextSize = normalizeTextSize(next.appearance.textSize)
+  if (normalizedTextSize !== null && normalizedTextSize !== next.appearance.textSize) {
+    edit('appearance').textSize = normalizedTextSize
+  }
+  const normalizedCodeSize = normalizeCodeSize(next.appearance.codeSize)
+  if (normalizedCodeSize !== null && normalizedCodeSize !== next.appearance.codeSize) {
+    edit('appearance').codeSize = normalizedCodeSize
+  }
+  const normalizedZoom = normalizeZoom(next.appearance.zoom)
+  if (normalizedZoom !== null && normalizedZoom !== next.appearance.zoom) {
+    edit('appearance').zoom = normalizedZoom
+  }
   if (patch.shortcuts?.overrides !== undefined) {
     edit('shortcuts').overrides = sanitizeShortcutOverrides(patch.shortcuts.overrides)
   }
@@ -2748,6 +2856,14 @@ export function mergeSettings(
   if (patch.disabledAgents) {
     next.disabledAgents = [...patch.disabledAgents]
     cloned.add('disabledAgents')
+  }
+  if (patch.agentOrder) {
+    next.agentOrder = [...patch.agentOrder]
+    cloned.add('agentOrder')
+  }
+  if (patch.hostWorkspaces !== undefined) {
+    next.hostWorkspaces = sanitizeHostWorkspaces(patch.hostWorkspaces)
+    cloned.add('hostWorkspaces')
   }
   if (patch.startModes) {
     const startModes = edit('startModes')
@@ -3078,6 +3194,7 @@ export function withMovedAgent(
     if (item.agents !== 'all') item.agents = item.agents.filter((id) => id !== agentId)
   }
   next.disabledAgents = next.disabledAgents.filter((id) => id !== agentId)
+  next.agentOrder = next.agentOrder.filter((id) => id !== agentId)
   delete next.agentProxies[agentId]
   delete next.startModes[agentId]
   if (next.general.defaultAgent === agentId) next.general.defaultAgent = null
@@ -3150,6 +3267,9 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
   if (raw.startedSessionsLimitsVersion !== undefined && raw.startedSessionsLimitsVersion !== 1) {
     problems.push('"startedSessionsLimitsVersion" must be 1')
   }
+  if (raw.usageLogsVersion !== undefined && raw.usageLogsVersion !== 1) {
+    problems.push('"usageLogsVersion" must be 1')
+  }
   for (const section of FIELD_SECTIONS) {
     const value = raw[section]
     if (value === undefined) continue
@@ -3162,6 +3282,17 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
     for (const [key, check] of Object.entries(fields)) {
       if (!(key in value)) continue
       if (section === 'appearance' && TOOLBAR_APPEARANCE_KEYS.has(key)) continue
+      if (section === 'appearance' && key === 'codeSize') {
+        const migrated = migrateCodeSize(value[key])
+        if (migrated === null) {
+          problems.push(
+            `"appearance.codeSize" must be a whole number from ${CODE_SIZE_MIN} to ${CODE_SIZE_MAX}`,
+          )
+        } else {
+          target[key] = migrated
+        }
+        continue
+      }
       if (section === 'shortcuts' && key === 'overrides') {
         target[key] = readShortcutOverrides(value[key], problems)
         continue
@@ -3218,6 +3349,10 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
       : (normalizeTrayIconStyle(settings.appearance.trayIconStyle) ?? null)
   settings.appearance.trayIconColor =
     normalizeTrayIconColor(settings.appearance.trayIconColor) ?? DEFAULT_TRAY_ICON_COLOR
+  const normalizedTextSize = normalizeTextSize(settings.appearance.textSize)
+  if (normalizedTextSize !== null) settings.appearance.textSize = normalizedTextSize
+  const normalizedZoom = normalizeZoom(settings.appearance.zoom)
+  if (normalizedZoom !== null) settings.appearance.zoom = normalizedZoom
   settings.notifications.sounds = normalizeNotificationSounds(settings.notifications.sounds)
   if (raw.agents !== undefined) {
     if (!isRecord(raw.agents)) problems.push('"agents" must be an object')
@@ -3312,6 +3447,14 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
     if (!Array.isArray(raw.disabledAgents)) problems.push('"disabledAgents" must be an array')
     else settings.disabledAgents = readAgentIds(raw.disabledAgents)
   }
+  if (raw.agentOrder !== undefined) {
+    if (!Array.isArray(raw.agentOrder)) problems.push('"agentOrder" must be an array')
+    else settings.agentOrder = readAgentIds(raw.agentOrder)
+  }
+  if (raw.hostWorkspaces !== undefined) {
+    if (!Array.isArray(raw.hostWorkspaces)) problems.push('"hostWorkspaces" must be an array')
+    else settings.hostWorkspaces = sanitizeHostWorkspaces(raw.hostWorkspaces)
+  }
   if (raw.startModes !== undefined) settings.startModes = readStartModes(raw.startModes, problems)
   if (raw.remote !== undefined) {
     if (!isRecord(raw.remote)) problems.push('"remote" must be an object')
@@ -3322,7 +3465,7 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
     else {
       const { fontSize, fontFamily, shellPath, ctrlCopyPaste } = raw.terminal
       if (fontSize !== undefined) {
-        const problem = oneOf(...FONT_SIZES)(fontSize, 'terminal.fontSize')
+        const problem = isTerminalFontSizeChoice(fontSize, 'terminal.fontSize')
         if (problem) problems.push(problem)
         else settings.terminal.fontSize = fontSize as SettingsFile['terminal']['fontSize']
       }
@@ -3814,6 +3957,7 @@ export function hostSettings(settings: SettingsFile, systemLocale: Locale): Host
     agents: structuredClone(settings.agents),
     addedAgents: structuredClone(settings.addedAgents),
     disabledAgents: [...settings.disabledAgents],
+    agentOrder: [...settings.agentOrder],
     proxy: structuredClone(settings.proxy),
     ownRelayUrl: enabledOwnUrls[0] ?? null,
     ownRelayUrls: enabledOwnUrls,
@@ -3849,6 +3993,7 @@ export function hostSettings(settings: SettingsFile, systemLocale: Locale): Host
     sessionTitleConstraints: settings.general.sessionTitleConstraints,
     thinkingTranslationModel: structuredClone(settings.general.thinkingTranslationModel),
     scratchRoot: settings.general.scratchRoot,
+    scratchSessionSubdirs: settings.general.scratchSessionSubdirs,
     terminalShellPath: settings.terminal.shellPath ?? null,
     defaultAgent: settings.general.defaultAgent,
     computerUse: structuredClone(settings.computerUse),
@@ -3876,6 +4021,7 @@ const HOST_SECTIONS: ReadonlySet<SettingsSection> = new Set([
   'agents',
   'addedAgents',
   'disabledAgents',
+  'agentOrder',
   'proxy',
   'agentProxies',
   'git',
@@ -3916,6 +4062,7 @@ const SETTINGS_MARKERS: ReadonlySet<string> = new Set([
   'agentRegistrationVersion',
   'remoteDirectVersion',
   'startedSessionsLimitsVersion',
+  'usageLogsVersion',
 ])
 
 function isSection(key: keyof SettingsFile): key is SettingsSection {
@@ -3924,7 +4071,11 @@ function isSection(key: keyof SettingsFile): key is SettingsSection {
 
 export type SettingsSection = Exclude<
   keyof SettingsFile,
-  'version' | 'agentRegistrationVersion' | 'remoteDirectVersion' | 'startedSessionsLimitsVersion'
+  | 'version'
+  | 'agentRegistrationVersion'
+  | 'remoteDirectVersion'
+  | 'startedSessionsLimitsVersion'
+  | 'usageLogsVersion'
 >
 
 /** The sections whose values differ, so each consumer is told only about what it uses. */

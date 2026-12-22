@@ -17,3 +17,6 @@ resources/cua-driver/
 .local-file-reader-verify/
 .trellis/
 release/
+
+# Screenshots and reports of local GUI smoke runs (tools/gui-smoke/run.mjs)
+gui-smoke-results/
