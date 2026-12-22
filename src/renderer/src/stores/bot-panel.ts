@@ -376,6 +376,7 @@ export function openBotSpaceFile(
         closed,
         view: { ...s.view, [botId]: 'space' },
         overlay: botId,
+        folderFocus: null,
         fileFocus: {
           botId,
           path: normalized,

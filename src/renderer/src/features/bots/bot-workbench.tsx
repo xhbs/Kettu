@@ -554,9 +554,10 @@ export default function BotWorkbench({ botId }: { botId: string }) {
   }, [homeHostId, offline, refreshTargets])
 
   const panel = chatSessionId ?? bot?.mainSessionId ?? botPanel(botId)
+  const filesPanel = chatSessionId ?? botPanel(botId)
   useEffect(() => {
-    setBotPagePanel(botId, panel)
-  }, [botId, panel])
+    setBotPagePanel(botId, filesPanel)
+  }, [botId, filesPanel])
 
   const terminalProjectPath = useTerminalsStore((s) => {
     for (const terminal of Object.values(s.byId)) {
@@ -738,6 +739,7 @@ export default function BotWorkbench({ botId }: { botId: string }) {
       <BotLockedComposer placeholder={t('state.pausedComposer', { name: bot.name })} />
     ) : undefined
 
+  const previewChat = offline || bot.paused || (chatSessionId && !hasChatSummary) ? null : chat
   let content: ReactNode
   if (memoryDoc) {
     const docKey =
@@ -910,6 +912,9 @@ export default function BotWorkbench({ botId }: { botId: string }) {
                   onResizeEnd={() => setResizing(false)}
                 />
                 <BotProfileColumn
+                  panel={filesPanel}
+                  projectPath={projectPath}
+                  previewChat={previewChat}
                   bot={bot}
                   hostName={hostName}
                   offlineHost={offline ? hostName : null}
@@ -939,6 +944,9 @@ export default function BotWorkbench({ botId }: { botId: string }) {
               inert={!columnOpen || undefined}
             >
               <BotProfileColumn
+                panel={filesPanel}
+                projectPath={projectPath}
+                previewChat={previewChat}
                 bot={bot}
                 hostName={hostName}
                 offlineHost={offline ? hostName : null}

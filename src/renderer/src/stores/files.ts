@@ -1552,7 +1552,7 @@ export function openFile(
   const resolvedPath = resolved ? resolved.path : path
   const externalRoot = resolved?.root
   const botId = activeBotPageId(useViewStore.getState().main)
-  if (botId) {
+  if (botId && !options.fromPanel) {
     openFileOnBotPage(
       botId,
       projectPath,
@@ -1615,7 +1615,7 @@ export function revealFolder(
   options: { fromPanel?: boolean; root?: string; sessionId?: string } = {},
 ): void {
   const botId = activeBotPageId(useViewStore.getState().main)
-  if (botId) {
+  if (botId && !options.fromPanel) {
     revealFolderOnBotPage(botId, projectPath, path, options, panelProjects)
     return
   }

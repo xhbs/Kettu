@@ -64,7 +64,6 @@ import {
   type BotHostTarget,
   type BotRequest,
   type BotView,
-  type BotWorkspaceEntry,
 } from '@shared/bots'
 import { resolveSessionEffectiveEffortLabel } from '@shared/effort'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
@@ -99,12 +98,9 @@ import {
   closeBotMemoryDoc,
   setBotPanelView,
   setBotRecord,
-  takeBotFileFocus,
-  takeBotFolderFocus,
   takeBotTaskFocus,
   useBotPanelStore,
   type BotPanelView,
-  type BotSpaceFileFocus,
   type BotTaskFocus,
 } from '@renderer/stores/bot-panel'
 import { requestsOfBot, useBotsStore, useBotWorkVisibility } from '@renderer/stores/bots'
@@ -123,11 +119,10 @@ import {
   BotMemoryFooter,
   BotMemorySection,
   BotSpaceFooter,
-  BotSpacePreview,
   BotSpaceSection,
 } from './bot-panel-views'
 import { refreshBotMemory } from './bot-memory-store'
-import { refreshSpace, useSpaceStore } from './bot-space-store'
+import { refreshSpace } from './bot-space-store'
 import {
   useBotOpenChatSummaries,
   useBotRunningWorkflowTasks,
@@ -172,43 +167,6 @@ function focusPage(focus: BotTaskFocus | null): TasksPage | null {
     : { kind: 'workflow', id: focus.id }
 }
 
-interface BotPreviewTarget {
-  entry: BotWorkspaceEntry
-  root?: string
-  sessionId?: string
-}
-
-function focusSpaceEntry(botId: string, focus: BotSpaceFileFocus | null): BotPreviewTarget | null {
-  if (!focus) return null
-  if (focus.root) {
-    return {
-      entry: {
-        name: basename(focus.path) || focus.path,
-        path: focus.path,
-        kind: 'file',
-        size: 0,
-        updatedAt: 0,
-      },
-      root: focus.root,
-      ...(focus.sessionId && { sessionId: focus.sessionId }),
-    }
-  }
-  const list = useSpaceStore.getState().lists[botId]
-  const existing = list
-    ? [...list.notes, ...list.inbox, ...list.temp].find((entry) => entry.path === focus.path)
-    : undefined
-  if (existing && existing.kind === 'file') return { entry: existing }
-  return {
-    entry: {
-      name: basename(focus.path) || focus.path,
-      path: focus.path,
-      kind: 'file',
-      size: 0,
-      updatedAt: 0,
-    },
-  }
-}
-
 /** Extracts the first plain sentence from a Bot's ROLE.md text for the profile header. */
 function firstRoleSentence(role: string | null | undefined): string {
   if (!role) return ''
@@ -234,6 +192,9 @@ function firstRoleSentence(role: string | null | undefined): string {
  */
 export const BotProfileColumn = memo(function BotProfileColumn({
   bot,
+  panel,
+  projectPath,
+  previewChat,
   hostName,
   offlineHost,
   floating,
@@ -241,6 +202,9 @@ export const BotProfileColumn = memo(function BotProfileColumn({
   onClose,
 }: {
   bot: BotView
+  panel: string
+  projectPath: string | null
+  previewChat: BotChat | null
   hostName: string
   offlineHost: string | null
   floating: boolean
@@ -266,35 +230,6 @@ export const BotProfileColumn = memo(function BotProfileColumn({
     if (focus) takeBotTaskFocus()
   }, [focus])
 
-  const fileFocus = useBotPanelStore((s) => (s.fileFocus?.botId === bot.id ? s.fileFocus : null))
-  const folderFocus = useBotPanelStore((s) =>
-    s.folderFocus?.botId === bot.id ? s.folderFocus : null,
-  )
-  const [spaceFolder, setSpaceFolder] = useState<string | null>(() => folderFocus?.path ?? null)
-  const [spaceRefreshSeq, setSpaceRefreshSeq] = useState(0)
-  const [previewFile, setPreviewFile] = useState<BotPreviewTarget | null>(() =>
-    focusSpaceEntry(bot.id, fileFocus),
-  )
-  const [seenFileFocus, setSeenFileFocus] = useState(fileFocus)
-  const [seenFolderFocus, setSeenFolderFocus] = useState(folderFocus)
-  if (fileFocus !== seenFileFocus) {
-    setSeenFileFocus(fileFocus)
-    const next = focusSpaceEntry(bot.id, fileFocus)
-    if (next) setPreviewFile(next)
-  }
-  if (folderFocus !== seenFolderFocus) {
-    setSeenFolderFocus(folderFocus)
-    if (folderFocus) {
-      setSpaceFolder(folderFocus.path)
-      setPreviewFile(null)
-    }
-  }
-  useEffect(() => {
-    if (fileFocus) takeBotFileFocus()
-  }, [fileFocus])
-  useEffect(() => {
-    if (folderFocus) takeBotFolderFocus()
-  }, [folderFocus])
   const [compact, setCompact] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const [copy, setCopy] = useState<BotRequest | null>(null)
@@ -344,8 +279,7 @@ export const BotProfileColumn = memo(function BotProfileColumn({
   const workingSlots = requests.filter(holdsBotSlot).length
   const workingTotal = Math.max(runningCount, workingSlots)
   const totalWaiting = waitingTasks + waitingMemory
-  const isSubpage =
-    (view === 'tasks' && tasksPage.kind !== 'list') || (view === 'space' && previewFile !== null)
+  const isSubpage = view === 'tasks' && tasksPage.kind !== 'list'
 
   // The collapsing header follows the scroll through CSS variables only: a class toggled at the
   // threshold that changed the switcher's padding moved everything below it by 4px each time the
@@ -390,10 +324,6 @@ export const BotProfileColumn = memo(function BotProfileColumn({
   const handleViewChange = (next: BotPanelView) => {
     setBotPanelView(bot.id, next)
     if (next === 'tasks') setTasksPage({ kind: 'list' })
-    if (next !== 'space') {
-      setPreviewFile(null)
-      setSpaceFolder(null)
-    }
     if (scrollRef.current) scrollRef.current.scrollTop = 0
     syncScroll()
   }
@@ -427,7 +357,6 @@ export const BotProfileColumn = memo(function BotProfileColumn({
     }
     if (added > 0) {
       toast(t('space.added', { count: added, name: bot.name }), undefined, { tone: 'success' })
-      setSpaceRefreshSeq((n) => n + 1)
       await refreshSpace(bot.id, { force: true }).catch(() => {})
     }
   }
@@ -533,16 +462,22 @@ export const BotProfileColumn = memo(function BotProfileColumn({
     <aside
       className={cn('kbp-side', floating && 'kbp-side--float')}
       aria-label={bot.name}
-      onDragOver={(event) => {
-        if (view !== 'space' || previewFile !== null) return
+      onDragOverCapture={(event) => {
+        if (view !== 'space') return
         if (!event.dataTransfer.types.includes('Files')) return
+        event.stopPropagation()
         event.preventDefault()
         setDragOver(true)
       }}
       onDragLeave={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragOver(false)
       }}
-      onDrop={(event) => void handleSpaceDrop(event)}
+      onDropCapture={(event) => {
+        if (view === 'space' && event.dataTransfer.types.includes('Files')) {
+          event.stopPropagation()
+          void handleSpaceDrop(event)
+        }
+      }}
     >
       <div className="kbp-tools app-region-no-drag">
         <Tooltip>
@@ -622,18 +557,6 @@ export const BotProfileColumn = memo(function BotProfileColumn({
             />
           )}
         </div>
-      ) : view === 'space' && previewFile !== null ? (
-        <div className="kbp-body">
-          <BotSpacePreview
-            bot={bot}
-            entry={previewFile.entry}
-            root={previewFile.root}
-            sessionId={previewFile.sessionId}
-            currentFolder={spaceFolder}
-            onBack={() => setPreviewFile(null)}
-          />
-          <BotSpaceFooter botId={bot.id} currentFolder={spaceFolder} />
-        </div>
       ) : (
         <div className="kbp-body" data-sheet={sheetOpen ? 'open' : 'closed'}>
           <div
@@ -654,7 +577,11 @@ export const BotProfileColumn = memo(function BotProfileColumn({
           </div>
 
           <div className="kbp-main-area">
-            <div ref={scrollRef} className="kbp-scroll-main" onScroll={onListScroll}>
+            <div
+              ref={scrollRef}
+              className={cn('kbp-scroll-main', view === 'space' && 'kbp-files')}
+              onScroll={onListScroll}
+            >
               <div ref={idRef} className="kbp-id">
                 <BotAvatar
                   avatar={bot.avatar}
@@ -730,10 +657,10 @@ export const BotProfileColumn = memo(function BotProfileColumn({
                 ) : (
                   <BotSpaceSection
                     bot={bot}
-                    currentFolder={spaceFolder}
-                    refreshKey={spaceRefreshSeq}
-                    onOpenFolder={setSpaceFolder}
-                    onSelectFile={(entry) => setPreviewFile({ entry })}
+                    panel={panel}
+                    projectPath={projectPath}
+                    chat={previewChat}
+                    onQuoted={floating ? onClose : undefined}
                   />
                 )}
               </div>
@@ -764,12 +691,12 @@ export const BotProfileColumn = memo(function BotProfileColumn({
           ) : view === 'memory' ? (
             <BotMemoryFooter botName={bot.name} count={bot.memoryCount} />
           ) : (
-            <BotSpaceFooter botId={bot.id} currentFolder={spaceFolder} />
+            <BotSpaceFooter botId={bot.id} projectPath={projectPath} />
           )}
         </div>
       )}
 
-      {dragOver && view === 'space' && previewFile === null && (
+      {dragOver && view === 'space' && (
         <div className="kbp-drop-overlay" aria-hidden>
           <div className="kbp-drop-overlay__card">
             <Glyph icon={Upload01Icon} size={20} />

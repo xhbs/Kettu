@@ -2,7 +2,7 @@
   "name": "kettu",
   "productName": "Kettu",
   "desktopName": "kettu.desktop",
-  "version": "0.1.90-fix-1",
+  "version": "0.1.90-fix-2",
   "private": true,
   "description": "A beautifully crafted desktop workbench for terminal coding agents.",
   "author": "Amigoer",
