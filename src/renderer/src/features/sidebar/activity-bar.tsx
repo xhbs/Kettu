@@ -21,7 +21,7 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { visibleBotsForHost } from '@shared/bot-sidebar-dedupe'
-import { botChats, type BotView } from '@shared/bots'
+import type { BotView } from '@shared/bots'
 import type { SidebarPage } from '@shared/settings'
 import { reorderVisibleSidebarPages } from '@shared/sidebar-activity-layout'
 import {
@@ -56,12 +56,12 @@ import { identityOf } from '@renderer/features/account/model'
 import { PlanRing } from '@renderer/features/account/plan-ring'
 import { RemoteButton } from '@renderer/features/account/remote-button'
 import { useSettingsAttention, useThisComputerName } from '@renderer/features/account/use-account'
-import { TurnDots } from '@renderer/features/session/turn-dots'
 import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
 import { useNarrowWindow } from '@renderer/features/shell/narrow'
 import { useCloudOff } from '@renderer/lib/cloud'
 import { formatShortcut, isHosted, isWeb } from '@renderer/lib/platform'
 import { useAriaShortcut, useFormattedShortcut } from '@renderer/lib/shortcuts'
+import { barTipOffset } from '@renderer/lib/ui-scale'
 import { useAccountStore } from '@renderer/stores/account'
 import { useBotsStore } from '@renderer/stores/bots'
 import { isAway, shownHosts, useOtherHosts } from '@renderer/stores/hosts'
@@ -102,13 +102,6 @@ function ActivityCornerBadge({ badge }: { badge: ActivityBarBadge | null }) {
     return (
       <span aria-hidden className="kettu-ab-badge">
         {badge.label}
-      </span>
-    )
-  }
-  if (badge.kind === 'running') {
-    return (
-      <span aria-hidden className="kettu-ab-run">
-        <TurnDots phase="working" />
       </span>
     )
   }
@@ -231,7 +224,7 @@ function ActivityPageButton({
     <ContextMenu open={menuOpen} onOpenChange={setMenuOpen}>
       <Tooltip disabled={menuOpen || dragging}>
         <TooltipTrigger delay={500} render={<ContextMenuTrigger render={button} />} />
-        <TooltipContent side="right" sideOffset={8} className="kettu-ab-tip">
+        <TooltipContent side="right" sideOffset={barTipOffset} className="kettu-ab-tip">
           <span>{label}</span>
           {detail && <small className="opacity-70">{detail}</small>}
         </TooltipContent>
@@ -300,7 +293,7 @@ function ActivityNewSessionButton({ nav, tabIndex }: { nav: SidebarNavModel; tab
     <ContextMenu open={menuOpen} onOpenChange={setMenuOpen}>
       <Tooltip disabled={menuOpen}>
         <TooltipTrigger delay={500} render={<ContextMenuTrigger render={button} />} />
-        <TooltipContent side="right" sideOffset={8} className="kettu-ab-tip">
+        <TooltipContent side="right" sideOffset={barTipOffset} className="kettu-ab-tip">
           <span>{title}</span>
           <kbd className="font-sans opacity-60">{shortcut}</kbd>
         </TooltipContent>
@@ -366,12 +359,10 @@ function ActivitySessionsButton({ tabIndex }: { tabIndex: number }) {
   const hostWorkspaces = useSettingsStore((s) => s.settings.hostWorkspaces)
   const otherHosts = useOtherHosts()
   const botHomes = useBotsStore((s) => s.homes)
-  const botPendingMain = useBotsStore((s) => s.pendingMain)
-  const botPendingChat = useBotsStore((s) => s.pendingChat)
 
   const signal = useMemo(() => {
     if (!showSignalDot) {
-      return { waitingCount: 0, hasError: false, hasRunning: false, hasUnread: false }
+      return { waitingCount: 0, hasError: false, hasUnread: false }
     }
     const hosts = shownHosts(otherHosts, hostFilter, [], hostWorkspaces)
     const remoteById = new Map(otherHosts.map((host) => [host.id, host]))
@@ -385,7 +376,6 @@ function ActivitySessionsButton({ tabIndex }: { tabIndex: number }) {
       if (!remote || !isAway(remote.connection)) onlineHosts.add(hostId)
     }
     const visibleBots: BotView[] = []
-    let hasPendingBotStart = false
     for (const hostId of onlineHosts) {
       const hostBots = visibleBotsForHost({
         byId: botsById,
@@ -395,19 +385,11 @@ function ActivitySessionsButton({ tabIndex }: { tabIndex: number }) {
       })
       for (const bot of hostBots) {
         visibleBots.push(bot)
-        if (
-          !bot.paused &&
-          (Boolean(botPendingMain?.[bot.id]) ||
-            botChats(bot).some((chat) => !chat.archived && Boolean(botPendingChat?.[chat.id])))
-        ) {
-          hasPendingBotStart = true
-        }
       }
     }
     return aggregateActivitySessionsSignal({
       sessions: Object.values(sessionsById),
       bots: visibleBots,
-      hasPendingBotStart,
       isSessionExcluded: (session) =>
         !onlineHosts.has(hostOfSession(session)) || isSessionInArchivedProject(session, projects),
     })
@@ -418,8 +400,6 @@ function ActivitySessionsButton({ tabIndex }: { tabIndex: number }) {
     hostWorkspaces,
     botsById,
     botHomes,
-    botPendingMain,
-    botPendingChat,
     sessionsById,
     projects,
   ])
@@ -504,7 +484,7 @@ function ActivitySessionsButton({ tabIndex }: { tabIndex: number }) {
     <ContextMenu open={menuOpen} onOpenChange={setMenuOpen}>
       <Tooltip disabled={menuOpen}>
         <TooltipTrigger delay={500} render={<ContextMenuTrigger render={button} />} />
-        <TooltipContent side="right" sideOffset={8} className="kettu-ab-tip">
+        <TooltipContent side="right" sideOffset={barTipOffset} className="kettu-ab-tip">
           <span>{label}</span>
           {detail && (
             <small
@@ -566,7 +546,7 @@ function ActivityMoreButton({
         onOpenMarketplace={nav.openMarketplaceSmart}
         onOpenChange={setOpen}
       />
-      <TooltipContent side="right" sideOffset={8} className="kettu-ab-tip">
+      <TooltipContent side="right" sideOffset={barTipOffset} className="kettu-ab-tip">
         <span>{nav.labels.more}</span>
       </TooltipContent>
     </Tooltip>
@@ -651,7 +631,7 @@ function ActivityAccountButton({ tabIndex }: { tabIndex: number }) {
         >
           {avatarNode}
         </TooltipTrigger>
-        <TooltipContent side="right" sideOffset={8} className="kettu-ab-tip">
+        <TooltipContent side="right" sideOffset={barTipOffset} className="kettu-ab-tip">
           <span>{name || t('activityBar.account')}</span>
         </TooltipContent>
       </Tooltip>
@@ -702,7 +682,7 @@ function ActivitySettingsButton({ tabIndex }: { tabIndex: number }) {
         <Icon icon={Settings01Icon} size={20} stroke={1.65} />
         <ActivityCornerBadge badge={badge} />
       </TooltipTrigger>
-      <TooltipContent side="right" sideOffset={8} className="kettu-ab-tip">
+      <TooltipContent side="right" sideOffset={barTipOffset} className="kettu-ab-tip">
         <span>{label}</span>
         <kbd className="font-sans opacity-60">{shortcut}</kbd>
       </TooltipContent>
@@ -820,7 +800,6 @@ export function ActivityBar() {
     >
       <div className="kettu-ab-bar__top">
         <ActivityNewSessionButton nav={nav} tabIndex={tabIndexOf('newSession')} />
-        <span className="kettu-ab-sep" aria-hidden="true" />
         <ActivitySessionsButton tabIndex={tabIndexOf('sessions')} />
         <SortableList
           className="kettu-ab-pages"

@@ -30,7 +30,7 @@ import {
   isAgentCardPicked,
   toggleAgentCardChoice,
 } from '@shared/marketplace-item'
-import { displayTitle } from '@shared/marketplace'
+import { displayTitle, skillTitle } from '@shared/marketplace'
 import { thingKey } from '@shared/marketplace-computers'
 import { guessLanguage } from '@shared/listing-locale'
 import { Dropdown, Icon } from '@renderer/components/affect/app-shell'
@@ -64,6 +64,8 @@ import { ConfirmDialog, SkillAgentsDialog } from './dialogs'
 import { RemovesList } from './uninstall-parts'
 import { checkInstalledSkillUpdate } from './detail-update-check'
 import { ComputerRail } from './computer-rail'
+import { syncLocalSkills } from './local-skill-sync'
+import { LocalSkillSyncDialog } from './local-skill-sync-dialog'
 import { DiscoverEntryItem } from './discover-views'
 import { useAgentName, useBusy, useChoosableAgents, useKeptSkill } from './hooks'
 import { backLabelForTab, skillExamplePrompts, type NeedItem } from './item-page-model'
@@ -502,11 +504,23 @@ function ManagedSkillListing({
   const loading = useMarketplaceStore((s) => s.skillsLoading)
   const kept = useSettingsStore((s) => s.settings.marketplace.skills.find((x) => x.id === id))
   const updateInfo = useMarketplaceStore((s) => s.skillUpdates[id])
+  const source = useMarketplaceStore((s) => s.localSkillSources[id])
   const entry = loaded ? catalogSkill(scope, id) : null
   const showComputerRail = hasMultipleComputers && Boolean(entry)
   const multi = useMultiHostSkillStatus(id, entry?.name, showComputerRail)
   const busy = useBusy(busyKey('skill', id))
   const backLabel = backLabelForTab(tab, t)
+
+  // The host reads the rest of the folder now, so installing it from here has no more to wait for.
+  const unread = entry !== null && !kept && !offline
+  useEffect(() => {
+    if (unread) scope.request('market.skillFiles', { id }).catch(() => {})
+  }, [scope, id, unread])
+
+  const local = kept?.source === 'local'
+  useEffect(() => {
+    if (local && !offline) void useMarketplaceStore.getState().loadLocalSkillSources([id])
+  }, [useMarketplaceStore, id, local, offline])
 
   if (!entry && !kept) {
     return (
@@ -517,7 +531,7 @@ function ManagedSkillListing({
   }
 
   const name = kept?.name ?? entry!.name
-  const title = displayTitle(name)
+  const title = kept ? skillTitle(kept) : displayTitle(name)
   const description = entry?.description ?? kept?.description ?? null
   const publisher = entry?.publisher ?? null
   const official = entry?.official ?? false
@@ -622,13 +636,15 @@ function ManagedSkillListing({
             {kept?.source === 'local' && (
               <Button
                 size="md"
-                variant="secondary"
+                variant={source?.state === 'changed' ? 'primary' : 'secondary'}
                 disabled={offline}
                 loading={busy}
                 icon={<Icon icon={RefreshIcon} size={14} />}
-                onClick={() => void reloadKeptSkill(scope, kept)}
+                onClick={() =>
+                  void (source ? syncLocalSkills(scope, [kept]) : reloadKeptSkill(scope, kept))
+                }
               >
-                {t('skills.reload')}
+                {t(source ? 'skills.source.sync' : 'skills.reload')}
               </Button>
             )}
             {kept ? (
@@ -688,6 +704,23 @@ function ManagedSkillListing({
               <p className="mx-mono" data-selectable="" style={{ margin: 0 }}>
                 {kept.origin}
               </p>
+              {source && source.state !== 'same' && (
+                <p className="mx-prose" role="status" data-selectable="" style={{ margin: 0 }}>
+                  {t(
+                    source.state === 'changed'
+                      ? source.problem
+                        ? 'skills.source.blockedNote'
+                        : 'skills.source.changedNote'
+                      : `skills.source.${source.state}Note`,
+                    { reason: source.problem },
+                  )}
+                </p>
+              )}
+              {kept.displayName && (
+                <p className="mx-prose" data-selectable="" style={{ margin: 0 }}>
+                  {t('skill.side.knownAs', { name: kept.name })}
+                </p>
+              )}
             </div>
           </section>
         )}
@@ -715,6 +748,7 @@ function ManagedSkillListing({
             }}
           />
         )}
+        {local && <LocalSkillSyncDialog />}
 
         {!kept && related.length > 0 && (
           <SingleColumnMoreSection heading={t('itemPage.moreSkills')}>
@@ -775,7 +809,7 @@ export function KeptSkillControls({
       await checkInstalledSkillUpdate({
         scope,
         skill,
-        name: displayTitle(skill.name),
+        name: skillTitle(skill),
         cloudOff: catalogOff,
       })
     } finally {
@@ -787,7 +821,7 @@ export function KeptSkillControls({
       {!compact && <InstalledStatePill label={stateLabel} tone={skill.on ? 'ok' : 'off'} />}
       {fromPlugin && <FromPlugin itemId={skill.id} />}
       <SettingSwitch
-        label={t('listing.switch', { name: skill.name })}
+        label={t('listing.switch', { name: skill.displayName ?? skill.name })}
         checked={skill.on}
         disabled={pluginOff}
         onChange={(on) => void setSkillOn(scope, skill.id, on)}
@@ -836,7 +870,7 @@ export function KeptSkillControls({
           <button
             type="button"
             className="k-mkt-icon-btn"
-            aria-label={t('listing.more', { name: skill.name })}
+            aria-label={t('listing.more', { name: skill.displayName ?? skill.name })}
             aria-haspopup="menu"
             aria-expanded={open}
             onClick={toggle}
@@ -853,7 +887,7 @@ export function KeptSkillControls({
       <ConfirmDialog
         open={dialog === 'remove'}
         onOpenChange={(open) => !open && setDialog(null)}
-        title={t('get.uninstall.title', { name: displayTitle(skill.name) })}
+        title={t('get.uninstall.title', { name: skillTitle(skill) })}
         body={t('get.uninstall.byline', {
           kind: t('kind.skill'),
           host: resolveHostLabel(scope.hostId),

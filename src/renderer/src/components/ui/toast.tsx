@@ -21,16 +21,25 @@ import {
 import { applyHostTopLayerWrapperStyle } from '@renderer/components/ui/top-layer'
 import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
 import { isComposerMenuOpen, subscribeComposerMenuOpen } from '@renderer/lib/composer-menu-state'
+import { deepActiveElement } from '@renderer/lib/affect-popover'
+import {
+  attachProtectedShadowMirror,
+  createProtectedRootElement,
+  registerOverlayShadowRoot,
+} from '@renderer/lib/protected-surface'
 import {
   createToastFloorStore,
+  PROTECTED_TOP_LAYER_CLASS,
   resolveToastAnchorLayout,
   resolveToastFloorTop,
+  resolveToastTier,
   type RectBox,
   type ToastAnchorLayout,
   type ToastFloorCandidate,
 } from '@renderer/lib/protected-surface-core'
 import {
   activateTopLayer,
+  activeTopLayerTiers,
   deactivateTopLayer,
   getActivePageElevatedRects,
   nextTopLayerId,
@@ -408,15 +417,22 @@ function measureCeiling(el: HTMLElement): RectBox | null {
   return width > 0 && height > 0 ? { left, top, right, bottom, width, height } : null
 }
 
-// The toaster's inline inset from its anchor strip (`--ui-ts-offset` of `.ui-ts[data-inline]`).
+// The toaster's inline inset from its anchor strip (`--ui-ts-offset` of `.ui-ts[data-inline]`), and
+// the one its phone media query sets instead.
 const TOAST_INSET = 20
+const PHONE_TOAST_INSET = 12
+const PHONE_TOASTER = '(max-width: 600px)'
 // Between the top bar's lower edge and a top toast.
 const TOP_GAP = 8
 
+function toastInsetNow(): number {
+  return window.matchMedia(PHONE_TOASTER).matches ? PHONE_TOAST_INSET : TOAST_INSET
+}
+
 // Top toasts hang a gap under the top bar, which a theme may resize.
-function topAnchorOffsetOf(area: HTMLElement): number {
-  const bar = Number.parseFloat(window.getComputedStyle(area).getPropertyValue('--top-bar'))
-  return (Number.isFinite(bar) && bar > 0 ? bar : 52) + TOP_GAP - TOAST_INSET
+function topAnchorOffsetOf(area: HTMLElement, toastInset: number): number {
+  const bar = Number.parseFloat(window.getComputedStyle(area).getPropertyValue('--head-height'))
+  return (Number.isFinite(bar) && bar > 0 ? bar : 52) + TOP_GAP - toastInset
 }
 
 function measureToastFloorCandidate(el: HTMLElement): ToastFloorCandidate | null {
@@ -444,9 +460,18 @@ function measureToastFloorCandidate(el: HTMLElement): ToastFloorCandidate | null
   }
 }
 
+interface IsolatedToastHost {
+  root: HTMLDivElement
+  topLayer: HTMLDivElement
+  destroy: () => void
+}
+
 interface ToastHostRecord {
   layerId: string
   host: HTMLDivElement
+  /** Holds the toaster, and moves between the themed host and the isolated one. */
+  mount: HTMLDivElement
+  isolated: IsolatedToastHost | null
 }
 
 function createToastHostRecord(): ToastHostRecord {
@@ -454,12 +479,109 @@ function createToastHostRecord(): ToastHostRecord {
   const host = document.createElement('div')
   host.setAttribute('popover', 'manual')
   host.setAttribute('data-kettu-top-layer', 'toast')
+  // Base UI hides everything outside an open dialog from screen readers except [aria-live]
+  // elements. Its own value stays off: the live regions inside announce the toasts.
+  host.setAttribute('aria-live', 'off')
   host.className = 'kettu-host-top-layer'
   applyHostTopLayerWrapperStyle(host)
-  // Mount in Light DOM inside document.body so toasts take theme tokens, fonts, and theme.css
-  // while staying strictly below elevated inline trust cards in the coordinated Top Layer.
+  const mount = document.createElement('div')
+  mount.style.pointerEvents = 'none'
+  host.appendChild(mount)
+  // Mount in Light DOM inside document.body so toasts take theme tokens, fonts, and theme.css.
   document.body.appendChild(host)
-  return { layerId, host }
+  return { layerId, host, mount, isolated: null }
+}
+
+// A shadow root beside <body> with only the built-in styles, for toasts over a trust surface.
+function createIsolatedToastHost(): IsolatedToastHost {
+  const host = document.createElement('div')
+  host.setAttribute('data-kettu-top-layer', 'toast')
+  const shadowRoot = host.attachShadow({ mode: 'open' })
+  const topLayer = document.createElement('div')
+  topLayer.setAttribute('popover', 'manual')
+  topLayer.className = PROTECTED_TOP_LAYER_CLASS
+  const root = createProtectedRootElement()
+  topLayer.appendChild(root)
+  shadowRoot.appendChild(topLayer)
+  document.documentElement.appendChild(host)
+  const cleanupMirror = attachProtectedShadowMirror(shadowRoot, 'overlay', root)
+  const cleanupRegistry = registerOverlayShadowRoot(shadowRoot)
+  return {
+    root,
+    topLayer,
+    destroy: () => {
+      cleanupRegistry()
+      cleanupMirror()
+      host.remove()
+    },
+  }
+}
+
+interface AnimationMark {
+  animation: Animation
+  target: Element | null
+  pseudoElement: string | null
+  name: string
+}
+
+function cssAnimationsIn(mount: HTMLElement): AnimationMark[] {
+  if (typeof mount.getAnimations !== 'function') return []
+  return mount.getAnimations({ subtree: true }).flatMap((animation) => {
+    if (!(animation instanceof CSSAnimation)) return []
+    if (!(animation.effect instanceof KeyframeEffect)) return []
+    const { target, pseudoElement } = animation.effect
+    return [{ animation, target, pseudoElement, name: animation.animationName }]
+  })
+}
+
+// Moving the toaster restarts its CSS animations, such as the hairline that counts a toast's time
+// down, and drops the focus, so both carry on from where they were.
+function moveToastMount(record: ToastHostRecord, parent: HTMLElement, show: () => void): void {
+  const { mount } = record
+  const before = cssAnimationsIn(mount).map((mark) => ({
+    ...mark,
+    time: mark.animation.currentTime,
+  }))
+  const active = deepActiveElement()
+  const focused = active instanceof HTMLElement && mount.contains(active) ? active : null
+  parent.appendChild(mount)
+  show()
+  for (const { animation, target, pseudoElement, name } of cssAnimationsIn(mount)) {
+    const old = before.find(
+      (mark) =>
+        mark.target === target && mark.pseudoElement === pseudoElement && mark.name === name,
+    )
+    if (old && old.time !== null) animation.currentTime = old.time
+  }
+  focused?.focus({ preventScroll: true })
+}
+
+/** Shows the toasts in the layer the open dialogs call for: always readable, above all of them. */
+function showToastLayer(record: ToastHostRecord): void {
+  const tier = resolveToastTier(activeTopLayerTiers())
+  if (tier === 'protected-toast') {
+    const isolated = (record.isolated ??= createIsolatedToastHost())
+    const show = () => activateTopLayer({ id: record.layerId, element: isolated.topLayer, tier })
+    if (record.mount.parentElement === isolated.root) show()
+    else moveToastMount(record, isolated.root, show)
+    return
+  }
+  const show = () => activateTopLayer({ id: record.layerId, element: record.host, tier })
+  if (record.mount.parentElement === record.host) show()
+  else moveToastMount(record, record.host, show)
+  dropIsolatedToastHost(record)
+}
+
+function hideToastLayer(record: ToastHostRecord): void {
+  deactivateTopLayer(record.layerId)
+  if (record.mount.parentElement !== record.host) record.host.appendChild(record.mount)
+  dropIsolatedToastHost(record)
+}
+
+function dropIsolatedToastHost(record: ToastHostRecord): void {
+  const { isolated } = record
+  record.isolated = null
+  isolated?.destroy()
 }
 
 /** The toasts' layer, mounted once at the app's root. */
@@ -483,12 +605,12 @@ export function Toaster() {
     const record = createToastHostRecord()
     hostRef.current = record
     // eslint-disable-next-line react-hooks/set-state-in-effect -- sync Light DOM portal container lifecycle
-    setPortalRoot(record.host)
+    setPortalRoot(record.mount)
     return () => {
       floorAnimRef.current?.cancel()
       floorAnimRef.current = null
       prevLayoutRef.current = null
-      deactivateTopLayer(record.layerId)
+      hideToastLayer(record)
       record.host.remove()
       hostRef.current = null
       setPortalRoot(null)
@@ -496,15 +618,17 @@ export function Toaster() {
   }, [])
 
   // Enter the controlled Top Layer only while at least one toast is active so closed toast hosts
-  // keep zero idle Top Layer footprint.
+  // keep zero idle Top Layer footprint, and follow the dialogs that open and close meanwhile.
   useLayoutEffect(() => {
     const record = hostRef.current
     if (!record) return
-    if (shown) {
-      activateTopLayer({ id: record.layerId, element: record.host, tier: 'toast' })
-    } else {
-      deactivateTopLayer(record.layerId)
+    if (!shown) {
+      hideToastLayer(record)
+      return
     }
+    const show = () => showToastLayer(record)
+    show()
+    return subscribeTopLayerChange(show)
   }, [shown, portalRoot])
 
   // A toast can cover the browser pane's native view when it overlaps it, without holding a
@@ -522,6 +646,7 @@ export function Toaster() {
     if (!box) return
     const fit = () => {
       const elevatedRects = getActivePageElevatedRects()
+      const toastInset = toastInsetNow()
       if (!area) {
         const viewportRect = {
           left: 0,
@@ -535,8 +660,8 @@ export function Toaster() {
           area: viewportRect,
           floorTop: viewportRect.bottom,
           elevatedRects,
-          topAnchorOffset: topAnchorOffsetOf(document.documentElement),
-          toastInset: TOAST_INSET,
+          topAnchorOffset: topAnchorOffsetOf(document.documentElement, toastInset),
+          toastInset,
         })
         prevLayoutRef.current = null
         floorAnimRef.current?.cancel()
@@ -572,8 +697,8 @@ export function Toaster() {
         floorTop,
         elevatedRects,
         ceilingRects,
-        topAnchorOffset: topAnchorOffsetOf(area),
-        toastInset: TOAST_INSET,
+        topAnchorOffset: topAnchorOffsetOf(area, toastInset),
+        toastInset,
       })
       const prevLayout = prevLayoutRef.current
       prevLayoutRef.current = resolved

@@ -1,10 +1,11 @@
 // Kettu's own record: a turn's rows, one per model, from what its agent reported.
 
+import { randomUUID } from 'node:crypto'
 import { harnessOf } from '@shared/agents'
 import type { AgentId, HarnessId, TokenTotals, TurnModelUsage, TurnUsage } from '@shared/thread'
 import { turnModelTotalTokens } from '@shared/turn-usage'
-import type { ModelTokens } from '../connection'
-import { estimateRowCost, normalizeModel, PRICES, type UsageRow } from './model'
+import type { CollectedTurn, ModelTokens } from '../connection'
+import { canonicalModel, estimateRowCost, normalizeModel, PRICES, type UsageRow } from './model'
 
 /** Harnesses whose output leaves the reasoning out, so the total adds it (OpenCode's own does). */
 const REASONING_APART: ReadonlySet<HarnessId> = new Set(['opencode'])
@@ -68,6 +69,26 @@ export function recordRows(turn: RecordedTurn): UsageRow[] {
   return recorded
 }
 
+/** The rows of a small request Kettu made for itself, such as a title, which is no turn of a session. */
+export function recordHidden(
+  agentId: AgentId,
+  turn: CollectedTurn,
+  sessionId: string,
+  at: number,
+): UsageRow[] {
+  return recordRows({
+    sessionId: 'kettu',
+    acpSessionId: sessionId,
+    agentId,
+    project: null,
+    turnEntryId: `task-${randomUUID()}`,
+    at,
+    tokens: turn.tokens,
+    models: turn.models ?? [],
+    model: turn.model,
+  }).map((row) => ({ ...row, turn: 0 }))
+}
+
 /**
  * Extracts `turnEntryId` from a Kettu usage key (`ob:<sessionId>:<turnEntryId>:<model>`) using
  * the stored model column so colons inside entry IDs (e.g. `e:4`) or model names remain intact.
@@ -113,10 +134,11 @@ export function buildTurnUsage(
     const total = row.input + row.output + reasoning + row.cacheRead + row.cacheWrite
     if (total <= 0) continue
     const estimated = estimateRowCost(row)
-    const existing = grouped.get(row.model)
+    const model = canonicalModel(row.model)
+    const existing = grouped.get(model)
     if (!existing) {
-      grouped.set(row.model, {
-        model: row.model,
+      grouped.set(model, {
+        model,
         input: row.input,
         output: row.output,
         reasoning,

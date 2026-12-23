@@ -10,7 +10,12 @@ import {
 } from 'react'
 import { Add01Icon, Delete02Icon, DragDropVerticalIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import { MAX_PINNED_MODELS, type AgentStatus, type AutoCompactRow } from '@shared/agent-host'
+import {
+  MAX_PINNED_MODELS,
+  reorderPinnedModels,
+  type AgentStatus,
+  type AutoCompactRow,
+} from '@shared/agent-host'
 import {
   encodeProviderModelChoice,
   formatContextTokens,
@@ -19,6 +24,7 @@ import {
 } from '@shared/agent-providers'
 import { canonicalClaudeModel, isSyntheticClaudeGatewayAlias } from '@shared/agents'
 import { takesAutoCompact, type CompactSpec } from '@shared/auto-compact'
+import { offeredProviderModels, providerModelsCleared } from '@shared/providers'
 import { LIGHT_MODEL_CHARS } from '@shared/settings'
 import type { AgentId } from '@shared/thread'
 import { CUSTOM_MODEL_TIERS, type CustomModelTier } from '@shared/workflow'
@@ -30,6 +36,7 @@ import {
   validateCustomModelInput,
 } from '@shared/workflow-custom-models'
 import { Icon } from '@renderer/components/affect/app-shell'
+import { ChooseModelsRows } from '@renderer/components/providers/choose-models'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import {
   modelLists,
@@ -42,12 +49,17 @@ import { SortableGroup, SortableList } from '@renderer/features/sidebar/sortable
 import { errorMessage } from '@renderer/lib/host'
 import { useHostHas } from '@renderer/lib/host-features'
 import {
+  optionsFailed,
   optionsLoaded,
   optionsOn,
   readHostAgentOptions,
   useAgentOptionsStore,
 } from '@renderer/stores/agent-options'
-import { useAgentProviderConfig } from '@renderer/stores/agent-providers'
+import {
+  clearedBoundProvidersFor,
+  officialSourceOff,
+  useAgentProviderConfig,
+} from '@renderer/stores/agent-providers'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { ValuePicker } from './auto-compact-rows'
 import { useAutoCompactState } from './use-auto-compact'
@@ -99,7 +111,15 @@ export const FavoriteModelsGroup = memo(
 
     const entry = useAgentOptionsStore((s) => optionsOn(s, hostId)[status.id])
     const loaded = useAgentOptionsStore((s) => optionsLoaded(s, hostId))
-    const { providers, config: providerConfig } = useAgentProviderConfig(hostId, status.id)
+    const optionsUnread = useAgentOptionsStore((s) => !entry && optionsFailed(s, hostId))
+    const sources = useAgentProviderConfig(hostId, status.id)
+    const { providers, config: providerConfig } = sources
+    // Which models are offered is not known until the host sent its providers, if it has any.
+    const sourcesKnown =
+      sources.loaded || sources.unsupported === true || !supportsModelProviders(status.harnessId)
+    const officialDisabled = officialSourceOff(sources, status)
+
+    const cleared = clearedBoundProvidersFor(status.harnessId, providerConfig, providers)
 
     const customModels = useSettingsStore(
       (s) => s.settings.workflow.customModels ?? EMPTY_CUSTOM_MODELS,
@@ -134,6 +154,7 @@ export const FavoriteModelsGroup = memo(
 
     const allItems = useMemo<FavoriteModelItem[]>(() => {
       const items: FavoriteModelItem[] = []
+      if (!sourcesKnown) return items
       const officialLabel =
         status.account && status.account.kind !== 'none' && status.account.label
           ? status.account.label
@@ -145,14 +166,12 @@ export const FavoriteModelsGroup = memo(
               const provider = providers.find((p) => p.id === binding.providerId)
               if (!provider) return null
               const route = resolveProviderRoute(status.harnessId, provider, binding)
-              if (route.kind === 'unavailable') return null
+              if (route.kind === 'unavailable' || providerModelsCleared(provider)) return null
               return { provider, binding }
             })
             .filter((item): item is NonNullable<typeof item> => item !== null)
         : []
 
-      const officialDisabled =
-        supportsModelProviders(status.harnessId) && providerConfig.officialDisabled === true
       const hasOfficial = Boolean(!officialDisabled && lists && lists.all.length > 0)
       const multiSource = (hasOfficial ? 1 : 0) + enabledProviders.length > 1
 
@@ -178,8 +197,7 @@ export const FavoriteModelsGroup = memo(
       }
 
       for (const { provider, binding } of enabledProviders) {
-        const enabled = provider.models.filter((m) => m.enabled)
-        const candidates = enabled.length > 0 ? [...enabled] : [...provider.models]
+        const candidates = offeredProviderModels(provider)
         if (candidates.length === 0 && binding.mainModel?.trim()) {
           candidates.push({
             id: binding.mainModel.trim(),
@@ -223,8 +241,9 @@ export const FavoriteModelsGroup = memo(
       claude,
       lists,
       providerConfig.bindings,
-      providerConfig.officialDisabled,
+      officialDisabled,
       providers,
+      sourcesKnown,
       status.account,
       status.harnessId,
       status.id,
@@ -275,44 +294,51 @@ export const FavoriteModelsGroup = memo(
       }
     }, [allItems, pinned])
 
-    const storedRef = useRef(stored)
-    const valuesRef = useRef(values)
+    // The host was read and keeps nothing for the agent yet, so it has no favorite to lose.
+    const unkept = loaded && !entry && !optionsUnread
+    const latest = useRef({ stored, pinned, values, unkept })
     useLayoutEffect(() => {
-      storedRef.current = stored
-      valuesRef.current = values
-    }, [stored, values])
+      latest.current = { stored, pinned, values, unkept }
+    }, [stored, pinned, values, unkept])
 
-    const save = useCallback(
-      (next: string[]) => {
-        setError(null)
-        setSent({ over: storedRef.current, next })
-        request('agents.setPinnedModels', { agentId: status.id, models: next }).catch(
-          (e: unknown) => {
-            setSent(null)
-            setError(errorMessage(e))
-          },
-        )
-      },
-      [request, status.id],
-    )
+    const save = useCallback((next: string[], send: () => Promise<void>) => {
+      setError(null)
+      setSent({ over: latest.current.stored, next })
+      send().catch((e: unknown) => {
+        setSent(null)
+        setError(errorMessage(e))
+      })
+    }, [])
+
+    const reset = () =>
+      save([], () => request('agents.setPinnedModels', { agentId: status.id, models: [] }))
 
     const handleToggle = useCallback(
       (value: string, add: boolean) => {
-        const current = valuesRef.current
-        save(add ? [...current, value] : current.filter((v) => v !== value))
+        const current = (latest.current.pinned ?? []).filter((v) => v !== value)
+        const next = add ? [...current, value] : current
+        // Only the one model is sent, so favorites this list does not show or know of stay.
+        save(next, () =>
+          latest.current.unkept
+            ? request('agents.setPinnedModels', { agentId: status.id, models: next })
+            : request('agents.pinModel', { agentId: status.id, model: value, pinned: add }),
+        )
       },
-      [save],
+      [request, save, status.id],
     )
 
     const move = useCallback(
-      (from: number, to: number) => {
-        const next = [...valuesRef.current]
-        const [value] = next.splice(from, 1)
-        if (value === undefined) return
-        next.splice(to, 0, value)
-        save(next)
+      (_from: number, to: number, value: string) => {
+        const { pinned: all = [], values: shown } = latest.current
+        if (!shown.includes(value)) return
+        const order = shown.filter((v) => v !== value)
+        order.splice(to, 0, value)
+        const next = reorderPinnedModels(all, order)
+        save(next, () =>
+          request('agents.setPinnedModels', { agentId: status.id, models: next, reorder: true }),
+        )
       },
-      [save],
+      [request, save, status.id],
     )
 
     const customValidation = validateCustomModelInput(customDraft, savedCustomIds)
@@ -355,7 +381,8 @@ export const FavoriteModelsGroup = memo(
     const showCustomIds = status.id !== 'fake-agent'
     if (!showPinColumn && !hasCompact && !showCustomIds) return null
 
-    const full = favorites.length >= MAX_PINNED_MODELS
+    const pinnedCount = pinned?.length ?? 0
+    const full = pinnedCount >= MAX_PINNED_MODELS
     const showCompactCol = hasCompact
     const perModelCompact =
       hasCompact && compact.perModel && compact.settings !== null && compact.spec !== null
@@ -413,11 +440,7 @@ export const FavoriteModelsGroup = memo(
               description: groupDesc,
               ...(favorites.length > 0 && { count: favorites.length }),
               actions: showPinColumn ? (
-                <SetButton
-                  variant="ghost"
-                  disabled={favorites.length === 0}
-                  onClick={() => save([])}
-                >
+                <SetButton variant="ghost" disabled={pinnedCount === 0} onClick={reset}>
                   {t('agents.favorites.reset')}
                 </SetButton>
               ) : undefined,
@@ -548,26 +571,27 @@ export const FavoriteModelsGroup = memo(
               <RowShell key={`custom:${modelId}`}>
                 <div
                   className="k-models-row"
-                  data-pin={showPinColumn || undefined}
+                  data-pin="true"
+                  data-custom="true"
                   data-compact={showCompactCol || undefined}
                 >
                   <div className="k-models-row__main">
                     <span aria-hidden className="k-sort-gap" />
                     <span className="k-model-id-tag">ID</span>
                     <span className="ui-sg-label">
-                      <b className="k-mono">{modelId}</b>
+                      <b className="k-mono" title={modelId}>
+                        {modelId}
+                      </b>
                     </span>
                   </div>
-                  {showPinColumn && (
-                    <span className="k-models-row__pin">
-                      <SettingSelect<CustomModelTier | ''>
-                        label={t('agents.workflow.customModels.tierLabel', { model: modelId })}
-                        value={tier ?? ''}
-                        options={tierOptions}
-                        onChange={(next) => updateCustomTier(modelId, next === '' ? null : next)}
-                      />
-                    </span>
-                  )}
+                  <span className="k-models-row__pin">
+                    <SettingSelect<CustomModelTier | ''>
+                      label={t('agents.workflow.customModels.tierLabel', { model: modelId })}
+                      value={tier ?? ''}
+                      options={tierOptions}
+                      onChange={(next) => updateCustomTier(modelId, next === '' ? null : next)}
+                    />
+                  </span>
                   <span className="k-models-row__compact k-models-row__custom-end">
                     {showCompactCol &&
                       (canCompactCustom && compact.spec ? (
@@ -595,6 +619,20 @@ export const FavoriteModelsGroup = memo(
               </RowShell>
             )
           })}
+
+          {optionsUnread && !officialDisabled && (
+            <RowShell id="models-unread">
+              <p role="status" className="k-row-note" data-wrap="">
+                {t('agents.models.readFailed')}
+              </p>
+            </RowShell>
+          )}
+
+          {cleared.length > 0 && (
+            <RowShell id="cleared-providers">
+              <ChooseModelsRows providers={cleared} hostId={hostId} className="py-1.5" />
+            </RowShell>
+          )}
 
           {showCustomIds && (
             <RowShell id="workflow-custom-models">

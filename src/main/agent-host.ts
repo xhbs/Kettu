@@ -18,12 +18,8 @@ import {
 } from '@shared/artifacts'
 import type { AttachmentGrant } from '@shared/attachments'
 import type { BotRemoteAnswer, BotRemoteCall, BotRemoteEvent } from '@shared/bots'
-import type {
-  ArchivedBotWorkPruneOptions,
-  ArchivedBotWorkPruneSummary,
-} from '@shared/storage-cleanup'
 import type { HostBridgeAnswer, HostBridgeCall, HostBridgeEvent } from '@shared/host-dispatch'
-import { formatPortErrorMessage } from '@shared/port-rpc'
+import { formatPortErrorMessage, type PortError } from '@shared/port-rpc'
 import {
   isOriginDecision,
   type BrowserCallAnswer,
@@ -105,6 +101,8 @@ import { GrantRequests } from './grant-requests'
 import type { MarketKeysPush } from './market-keys'
 import { marketCallOf } from './market-api'
 import { t } from './i18n'
+import { IslandHostPort } from './island/host-port'
+import type { AgentStatus } from '@shared/agent-host'
 import { createLogger } from './log'
 import { protocolBridgeFailure } from './native-plugins/protocol-bridge'
 import { updaterUserAgent } from './update-sources'
@@ -231,9 +229,11 @@ export interface AgentHostDeps {
   botWebhookSecret?: (entryId: unknown, value: unknown) => Promise<string | null>
   botChannelSecret?: (connectionId: unknown, values: unknown) => Promise<string | null>
   /** 保存或清除（null）模型服务商 API Key；成功落盘后返回 null。 */
-  providerKey?: (providerId: unknown, value: unknown) => Promise<string | null>
+  providerKey?: (providerId: unknown, value: unknown, addresses: unknown) => Promise<string | null>
   /** The host's first start found the programs of these harnesses; main adds their agents. */
   onFirstStart?(harnesses: unknown): void
+  /** The user started a session with this agent, or switched one to it. */
+  onAgentUsed?(agentId: unknown): void
   /** The themes plugins bring changed, so main reads them again. */
   onPluginThemes?(): void
   /** 已启用插件的同步后端列表或动态权限快照变化时通知主进程。 */
@@ -552,12 +552,6 @@ export class AgentHost {
     (result: { ok: boolean; error?: string }) => void
   >()
   private nextRebuildSearchId = 1
-  /** Pending archived bot_work retention prune requests answered by host:storage-prune-bot-work. */
-  private readonly pruneBotWorkRequests = new Map<
-    number,
-    (result: { ok: boolean; summary?: ArchivedBotWorkPruneSummary; error?: string }) => void
-  >()
-  private nextPruneBotWorkId = 1
   /** 最近一次由 agent-host 同步上来的插件同步后端列表与权限快照。 */
   private pluginSyncBackends: PluginSyncBackendInfo[] = []
   private pluginPermissions: Record<string, string[]> = {}
@@ -617,6 +611,8 @@ export class AgentHost {
         mcpBridgePath: app.isPackaged
           ? join(process.resourcesPath, 'helpers', mcpBridgeFile(process.platform))
           : join(app.getAppPath(), 'out', 'helpers', mcpBridgeFile(process.platform)),
+        appImagePath:
+          app.isPackaged && process.platform === 'linux' ? (process.env.APPIMAGE ?? null) : null,
         settings: deps.settings(),
         computer: computerHostOptions(),
         userAgent: updaterUserAgent(app.getVersion(), process.platform, process.arch),
@@ -738,6 +734,24 @@ export class AgentHost {
     port1.close()
     port2.close()
     return null
+  }
+
+  /** The agents' statuses as the host has them now, asked over a port of main's own. */
+  async agentStatuses(): Promise<AgentStatus[]> {
+    const port = this.connectMain([])
+    if (!port) throw new Error(t('island.hostNotConnected'))
+    const client = new IslandHostPort(
+      port,
+      () => {},
+      () => {},
+    )
+    try {
+      return await client.request('agents.list', undefined)
+    } catch (error) {
+      throw new Error((error as PortError).message, { cause: error })
+    } finally {
+      client.close()
+    }
   }
 
   restart(): void {
@@ -951,41 +965,6 @@ export class AgentHost {
           error: 'Agent host is not ready',
         })
         this.rebuildSearchRequests.delete(requestId)
-      }
-    })
-  }
-
-  /** Asks agent-host to prune expired archived `bot_work` history safely beyond retention. */
-  pruneArchivedBotWork(
-    options?: ArchivedBotWorkPruneOptions,
-    timeoutMs = 120_000,
-  ): Promise<ArchivedBotWorkPruneSummary> {
-    if (this.host.state !== 'ready') {
-      return Promise.reject(new Error('Agent host is not ready'))
-    }
-    const requestId = this.nextPruneBotWorkId++
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pruneBotWorkRequests.delete(requestId)
-        reject(new Error(`Archived bot_work retention prune timed out after ${timeoutMs} ms`))
-      }, timeoutMs)
-      this.pruneBotWorkRequests.set(requestId, (result) => {
-        clearTimeout(timer)
-        if (result.ok && result.summary) resolve(result.summary)
-        else reject(new Error(result.error ?? 'Failed to prune archived bot_work history'))
-      })
-      if (
-        !this.host.post({
-          type: 'host:storage-prune-bot-work-request',
-          requestId,
-          ...(options ? { options } : {}),
-        })
-      ) {
-        this.pruneBotWorkRequests.get(requestId)?.({
-          ok: false,
-          error: 'Agent host is not ready',
-        })
-        this.pruneBotWorkRequests.delete(requestId)
       }
     })
   }
@@ -1707,7 +1686,7 @@ export class AgentHost {
         const run = this.deps.providerKey
         void (
           run
-            ? run(message.providerId, message.value)
+            ? run(message.providerId, message.value, message.addresses)
             : Promise.resolve('This build keeps no API keys for model providers.')
         ).then((error) => this.host.post({ type: 'provider-key-result', callId, error }))
         break
@@ -1799,6 +1778,9 @@ export class AgentHost {
         break
       case 'host:first-start':
         this.deps.onFirstStart?.(message.harnesses)
+        break
+      case 'host:agent-used':
+        this.deps.onAgentUsed?.(message.agentId)
         break
       case 'host:artifacts-changed':
         this.contents.clear()
@@ -1900,17 +1882,6 @@ export class AgentHost {
         if (!resolve) break
         this.rebuildSearchRequests.delete(message.requestId)
         resolve({ ok: message.ok, ...(message.error ? { error: message.error } : {}) })
-        break
-      }
-      case 'host:storage-prune-bot-work': {
-        const resolve = this.pruneBotWorkRequests.get(message.requestId)
-        if (!resolve) break
-        this.pruneBotWorkRequests.delete(message.requestId)
-        resolve({
-          ok: message.ok,
-          ...(message.summary ? { summary: message.summary } : {}),
-          ...(message.error ? { error: message.error } : {}),
-        })
         break
       }
       case 'host:granted':
@@ -2133,10 +2104,6 @@ export class AgentHost {
       resolve({ ok: false, error: 'The agent host stopped before answering' })
     }
     this.rebuildSearchRequests.clear()
-    for (const resolve of this.pruneBotWorkRequests.values()) {
-      resolve({ ok: false, error: 'The agent host stopped before answering' })
-    }
-    this.pruneBotWorkRequests.clear()
     const hadPluginState =
       this.pluginSyncBackends.length > 0 || Object.keys(this.pluginPermissions).length > 0
     this.pluginSyncBackends = []

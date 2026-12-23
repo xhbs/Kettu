@@ -78,13 +78,26 @@
     "commands_other": "{{count}} commands",
     "monitors_one": "{{count}} monitor",
     "monitors_other": "{{count}} monitors",
+    "workflows_one": "{{count}} workflow",
+    "workflows_other": "{{count}} workflows",
     "scheduled_one": "{{count}} scheduled task",
     "scheduled_other": "{{count}} scheduled tasks",
     "timerLeft": "timer ({{left}} left)",
     "cronExpr": "scheduled ({{cron}})",
     "listSeparator": ", ",
     "both": "{{subagents}} and {{commands}}",
-    "openBoard": "Open board"
+    "openBoard": "Open board",
+    "openInBoard": "Show {{title}} on the board",
+    "longest": "longest",
+    "longRunning": "Running for a while",
+    "kind": {
+      "subagent": "Sub-agent",
+      "command": "Command",
+      "workflow": "Workflow",
+      "monitor": "Monitor",
+      "timer": "Timer",
+      "cron": "Scheduled"
+    }
   },
   "tool": {
     "verb": {
@@ -106,7 +119,10 @@
     "showAll": "Show all",
     "showFullDiff": "Show full diff",
     "mcp": "{{server}}: {{tool}}",
-    "hookFailed": "Hook failed"
+    "hookFailed": "Hook failed",
+    "hookName": "{{event}} hook",
+    "hookNameMatcher": "{{event}} hook ({{matcher}})",
+    "hookOrigin": "This hook comes from the agent’s own settings, not from Kettu."
   },
   "kettuTool": {
     "read_kettu_guide": "Read Kettu guide",
@@ -489,10 +505,22 @@
       "timeout": "Not answered"
     },
     "notice": "<b>{{agent}}</b> runs this project’s {{names}} with its first message; nothing holds them back. From {{files}}.",
+    "instructions": {
+      "where": "{{files}} is not loaded. Trust this folder and new sessions here load its instructions by themselves; until then this session works without them.",
+      "trust": "Trust folder",
+      "skip": "Don’t trust",
+      "answer": {
+        "use": "Folder trusted",
+        "skip": "Not trusted, project instructions not loaded",
+        "timeout": "Not answered, project instructions not loaded. The session asks again when it next starts"
+      }
+    },
     "skippedBanner": {
       "messageSettings": "Project config was skipped for this folder — project skills and settings are not loaded",
       "messageMcp": "Project MCP config was skipped for this folder — project MCP servers are not loaded",
       "messageBoth": "Project config was skipped for this folder — project skills and MCP servers are not loaded",
+      "messageInstructions": "Project instructions are not loaded because this folder is not trusted",
+      "messageInstructionsMcp": "Project instructions and MCP servers are not loaded because they were skipped for this folder",
       "filesTooltip": "{{message}} ({{files}})",
       "allowReload": "Allow & reload",
       "reloading": "Reloading…",
@@ -903,6 +931,8 @@
       "elicitationBare": "waits for an answer",
       "open": "Open {{title}}"
     },
+    "workStall_one": "is still running, with no activity for {{count}} minute",
+    "workStall_other": "is still running, with no activity for {{count}} minutes",
     "resumed": {
       "cut": "The computer was cut off; Kettu asked this work to continue from where it stopped",
       "background": "The computer was cut off while background work ran; Kettu asked this work to check it and continue",
@@ -984,6 +1014,11 @@
   "compaction": {
     "inProgress": "Compacting context…",
     "completed": "Context compacted",
+    "completedIdle": "Context compacted automatically while idle",
+    "inProgressIdle": "Compacting context automatically while idle…",
+    "failedIdle": "Couldn't compact the context automatically while idle",
+    "cancelledIdle": "Automatic compaction while idle cancelled",
+    "completedByUser": "Context compacted at your request",
     "failed": "Couldn't compact the context",
     "cancelled": "Compaction cancelled",
     "summary": "Summary"
@@ -1050,6 +1085,7 @@
     "copyMessage": "Copy message",
     "label": "Message actions",
     "edit": "Edit from here",
+    "editSteered": "Can't edit a steered message. Edit the one that started this turn.",
     "editShort": "Edit"
   },
   "editFrom": {
@@ -1286,7 +1322,11 @@
   "failed": {
     "reportProblem": "Report a problem",
     "install": "Install…",
-    "installing": "Installing…"
+    "installing": "Installing…",
+    "accessStale": "macOS file access for Kettu went stale. Restart Kettu to restore it.",
+    "restartKettu": "Restart Kettu",
+    "accessMissing": "macOS blocked this location. Turn on Full Disk Access for Kettu, then retry.",
+    "openPrivacySettings": "Open Privacy Settings"
   },
   "pending": {
     "back": "Back",
@@ -1432,8 +1472,14 @@
       "attachScopeNotice": "Temporarily attached for this session only — does not change sidebar project settings.",
       "up": "Up one folder",
       "location": "Location",
+      "editPath": "Edit path",
       "list": "Folders in {{folder}}",
       "folders": "Folders",
+      "places": "Places",
+      "home": "Home",
+      "root": "Root",
+      "matches": "Matches",
+      "complete": "Complete",
       "goIn": "Go in",
       "goUp": "Go up",
       "empty": "No folders here.",
@@ -1695,7 +1741,27 @@
         "collab": "Collab",
         "review": "Review"
       },
-      "approveOnPage": "Review and approve"
+      "approveOnPage": "Review and approve",
+      "roles": {
+        "title": "Some roles are missing",
+        "ready": "Every missing role has a replacement. Press Start to go on.",
+        "hint": "A role gives the instructions and an agent does the work. Choose another role, or use no role and choose an agent. This changes this run only, not the workflow.",
+        "edit": "Edit workflow",
+        "choose": "Choose a role",
+        "chooseFor": "Replace the role {{role}}",
+        "none": "No role, choose an agent",
+        "noneChosen": "No role",
+        "chooseAgent": "Choose an agent",
+        "chooseAgentPerStep": "Select each step to choose its agent",
+        "sameName": "There is an agent called {{agent}}. If the workflow meant that agent, use no role and choose it.",
+        "unchecked": "Can’t confirm the roles on {{host}}",
+        "why": {
+          "offline": "It is offline.",
+          "unsupported": "Its version of Kettu is too old to check.",
+          "failed": "It couldn’t be reached."
+        },
+        "startAnyway": "You can still start: press Start again."
+      }
     }
   },
   "signIn": {
@@ -1776,6 +1842,7 @@
       "titleCrash": "Interrupted when Kettu exited unexpectedly",
       "note": "Review where it left off, then continue",
       "noteWaiting": "It was waiting for your input",
+      "noteScheduled": "Its loop or timer is paused until you continue",
       "continue": "Continue",
       "continuing": "Continuing…",
       "dismiss": "Dismiss"
@@ -1807,6 +1874,13 @@
     "coldCacheDetailNoTokens": "Context is large and the prompt cache will expire before then, so auto-continue is paused to avoid a costly cold-cache rewrite. Continue manually after reset, or switch agents, compact context, or start a new session.",
     "coldCacheDetailReset": "Context is ~{{tokens}} tokens and the prompt cache expired while waiting, so auto-continue was paused to avoid a costly cold-cache rewrite. Continue manually now, or switch agents, compact context, or start a new session.",
     "coldCacheDetailResetNoTokens": "Context is large and the prompt cache expired while waiting, so auto-continue was paused to avoid a costly cold-cache rewrite. Continue manually now, or switch agents, compact context, or start a new session."
+  },
+  "continueTurn": {
+    "continue": "Continue",
+    "now": "Continue now",
+    "planned": "Continues automatically at {{time}}",
+    "nowPlanned": "Continue now · continues automatically at {{time}}",
+    "message": "Continue"
   },
   "protocolConversion": {
     "useAnotherProvider": "Use another provider"
@@ -1852,6 +1926,8 @@
       "working": "Working"
     },
     "modelWait": {
+      "preparing": "Preparing the next step",
+      "silentFor": "no new output for <time/>",
       "retrying": "Waiting for model response · retry {{attempt}}",
       "retryingOf": "Waiting for model response · retry {{attempt}}/{{max}}",
       "waitedPrefix": "idle ",
@@ -1942,6 +2018,24 @@
     "due": "Sent by {{name}} · due {{when}}",
     "catchUp": "Sent by {{name}} · Catch-up for {{when}}"
   },
+  "threadRef": {
+    "copyId": "Copy ID",
+    "copied": "Copied the ID",
+    "copiedLink": "Copied the link",
+    "archived": "Archived",
+    "offline": "Computer offline",
+    "gone": "Not in this window’s list; it may be archived or deleted.",
+    "state": {
+      "waiting": "Waiting for you",
+      "queued": "Queued",
+      "running": "Running",
+      "background": "Still running in background",
+      "interrupted": "Interrupted by restart",
+      "failed": "Failed",
+      "done": "Done",
+      "idle": "Idle"
+    }
+  },
   "link": {
     "title": "Open link?",
     "userinfo": "The text before “@” in this link is not where it goes.",
@@ -2000,6 +2094,7 @@
     "copyMarkdown": "Copy as Markdown",
     "downloadCsv": "Download CSV",
     "expandTable": "Expand table",
+    "foldedColumns": "Folded below each row",
     "tableDialogTitle": "Table",
     "filterTable": "Filter rows…",
     "tableFilteredCount": "{{shown}} / {{total}}",
@@ -2042,6 +2137,11 @@
     "openImageMore_one": "Open image {{name}} and {{count}} more",
     "openImageMore_other": "Open image {{name}} and {{count}} more",
     "moreBadge": "+{{count}}",
+    "addToComposer": "Add to composer",
+    "addFailed": "Couldn't add the image. {{message}}",
+    "pictureGone": "Its file is no longer there.",
+    "pictureUnread": "Its file couldn't be read.",
+    "noComposer": "This session can't take an image right now.",
     "pixels": "{{width}} × {{height}}",
     "retryFile": "Retry {{name}}",
     "notFound": "Not found at {{path}}.",
@@ -2241,6 +2341,7 @@
       "app": "use an app",
       "projectMcp": "start MCP servers",
       "projectSettings": "use this project’s own settings",
+      "projectInstructions": "load this folder’s instructions",
       "projectHooks": "run commands this project sets to run automatically",
       "projectEnv": "use environment variables this project sets",
       "projectHooksEnv": "run commands and use environment variables this project sets"
@@ -2583,6 +2684,7 @@
           "document": "It wrote the document it hands in during this step",
           "deliverables": "The files it hands over are there",
           "committed": "Its changes are committed",
+          "allowed_paths": "Its changes stay within the allowed paths",
           "merged": "The merge is committed",
           "picks": "Its picks hold"
         },
@@ -2888,7 +2990,7 @@
       "keys": "{{send}} asks · Esc back to the conversation",
       "runningQueue": "{{queue}} queues · Esc back to the conversation",
       "runningSteer": "{{queue}} queues · {{steer}} guides",
-      "close": "{{keys}} hides"
+      "close": "{{keys}} focuses, or hides if focused"
     },
     "queue": {
       "label": "Queued side questions: {{count}}",
@@ -2905,6 +3007,7 @@
     "send": "Ask",
     "quoted": "Quoted passage",
     "removeQuote": "Remove the quote",
+    "quoteTooLong": "The two quotes together are over {{max}} characters. Remove the one in the draft first.",
     "images": {
       "add": "Add image",
       "list": "Attached images",
@@ -3170,6 +3273,7 @@
     "undoLabel": "Undo the change to {{name}}"
   },
   "extensionChange": {
+    "installsAs": "Installs as",
     "title_install_plugin": "Install plugin",
     "title_install_skill": "Install skill",
     "title_install_theme": "Install theme",
@@ -3366,7 +3470,15 @@
       "settledAbortedCanary": "Aborted rollout after canary",
       "settledDenied": "SSH command cancelled",
       "settledTimeout": "SSH command approval timed out",
-      "settledCancelled": "SSH command interrupted"
+      "settledCancelled": "SSH command interrupted",
+      "rowOk_one": "Succeeded on {{count}} server",
+      "rowOk_other": "Succeeded on {{count}} servers",
+      "rowPartial": "{{succeeded}} succeeded, {{failed}} failed",
+      "rowSkipped": "{{succeeded}} succeeded, {{failed}} failed, {{skipped}} skipped",
+      "ran_one": "Ran {{count}} SSH command on {{servers}}",
+      "ran_other": "Ran {{count}} SSH commands on {{servers}}",
+      "servers_one": "{{count}} server",
+      "servers_other": "{{count}} servers"
     },
     "canary": {
       "cardLabel": "SSH canary verification",

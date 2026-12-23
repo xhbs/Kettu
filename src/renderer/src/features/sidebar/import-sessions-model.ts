@@ -30,6 +30,14 @@ export interface ImportProjectGroup {
   /** True when the folder exists on disk. */
   exists: boolean
   sessions: DiscoveredImportSession[]
+  /** The same sessions, one row per conversation. */
+  rows: ImportSessionRow[]
+}
+
+/** One conversation: its newest session, with the earlier versions folded under it. */
+export interface ImportSessionRow {
+  session: DiscoveredImportSession
+  earlier: DiscoveredImportSession[]
 }
 
 /** One text-only Agent filter chip in Row 2 of the toolbar. */
@@ -151,6 +159,20 @@ export function scopeDiscoveredSessions(
   })
 }
 
+/** Joins two listings of one host, newest first; `fresh` wins where both have a session. */
+export function mergeDiscoveredSessions(
+  fresh: readonly DiscoveredImportSession[],
+  known: readonly DiscoveredImportSession[],
+): DiscoveredImportSession[] {
+  const byKey = new Map<string, DiscoveredImportSession>()
+  for (const session of [...fresh, ...known]) {
+    if (!byKey.has(session.dedupeKey)) byKey.set(session.dedupeKey, session)
+  }
+  const updatedAt = (session: DiscoveredImportSession): number =>
+    session.updatedAt ? Date.parse(session.updatedAt) : 0
+  return [...byKey.values()].sort((a, b) => updatedAt(b) - updatedAt(a))
+}
+
 /**
  * Applies unified search (title, first prompt, project/folder path, branch, session ID, model,
  * harness name, or pasted CLI resume commands like `claude --resume <id>` / `codex resume <id>`).
@@ -205,6 +227,33 @@ export function filterDiscoveredSessions(
     if (hasQuery && !matchesImportSearch(session, options.query)) return false
     return true
   })
+}
+
+/**
+ * Folds the versions of one conversation in a folder into one row, in the order of `sessions`,
+ * newest first. A row leads with the newest version given, which may itself be an earlier one.
+ */
+export function foldEarlierVersions(
+  sessions: readonly DiscoveredImportSession[],
+): ImportSessionRow[] {
+  const rows: ImportSessionRow[] = []
+  const byConversation = new Map<string, ImportSessionRow>()
+  for (const session of sessions) {
+    if (session.versionGroup === undefined) {
+      rows.push({ session, earlier: [] })
+      continue
+    }
+    const key = `${folderKey(attributedPathOf(session) ?? '')}\0${session.versionGroup}`
+    const row = byConversation.get(key)
+    if (row) {
+      row.earlier.push(session)
+      continue
+    }
+    const added: ImportSessionRow = { session, earlier: [] }
+    byConversation.set(key, added)
+    rows.push(added)
+  }
+  return rows
 }
 
 /**
@@ -277,11 +326,13 @@ export function groupDiscoveredByProject(
         registered: Boolean(reg) || Boolean(disc?.registered),
         exists: disc ? disc.exists : session.cwdExists,
         sessions: [],
+        rows: [],
       }
       groups.set(key, group)
     }
     group.sessions.push(session)
   }
+  for (const group of groups.values()) group.rows = foldEarlierVersions(group.sessions)
   return [...groups.values()]
 }
 
@@ -350,23 +401,70 @@ export function selectRowRange(
   return next
 }
 
-/** Drops selected keys that no longer exist or are no longer pickable in `sessions`. */
-export function pruneSelectedKeys(
-  selected: ReadonlySet<string>,
-  sessions: readonly DiscoveredImportSession[],
-): ReadonlySet<string> {
-  if (selected.size === 0) return selected
-  const pickable = new Set<string>()
-  for (const s of sessions) {
-    if (isSessionPickable(s)) pickable.add(s.dedupeKey)
+/** A picked session, kept whole since its row may leave the lists, and the scopes that showed it. */
+export interface SessionPick {
+  session: DiscoveredImportSession
+  scopes: ReadonlySet<ImportScope>
+}
+
+/** The picks, by `dedupeKey`, in the order they were made. */
+export type SessionPicks = ReadonlyMap<string, SessionPick>
+
+/** Applies a change of the selected keys, taking the sessions it adds from the `rows` of `scope`. */
+export function changePicks(
+  picks: SessionPicks,
+  scope: ImportScope,
+  rows: readonly DiscoveredImportSession[],
+  change: (selected: ReadonlySet<string>) => ReadonlySet<string>,
+): SessionPicks {
+  const selected = change(new Set(picks.keys()))
+  const next = new Map<string, SessionPick>()
+  for (const [key, pick] of picks) if (selected.has(key)) next.set(key, pick)
+  for (const session of rows) {
+    const key = session.dedupeKey
+    if (selected.has(key) && !next.has(key)) next.set(key, { session, scopes: new Set([scope]) })
   }
-  let changed = false
-  const next = new Set<string>()
-  for (const key of selected) {
-    if (pickable.has(key)) next.add(key)
-    else changed = true
+  return next
+}
+
+/**
+ * Brings the picks up to date with the `rows` the host just listed for `scope`: one that can no
+ * longer be picked goes, and one not among them stays unless `isGone` says otherwise.
+ */
+export function refreshPicks(
+  picks: SessionPicks,
+  scope: ImportScope,
+  rows: readonly DiscoveredImportSession[],
+  isGone: (pick: SessionPick) => boolean,
+): SessionPicks {
+  if (picks.size === 0) return picks
+  const listed = new Map(rows.map((session) => [session.dedupeKey, session]))
+  const next = new Map<string, SessionPick>()
+  for (const [key, pick] of picks) {
+    const session = listed.get(key)
+    if (!session) {
+      if (!isGone(pick)) next.set(key, pick)
+    } else if (isSessionPickable(session)) {
+      next.set(key, { session, scopes: new Set([...pick.scopes, scope]) })
+    }
   }
-  return changed ? next : selected
+  return next
+}
+
+/** Counts the picks made in another scope in `scope` too, where its loaded `rows` have them. */
+export function sharePicks(
+  picks: SessionPicks,
+  scope: ImportScope,
+  rows: readonly DiscoveredImportSession[],
+): SessionPicks {
+  if (picks.size === 0) return picks
+  const next = new Map(picks)
+  for (const session of rows) {
+    const pick = picks.get(session.dedupeKey)
+    if (!pick || !isSessionPickable(session)) continue
+    next.set(session.dedupeKey, { ...pick, scopes: new Set([...pick.scopes, scope]) })
+  }
+  return next
 }
 
 /** Classifies the top-level view state of the dialog body. */
@@ -380,7 +478,7 @@ export function resolveImportDialogViewState(input: {
 }): ImportDialogViewState {
   if (input.batchActive) return 'batch'
   if (input.error && input.scopedCount === 0) return 'error'
-  if (input.loading && input.scopedCount === 0) return 'loading'
+  if (input.loading && input.visibleCount === 0) return 'loading'
   if (input.scopedCount === 0 && !input.hasActiveFilter) return 'empty'
   if (input.visibleCount === 0) return input.hasActiveFilter ? 'no_match' : 'empty'
   return 'ready'

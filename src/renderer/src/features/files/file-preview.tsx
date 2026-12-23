@@ -1,7 +1,5 @@
 import { BoundedMap } from '@renderer/lib/bounded-map'
 import {
-  lazy,
-  Suspense,
   useCallback,
   useContext,
   useEffect,
@@ -31,6 +29,8 @@ import {
 } from '@hugeicons/core-free-icons'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
+import { lazyPart } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import { officeFormatOf } from '@shared/artifact-office-file'
 import {
   filePreviewHeaderNoteState,
@@ -49,6 +49,7 @@ import {
   type MarkdownHeading,
 } from '@shared/markdown-toc'
 import { compareVersions } from '@shared/market-publish'
+import { TEXT_ENCODING_NAMES } from '@shared/text-encoding'
 import {
   DOCX_TYPE,
   MEDIA_DOCUMENT_NAME,
@@ -142,6 +143,7 @@ import { FileCommentPop, type AnchorBox } from './file-comment-pop'
 import { clampRectToBounds, type AnchorRect } from './file-note-model'
 import { isHtmlFile, previewHtml, useHtmlPreview } from './html-preview'
 import { FilePassageTarget } from './file-passage-target'
+import { EncodingSubmenu } from './encoding-menu'
 import { fileQuote, linesPassage, selectedPassage, type FilePassage } from './file-quote'
 import { mentionPaths, quoteInComposer, useComposerTarget } from './mention-lines'
 import { sendFileSelectionNote, useNoteSendAvailability } from './file-note-send'
@@ -154,13 +156,13 @@ import { PreviewSelectionToolbar } from './preview-selection-toolbar'
 import type { DocumentFailure } from './document-failure'
 import { toLocalDesktopPath, useIsLocallyOpenablePath } from './wsl-local'
 
-const CodeEditor = lazy(() => import('./code-editor'))
-const PdfStage = lazy(() => import('./pdf-viewer'))
-const WordStage = lazy(() => import('./word-viewer'))
-const SheetStage = lazy(() => import('./sheet-viewer'))
-const PptxStage = lazy(() => import('./pptx-viewer'))
-const MarkdownReader = lazy(() => import('./markdown-reader'))
-const SelectionActions = lazy(() => import('./selection-actions'))
+const CodeEditor = lazyPart(() => import('./code-editor'))
+const PdfStage = lazyPart(() => import('./pdf-viewer'))
+const WordStage = lazyPart(() => import('./word-viewer'))
+const SheetStage = lazyPart(() => import('./sheet-viewer'))
+const PptxStage = lazyPart(() => import('./pptx-viewer'))
+const MarkdownReader = lazyPart(() => import('./markdown-reader'))
+const SelectionActions = lazyPart(() => import('./selection-actions'))
 
 /** The picture's controls and zoom, which its stage hands up to the header. */
 export interface Picture {
@@ -218,6 +220,10 @@ export function FilePreview({
   const canEditMarkdown = file.content?.kind === 'text' && file.content.editable && !file.agent
   const markdownValue: MarkdownMode = file.line !== null ? 'source' : markdownMode
   const source = markdownValue === 'source'
+  const encoding =
+    file.content?.kind === 'text' || file.content?.kind === 'binary'
+      ? file.content.encoding
+      : undefined
   const office = officeFormatOf(relPath)
   const local = useIsLocallyOpenablePath(fileRoot)
   const remoteDownloadable = canDownloadFromProject(fileRoot)
@@ -678,6 +684,19 @@ export function FilePreview({
                     {t('preview.showIn', { name: fileManagerName() })}
                   </DropdownMenuItem>
                 )}
+                {encoding && (
+                  <EncodingSubmenu
+                    target={{
+                      projectPath: fileRoot,
+                      path: relPath,
+                      ...(file.sessionId && { sessionId: file.sessionId }),
+                    }}
+                    shown={encoding}
+                    // The edits are of the text as it was read.
+                    disabled={file.dirty || file.saving}
+                    onChosen={() => readAgain(projectPath, file.path)}
+                  />
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
           </>
@@ -1000,9 +1019,14 @@ function Notes({ projectPath, file }: { projectPath: string; file: OpenFile }) {
     )
   }
   if (file.content?.kind === 'text' && !file.content.editable) {
+    const used = file.content.encoding?.used
     return (
       <Bar tone="muted">
-        <span className="min-w-0 flex-1">{t('preview.readOnly')}</span>
+        <span className="min-w-0 flex-1">
+          {used && used !== 'utf-8'
+            ? t('preview.readOnlyEncoding', { encoding: TEXT_ENCODING_NAMES[used] })
+            : t('preview.readOnly')}
+        </span>
       </Bar>
     )
   }
@@ -1212,7 +1236,7 @@ function Body({
     )
   }
   return (
-    <Suspense fallback={<Lines />}>
+    <PartBoundary fallback={<Lines />}>
       <CodeEditor
         projectPath={projectPath}
         panel={panel}
@@ -1227,7 +1251,7 @@ function Body({
         onConsumeInitialAnchor={onConsumeModeAnchor}
         registerAnchorCapture={registerModeAnchorCapture}
       />
-    </Suspense>
+    </PartBoundary>
   )
 }
 
@@ -1388,7 +1412,7 @@ function FileReader({
     [file.root, fileRoot, projectPath],
   )
   return (
-    <Suspense fallback={<Lines />}>
+    <PartBoundary fallback={<Lines />}>
       <MarkdownReader
         viewKey={`${projectPath}\0${panel}\0${file.path}`}
         text={text}
@@ -1406,7 +1430,7 @@ function FileReader({
         onTocOpenChange={markdownToc?.onOpenChange}
         {...send.actions}
       />
-    </Suspense>
+    </PartBoundary>
   )
 }
 
@@ -1570,7 +1594,7 @@ function FileDocument({
     onFailed: failed,
   }
   return (
-    <Suspense fallback={<Lines />}>
+    <PartBoundary fallback={<Lines />}>
       {kind === 'pdf' && (
         <SelectionActions {...send.actions}>
           <PdfStage {...stage} path={tabPath} onPicture={onPicture} />
@@ -1587,7 +1611,7 @@ function FileDocument({
           <PptxStage {...stage} />
         </SelectionActions>
       )}
-    </Suspense>
+    </PartBoundary>
   )
 }
 
@@ -1728,7 +1752,7 @@ function FileMedia({
           aria-label={name}
           onLoadedMetadata={(event) => setSeconds(event.currentTarget.duration)}
           onError={(event) => failed(playerFailure(event.currentTarget))}
-          className="w-full max-w-[420px]"
+          className="w-full max-w-[calc(420px*var(--ui-scale))]"
         />
         {meta}
       </div>

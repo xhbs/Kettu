@@ -5,6 +5,7 @@
 
 import {
   ATTENTION_SETTING,
+  attentionBackgroundTasks,
   attentionNotice,
   attentionSoundScenario,
   pushedAttention,
@@ -33,7 +34,7 @@ import {
   type RemoteDesktopViewerToHostControl,
 } from '@shared/remote-desktop'
 import { REMOTE_DESKTOP_PLUGIN_ID } from '@shared/native-plugins'
-import { PortRequestError } from '@shared/port-rpc'
+import { formatPortErrorMessage, PortRequestError } from '@shared/port-rpc'
 import { DATA_LANE_FEATURE } from '@shared/remote/data-lane'
 import type { MuxStream } from '@shared/remote/stream-mux'
 import type { WebDataLane } from '@shared/remote/web-data-lane'
@@ -87,7 +88,12 @@ import {
   saveMedia,
   type SaveProgress,
 } from './media'
-import { browserNotifications, notifyAttention, notifyTest } from './notifications'
+import {
+  browserNotifications,
+  notifyAttention,
+  notifyTest,
+  type WebNotifyDeps,
+} from './notifications'
 import { playWebAudioBytes, playWebNotificationSound } from '@renderer/lib/notification-sound'
 import type { NotificationSoundScenario } from '@shared/notification-sounds'
 import type { SettingsFile } from '@shared/settings'
@@ -464,14 +470,24 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       context.push?.active === true &&
       pushedAttention({ type: 'host:attention', ...attention } as AttentionMessage) !== null
     noteTabAttention(attention, { settings: () => currentSettings, inFront })
-    notifyAttention(attention, {
+    const deps: WebNotifyDeps = {
       notifications: browserNotifications(),
       settings: () => currentSettings,
       inFront,
       open,
       // The host pushes a page out of view what it pushes any device.
       pushed: () => isPushed,
-    })
+    }
+    if (attentionBackgroundTasks(attention) > 0 && !inFront()) {
+      void import('@renderer/lib/i18n').then(({ i18n }) =>
+        notifyAttention(attention, {
+          ...deps,
+          stillRunning: (count, body) => i18n.t('web:notifications.stillRunning', { count, body }),
+        }),
+      )
+    } else {
+      notifyAttention(attention, deps)
+    }
     if (!isPushed && currentSettings.notifications[ATTENTION_SETTING[attention.kind]]) {
       const scenario = attentionSoundScenario(attention)
       const preset = resolveNotificationSound(currentSettings.notifications, scenario, {
@@ -510,6 +526,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
     app: {
       // Info of the connected host computer; the browser's own bundle version is `clientVersion`.
       getInfo: () => hostInfo(),
+      userAtWindow: async () => false,
       // Links open in this browser itself, which the page cannot name.
       defaultBrowser: async () => ({ name: null, icon: null }),
       // macOS Dock tile and bundle icon inspection apply only to the macOS desktop app.
@@ -715,9 +732,12 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
         return failed
       },
       removeDevice: (id) => admin('remote.removeDevice', { id }),
+      disconnectDevice: (id) => admin('remote.disconnectDevice', { id }),
       activity: (id) => admin('remote.activity', { id }),
       reset: () => done(admin('remote.reset')),
       retryDirect: () => done(admin('remote.retryDirect')),
+      // Where another computer listens is only shown here, never changed.
+      listenChoices: () => Promise.resolve([]),
       retryRelay: () => done(admin('remote.retryRelay')),
       measureRelays: () => done(admin('remote.measureRelays')),
       useOwnRelay: (input) => admin('remote.useOwnRelay', input),
@@ -749,6 +769,9 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
         }),
       chooseInboxDir: () => unsupported('open a native folder dialog on the host'),
       openInboxDir: () => unsupported('open the host file manager'),
+      // Only the windows of the receiving computer itself are asked.
+      pendingInboxAsks: () => Promise.resolve([]),
+      answerInboxAsk: () => Promise.reject(new Error('Answered on the host itself')),
       listHostPorts: () => admin('forwards.listPorts').catch(() => []),
       downloadFile: (input) => downloadRemoteFileWeb(link, input, emitWebTransfer),
       downloadArchive: (input) => downloadRemoteArchiveWeb(link, input, emitWebTransfer),
@@ -767,6 +790,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       onUserForwardsChanged: (listener) =>
         adminEvent('forwards.changed', (event) => listener(event.status)),
       onInboxChanged: (listener) => adminEvent('inbox.changed', (event) => listener(event.status)),
+      onInboxAsks: () => () => {},
       onTransferEvent: (listener) => {
         webTransferListeners.add(listener)
         return () => {
@@ -820,6 +844,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       setAddresses: () => unsupported('connect to other hosts'),
       setRelayRoute: () => unsupported('connect to other hosts'),
       remove: () => unsupported('connect to other hosts'),
+      disconnect: () => unsupported('connect to other hosts'),
       retry: () => unsupported('connect to other hosts'),
       measureRelays: () => unsupported('connect to other hosts'),
       updateSsh: () => unsupported('connect to other hosts'),
@@ -860,6 +885,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       retryGlobal: async () => ({ shortcut: '', state: 'disabled', wayland: false }),
       onGlobalStatusChanged: () => () => {},
     },
+    areaCapture: { start: async () => {}, take: async () => null },
     themes: themesApi,
     avatars: {
       load: async (url) => {
@@ -901,6 +927,9 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
           async (path) =>
             settings.takeHost(await admin('settings.setAgentBinary', { harnessId, path })),
         ),
+      useFoundBinary: async (harnessId, path) => {
+        settings.takeHost(await admin('settings.setAgentBinary', { harnessId, path }))
+      },
       chooseShell: () =>
         askPath('shell', settings.current().terminal.shellPath ?? null, async (path) =>
           settings.takeHost(await admin('settings.setShellPath', { path })),
@@ -950,6 +979,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
     shell: {
       showDataFolder: async () => copyPath((await hostInfo()).userDataPath),
       showItem: (path) => copyPath(path),
+      locateItem: (path) => copyPath(path),
       openFile: () => unsupported('open files in another app'),
     },
     // The host's files open in apps on the host, which a browser cannot start.
@@ -1073,6 +1103,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       restartWhenIdle: () => webUpdates.restartWhenIdle(),
       cancelRestartWhenIdle: () => webUpdates.cancelRestartWhenIdle(),
       dismiss: () => done(admin('updates.dismiss')),
+      skip: (version) => admin('updates.skip', { version }),
       releaseNotes: (version, options) =>
         admin(
           'updates.releaseNotes',
@@ -1093,7 +1124,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
             typeof error === 'object' && error !== null && 'code' in error
               ? String((error as { code?: unknown }).code)
               : ''
-          const msg = error instanceof Error ? error.message : String(error)
+          const msg = formatPortErrorMessage(error)
           if (code === 'unknown_method' || /unknown method/i.test(msg)) {
             const single = await admin(
               'updates.releaseNotes',
@@ -1166,6 +1197,8 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
     },
     fileAccess: {
       status: async () => (await admin('computer.status')).fullDiskAccess ?? 'unknown',
+      startRecovery: async () => null,
+      restart: () => unsupported('restart Kettu'),
       openSettings: () => unsupported('open System Settings'),
       startAppDrag: async () => false,
     },
@@ -1174,6 +1207,8 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       hide: async () => {},
       close: async () => {},
       newTab: () => unsupported('show the browser'),
+      openTab: () => unsupported('show the browser'),
+      restoreTab: () => unsupported('show the browser'),
       selectTab: () => unsupported('show the browser'),
       closeTab: () => unsupported('show the browser'),
       revokeTab: () => unsupported('show the browser'),
@@ -1192,6 +1227,7 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       focusPage: async () => {},
       setDevTools: async () => 'closed',
       setDevToolsBounds: async () => {},
+      setResizing: async () => {},
       consoleErrors: async () => [],
       clearConsoleErrors: async () => {},
       freeze: async () => null,
@@ -1318,6 +1354,10 @@ export function webApi(link: HostLink, settings: WebSettings, context: WebHostCo
       setKey: (providerId, apiKey) =>
         link.request('providers.setKey', { providerId, apiKey }) as ReturnType<
           KettuApi['providers']['setKey']
+        >,
+      confirmKey: (providerId, endpoints) =>
+        link.request('providers.confirmKey', { providerId, endpoints }) as ReturnType<
+          KettuApi['providers']['confirmKey']
         >,
       clearKey: (providerId) =>
         link.request('providers.clearKey', { providerId }) as ReturnType<

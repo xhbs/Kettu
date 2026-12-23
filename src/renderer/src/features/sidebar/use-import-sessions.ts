@@ -5,6 +5,7 @@ import type { HarnessId } from '@shared/agents'
 import {
   DEFAULT_IMPORT_BATCH_CONCURRENCY,
   MAX_DISCOVER_LIMIT,
+  noProjectImportTier,
   sessionImportDedupeKey,
   type DiscoveredImportProject,
   type DiscoveredImportSession,
@@ -20,29 +21,36 @@ import { readiness } from '@renderer/features/agents/readiness'
 import { basename } from '@renderer/lib/format'
 import { errorCode, errorMessage, hostAt } from '@renderer/lib/host'
 import { hostOfPath, hostPath, onHost } from '@renderer/lib/host-paths'
+import { i18n } from '@renderer/lib/i18n'
 import { isWeb } from '@renderer/lib/platform'
 import { agentsOn, menuAgents, usableAgents, useAgentsStore } from '@renderer/stores/agents'
 import { useHostsStore } from '@renderer/stores/hosts'
 import { activeProjects, useProjectsStore } from '@renderer/stores/projects'
-import { useSessionsStore } from '@renderer/stores/sessions'
+import { noProjectGroup, useSessionsStore } from '@renderer/stores/sessions'
 import { closeSettings, openSession, openSettings, useViewStore } from '@renderer/stores/view'
 import { homeStart } from '@renderer/web/host-path'
 import { askHostPath } from '@renderer/web/host-path-request'
 import {
   attributedPathOf,
+  changePicks,
   computeHarnessChips,
   countUnaddedSelectedProjects,
   filterDiscoveredSessions,
+  foldEarlierVersions,
   groupDiscoveredByProject,
   isSessionPickable,
-  pruneSelectedKeys,
+  mergeDiscoveredSessions,
+  refreshPicks,
   resolveImportDialogViewState,
   sameHostFolder,
   scopeDiscoveredSessions,
   selectRowRange,
+  sharePicks,
   toggleRowSelection,
   type BatchImportItemState,
   type ImportScope,
+  type ImportSessionRow,
+  type SessionPicks,
 } from './import-sessions-model'
 
 interface ScopeDiscoveryCache {
@@ -64,6 +72,8 @@ function emptyScopeCache(): ScopeDiscoveryCache {
     error: null,
   }
 }
+
+const NOT_LOADING: Record<ImportScope, boolean> = { all: false, project: false }
 
 function isUnsupportedV2Error(error: unknown): boolean {
   const code = errorCode(error)
@@ -88,14 +98,26 @@ function isCwdMissingError(error: unknown): { missingCwd?: string } | null {
   return null
 }
 
-/** Expands a newly imported project in the sidebar so the imported session is immediately visible. */
-function expandSidebarProject(qualifiedProjectPath: string): void {
+/** Expands an imported session's group in the sidebar so the session is immediately visible. */
+function expandSidebarGroup(summary: SessionSummary, hostId: string | null): void {
+  const group = summary.scratch
+    ? noProjectGroup(hostId)
+    : hostId !== null && hostOfPath(summary.projectPath) === null
+      ? onHost(hostId, summary.projectPath)
+      : summary.projectPath
   useViewStore.setState((s) => {
-    if (!s.collapsedProjects[qualifiedProjectPath]) return s
+    if (!s.collapsedProjects[group]) return s
     const collapsedProjects = { ...s.collapsedProjects }
-    delete collapsedProjects[qualifiedProjectPath]
+    delete collapsedProjects[group]
     return { collapsedProjects }
   })
+}
+
+/** Re-reads one host's projects after an import added some, null being this computer. */
+async function refreshHostProjects(hostId: string | null): Promise<void> {
+  if (hostId === null) return useProjectsStore.getState().refresh()
+  const projects = await hostAt(hostId, 'projects.list', undefined)
+  useProjectsStore.getState().setAll(projects, hostId)
 }
 
 /**
@@ -112,6 +134,7 @@ export function useImportSessions({
   requestId = 0,
   initialScope = 'all',
   initialProjectPath = null,
+  noProject = false,
   hostId = null,
   onOpenChange,
 }: {
@@ -119,6 +142,8 @@ export function useImportSessions({
   requestId?: number
   initialScope?: ImportScope
   initialProjectPath?: string | null
+  /** Imports everything into No project instead of each session's own. */
+  noProject?: boolean
   hostId?: string | null
   onOpenChange: (open: boolean) => void
 }) {
@@ -169,14 +194,22 @@ export function useImportSessions({
     all: emptyScopeCache(),
     project: emptyScopeCache(),
   }))
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState<Record<ImportScope, boolean>>(NOT_LOADING)
+  const [loadingMore, setLoadingMore] = useState<Record<ImportScope, boolean>>(NOT_LOADING)
+  // Counts the discoveries started, since each one drops the search it overtakes.
+  const [searchRound, setSearchRound] = useState(0)
+  // What the host found for `queryKey`: nothing when the search failed.
   const [serverSearchResult, setServerSearchResult] = useState<{
     queryKey: string
     sessions: DiscoveredImportSession[]
     projects: DiscoveredImportProject[]
+    nextCursor: string | null
+    loadingMore: boolean
   } | null>(null)
   const [focusedKey, setFocusedKey] = useState<string | null>(null)
-  const [selectedKeys, setSelectedKeys] = useState<ReadonlySet<string>>(() => new Set())
+  const [picks, setPicks] = useState<SessionPicks>(() => new Map())
+  // Conversations whose earlier versions are shown, by `versionGroup`.
+  const [expandedVersions, setExpandedVersions] = useState<ReadonlySet<string>>(() => new Set())
   const [busyRowKey, setBusyRowKey] = useState<string | null>(null)
   const [registeringConfigDir, setRegisteringConfigDir] = useState(false)
   const [continuingAgent, setContinuingAgent] = useState(false)
@@ -193,8 +226,11 @@ export function useImportSessions({
 
   // Generation guards & ephemeral caches.
   const run = useRef(0)
-  const discoverSeq = useRef(0)
+  const discoverSeq = useRef<Record<ImportScope, number>>({ all: 0, project: 0 })
+  const searchSeq = useRef(0)
   const previewSeq = useRef(0)
+  // The row the preview pane is for.
+  const previewKeyRef = useRef<string | null>(null)
   const previewCacheRef = useRef<Map<string, SessionImportPreview>>(new Map())
   const lastClickedKeyRef = useRef<string | null>(null)
   const batchStopRef = useRef(false)
@@ -203,7 +239,12 @@ export function useImportSessions({
     project: emptyScopeCache(),
   })
 
-  const refreshControl = useRefresh({ busy: loading })
+  // The scope on screen, for answers that arrive after a switch.
+  const scopeRef = useRef<ImportScope>(effectiveInitialScope)
+
+  const refreshAll = useRefresh({ busy: loading.all })
+  const refreshProject = useRefresh({ busy: loading.project })
+  const refreshControl = scope === 'project' ? refreshProject : refreshAll
 
   const resetAllState = useCallback((nextScope: ImportScope) => {
     const empty = { all: emptyScopeCache(), project: emptyScopeCache() }
@@ -211,13 +252,17 @@ export function useImportSessions({
     previewCacheRef.current.clear()
     lastClickedKeyRef.current = null
     batchStopRef.current = false
+    scopeRef.current = nextScope
     setScope(nextScope)
     setQuery('')
     setSelectedHarnesses(new Set())
     setScopeCache(empty)
+    setLoading(NOT_LOADING)
+    setLoadingMore(NOT_LOADING)
     setServerSearchResult(null)
     setFocusedKey(null)
-    setSelectedKeys(new Set())
+    setPicks(new Map())
+    setExpandedVersions(new Set())
     setBusyRowKey(null)
     setRegisteringConfigDir(false)
     setContinuingAgent(false)
@@ -228,6 +273,22 @@ export function useImportSessions({
     setBatchRunning(false)
     setBatchItems([])
   }, [])
+
+  /** The project to import into: null is No project, where the host puts one without a folder too. */
+  const importTarget = useCallback(
+    (session: DiscoveredImportSession, overrideCwd?: string): { projectPath?: string | null } => {
+      if (noProject) return { projectPath: null }
+      const projectPath =
+        overrideCwd ??
+        (scope === 'project' && scopedProjectPath ? scopedProjectPath : attributedPathOf(session))
+      return projectPath ? { projectPath } : {}
+    },
+    [noProject, scope, scopedProjectPath],
+  )
+  const importTier = useCallback(
+    (session: DiscoveredImportSession) => (noProject ? noProjectImportTier(session) : session.tier),
+    [noProject],
+  )
 
   // Sync reset when opening a new dialog request.
   const openToken = open
@@ -336,16 +397,51 @@ export function useImportSessions({
   const runDiscover = useCallback(
     async (
       targetScope: ImportScope,
-      options?: { force?: boolean; searchQuery?: string },
+      options?: { force?: boolean; searchQuery?: string; more?: boolean; searchCursor?: string },
     ): Promise<void> => {
       const atRun = run.current
-      const seq = ++discoverSeq.current
       const trimmedQuery = options?.searchQuery?.trim() ?? ''
       const isServerSearch = trimmedQuery.length > 0
-      if (!isServerSearch && !options?.force && scopeCacheRef.current[targetScope].loaded) {
+      const isMore = options?.more === true
+      const queryKey = `${targetScope}\0${trimmedQuery}`
+      const cursor = !isMore
+        ? null
+        : isServerSearch
+          ? (options?.searchCursor ?? null)
+          : scopeCacheRef.current[targetScope].nextCursor
+      if (isMore && cursor === null) return
+      if (
+        !isServerSearch &&
+        !isMore &&
+        !options?.force &&
+        scopeCacheRef.current[targetScope].loaded
+      ) {
         return
       }
-      if (!isServerSearch) setLoading(true)
+      // A search must not supersede a running discovery, which alone clears `loading`; a new
+      // discovery does supersede a running search, but its further pages do not.
+      if (!isMore) searchSeq.current += 1
+      const search = searchSeq.current
+      if (!isServerSearch) discoverSeq.current[targetScope] += 1
+      const discover = discoverSeq.current[targetScope]
+      const isStale = (): boolean =>
+        run.current !== atRun ||
+        (isServerSearch
+          ? searchSeq.current !== search
+          : discoverSeq.current[targetScope] !== discover)
+      const setSearchLoadingMore = (busy: boolean): void =>
+        setServerSearchResult((prev) =>
+          prev?.queryKey === queryKey ? { ...prev, loadingMore: busy } : prev,
+        )
+      if (isMore && isServerSearch) {
+        setSearchLoadingMore(true)
+      } else if (isMore) {
+        setLoadingMore((prev) => ({ ...prev, [targetScope]: true }))
+      } else if (!isServerSearch) {
+        setLoading((prev) => ({ ...prev, [targetScope]: true }))
+        setLoadingMore((prev) => ({ ...prev, [targetScope]: false }))
+        setSearchRound((round) => round + 1)
+      }
       try {
         let result: DiscoverImportableResult
         try {
@@ -353,7 +449,9 @@ export function useImportSessions({
             ...(targetScope === 'project' && scopedProjectPath
               ? { projectPath: scopedProjectPath }
               : {}),
-            ...(isServerSearch ? { query: trimmedQuery } : {}),
+            // Imported sessions would fill the pages, while a search still finds them.
+            ...(isServerSearch ? { query: trimmedQuery } : { hideImported: true }),
+            ...(cursor !== null ? { cursor } : {}),
             includeUnregistered: true,
             includeProtocol: true,
             limit: MAX_DISCOVER_LIMIT,
@@ -365,17 +463,28 @@ export function useImportSessions({
             throw error
           }
         }
-        if (run.current !== atRun || discoverSeq.current !== seq) return
+        if (isStale()) return
         if (isServerSearch) {
-          setServerSearchResult({
-            queryKey: `${targetScope}\0${trimmedQuery}`,
-            sessions: result.sessions,
+          setServerSearchResult((prev) => ({
+            queryKey,
+            sessions:
+              isMore && prev?.queryKey === queryKey
+                ? mergeDiscoveredSessions(result.sessions, prev.sessions)
+                : result.sessions,
             projects: result.projects,
-          })
+            nextCursor: result.nextCursor,
+            loadingMore: false,
+          }))
+          if (scopeRef.current === targetScope) {
+            setPicks((prev) => refreshPicks(prev, targetScope, result.sessions, () => false))
+          }
           return
         }
+        const sessions = isMore
+          ? mergeDiscoveredSessions(result.sessions, scopeCacheRef.current[targetScope].sessions)
+          : result.sessions
         const entry: ScopeDiscoveryCache = {
-          sessions: result.sessions,
+          sessions,
           projects: result.projects,
           total: result.total,
           nextCursor: result.nextCursor,
@@ -385,11 +494,42 @@ export function useImportSessions({
         const nextCache = { ...scopeCacheRef.current, [targetScope]: entry }
         scopeCacheRef.current = nextCache
         setScopeCache(nextCache)
-        setSelectedKeys((prev) => pruneSelectedKeys(prev, result.sessions))
-        setLoading(false)
+        if (scopeRef.current === targetScope) {
+          // Only a whole listing shows that a session is gone; picks of the other scope do not
+          // outlive a listing without them.
+          const whole = !isMore && result.nextCursor === null && result.warnings.length === 0
+          setPicks((prev) =>
+            refreshPicks(
+              prev,
+              targetScope,
+              result.sessions,
+              (pick) => whole || !pick.scopes.has(targetScope),
+            ),
+          )
+        }
+        const setDone = isMore ? setLoadingMore : setLoading
+        setDone((prev) => ({ ...prev, [targetScope]: false }))
       } catch (error) {
-        if (run.current !== atRun || discoverSeq.current !== seq) return
-        if (isServerSearch) return
+        if (isStale()) return
+        if (isServerSearch && !isMore) {
+          setServerSearchResult({
+            queryKey,
+            sessions: [],
+            projects: [],
+            nextCursor: null,
+            loadingMore: false,
+          })
+          return
+        }
+        if (isMore) {
+          if (isServerSearch) setSearchLoadingMore(false)
+          else setLoadingMore((prev) => ({ ...prev, [targetScope]: false }))
+          toast(i18n.t('sidebar:import.discoveryErrorTitle'), undefined, {
+            tone: 'warning',
+            description: errorMessage(error),
+          })
+          return
+        }
         const entry: ScopeDiscoveryCache = {
           ...scopeCacheRef.current[targetScope],
           loaded: true,
@@ -398,17 +538,25 @@ export function useImportSessions({
         const nextCache = { ...scopeCacheRef.current, [targetScope]: entry }
         scopeCacheRef.current = nextCache
         setScopeCache(nextCache)
-        setLoading(false)
+        setLoading((prev) => ({ ...prev, [targetScope]: false }))
       }
     },
     [discoverLegacyV1, hostId, listableV1Agents, scopedProjectPath],
   )
 
+  /** Forgets both scopes' lists and drops their running requests, before a fresh discovery. */
+  const dropScopes = useCallback(() => {
+    scopeCacheRef.current = { all: emptyScopeCache(), project: emptyScopeCache() }
+    discoverSeq.current.all += 1
+    discoverSeq.current.project += 1
+    setLoading(NOT_LOADING)
+    setLoadingMore(NOT_LOADING)
+  }, [])
+
   // Initial open effect + cleanup generation bump.
   useEffect(() => {
     const previewCache = previewCacheRef.current
     run.current += 1
-    discoverSeq.current += 1
     previewSeq.current += 1
     batchStopRef.current = false
     if (!open) {
@@ -418,7 +566,6 @@ export function useImportSessions({
     void runDiscover(effectiveInitialScope, { force: true })
     return () => {
       run.current += 1
-      discoverSeq.current += 1
       previewSeq.current += 1
       batchStopRef.current = true
       previewCache.clear()
@@ -426,27 +573,53 @@ export function useImportSessions({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once per dialog open token
   }, [openToken])
 
-  // Trigger server-side discovery query ONLY when the cached scope was truncated (nextCursor !== null).
+  // A search reads every history folder again, so only what it asks for may start one, not each
+  // change of the agents or projects `runDiscover` is made from.
+  const runDiscoverRef = useRef(runDiscover)
+  useEffect(() => {
+    runDiscoverRef.current = runDiscover
+  }, [runDiscover])
+
+  // The loaded pages have no imported session and may not be all, so a search always asks the host.
   const activeScopeData = scopeCache[scope]
   const trimmedQuery = query.trim()
   useEffect(() => {
-    if (!open || !trimmedQuery || !activeScopeData.nextCursor) {
+    if (!open || !trimmedQuery) {
       setServerSearchResult(null)
       return
     }
     const timer = setTimeout(() => {
-      void runDiscover(scope, { searchQuery: trimmedQuery })
+      void runDiscoverRef.current(scope, { searchQuery: trimmedQuery })
     }, 180)
-    return () => clearTimeout(timer)
-  }, [open, scope, trimmedQuery, activeScopeData.nextCursor, runDiscover])
+    return () => {
+      clearTimeout(timer)
+      // Whatever still runs for this query is for an older one now.
+      searchSeq.current += 1
+    }
+  }, [open, scope, trimmedQuery, searchRound])
 
   const useServerSearch =
     trimmedQuery.length > 0 &&
     serverSearchResult !== null &&
     serverSearchResult.queryKey === `${scope}\0${trimmedQuery}`
 
-  const rawSessions = useServerSearch ? serverSearchResult.sessions : activeScopeData.sessions
-  const rawProjects = useServerSearch ? serverSearchResult.projects : activeScopeData.projects
+  const searching = trimmedQuery.length > 0 && !useServerSearch
+
+  // The host matches fewer fields than the search here, so loaded sessions stay candidates.
+  const rawSessions = useMemo(
+    () =>
+      useServerSearch
+        ? mergeDiscoveredSessions(serverSearchResult.sessions, activeScopeData.sessions)
+        : activeScopeData.sessions,
+    [useServerSearch, serverSearchResult, activeScopeData.sessions],
+  )
+  const rawProjects = useMemo(
+    () =>
+      useServerSearch
+        ? [...activeScopeData.projects, ...serverSearchResult.projects]
+        : activeScopeData.projects,
+    [useServerSearch, serverSearchResult, activeScopeData.projects],
+  )
 
   // Scoped sessions before search/harness chip filtering (drives Agent filter chip counts).
   const scopedSessions = useMemo(
@@ -459,7 +632,10 @@ export function useImportSessions({
     [rawSessions, scope, scopedProjectPath, trimmedQuery.length],
   )
 
-  const harnessSummary = useMemo(() => computeHarnessChips(scopedSessions), [scopedSessions])
+  const harnessSummary = useMemo(
+    () => computeHarnessChips(foldEarlierVersions(scopedSessions).map((row) => row.session)),
+    [scopedSessions],
+  )
 
   const visibleSessions = useMemo(
     () =>
@@ -470,7 +646,7 @@ export function useImportSessions({
     [scopedSessions, query, selectedHarnesses],
   )
 
-  const fallbackGroupName = t('import.otherFolders')
+  const fallbackGroupName = t('project.noProject')
   const projectGroups = useMemo(
     () =>
       groupDiscoveredByProject(
@@ -484,9 +660,17 @@ export function useImportSessions({
   )
 
   // Flat visible list in exact displayed (grouped) order for Shift-click range & keyboard nav.
+  // Folded versions are not in it, so a range never picks what is not on screen.
   const orderedVisibleSessions = useMemo(
-    () => projectGroups.flatMap((group) => group.sessions),
-    [projectGroups],
+    () =>
+      projectGroups.flatMap((group) =>
+        group.rows.flatMap(({ session, earlier }) =>
+          session.versionGroup !== undefined && expandedVersions.has(session.versionGroup)
+            ? [session, ...earlier]
+            : [session],
+        ),
+      ),
+    [projectGroups, expandedVersions],
   )
 
   const focusedSession = useMemo(() => {
@@ -500,12 +684,20 @@ export function useImportSessions({
 
   const effectiveFocusedKey = focusedSession?.dedupeKey ?? null
 
+  // The picks of the scope on screen: the count, the batch and the marked rows all come from here.
+  const selectedKeys = useMemo<ReadonlySet<string>>(
+    () => new Set([...picks].filter(([, pick]) => pick.scopes.has(scope)).map(([key]) => key)),
+    [picks, scope],
+  )
+
   // Strictly on-demand ephemeral preview whenever the focused session changes.
   const loadPreview = useCallback(
     async (session: DiscoveredImportSession, force = false) => {
       const key = session.dedupeKey
+      const cache = previewCacheRef.current
+      previewKeyRef.current = key
       if (!force) {
-        const cached = previewCacheRef.current.get(key)
+        const cached = cache.get(key)
         if (cached) {
           setPreview(cached)
           setPreviewLoading(false)
@@ -515,6 +707,15 @@ export function useImportSessions({
       }
       const atRun = run.current
       const seq = ++previewSeq.current
+      // Each answer is kept for its own row, and shown only while that row has the focus.
+      const isStale = (): boolean => run.current !== atRun || previewCacheRef.current !== cache
+      const keep = (result: SessionImportPreview): void => {
+        cache.set(key, result)
+        if (previewKeyRef.current !== key) return
+        setPreview(result)
+        setPreviewLoading(false)
+        setPreviewError(null)
+      }
       setPreviewLoading(true)
       setPreviewError(null)
       try {
@@ -525,12 +726,9 @@ export function useImportSessions({
           ...(session.configDir ? { configDir: session.configDir } : {}),
           ...(session.cwd ? { cwd: session.cwd } : {}),
         })
-        if (run.current !== atRun || previewSeq.current !== seq) return
-        previewCacheRef.current.set(key, result)
-        setPreview(result)
-        setPreviewLoading(false)
+        if (!isStale()) keep(result)
       } catch (error) {
-        if (run.current !== atRun || previewSeq.current !== seq) return
+        if (isStale()) return
         // Fall back to lightweight discovery metadata if preview RPC is unavailable on an older host.
         if (isUnsupportedV2Error(error)) {
           const fallback: SessionImportPreview = {
@@ -566,8 +764,12 @@ export function useImportSessions({
             importedSessionId: session.importedSessionId ?? null,
             importedProjectPath: session.importedProjectPath ?? null,
           }
-          previewCacheRef.current.set(key, fallback)
-          setPreview(fallback)
+          keep(fallback)
+          return
+        }
+        // A newer request for the row decides, and an answer it already has stays.
+        if (previewKeyRef.current !== key || previewSeq.current !== seq) return
+        if (cache.has(key)) {
           setPreviewLoading(false)
           return
         }
@@ -582,6 +784,7 @@ export function useImportSessions({
   useEffect(() => {
     if (!open || batchActive || !focusedSession) {
       if (!focusedSession) {
+        previewKeyRef.current = null
         setPreview(null)
         setPreviewLoading(false)
         setPreviewError(null)
@@ -595,7 +798,6 @@ export function useImportSessions({
     (nextOpen: boolean) => {
       if (!nextOpen) {
         run.current += 1
-        discoverSeq.current += 1
         previewSeq.current += 1
         batchStopRef.current = true
         previewCacheRef.current.clear()
@@ -609,14 +811,16 @@ export function useImportSessions({
     (next: ImportScope) => {
       if (next === scope || batchRunning) return
       if (next === 'project' && !canScopeToProject) return
+      scopeRef.current = next
       setScope(next)
       setSelectedHarnesses(new Set())
       setServerSearchResult(null)
-      if (!scopeCacheRef.current[next].loaded) {
+      setPicks((prev) => sharePicks(prev, next, scopeCacheRef.current[next].sessions))
+      if (!scopeCacheRef.current[next].loaded && !loading[next]) {
         void runDiscover(next)
       }
     },
-    [scope, batchRunning, canScopeToProject, runDiscover],
+    [scope, batchRunning, canScopeToProject, loading, runDiscover],
   )
 
   const toggleHarness = useCallback((harnessId: HarnessId | null) => {
@@ -634,11 +838,27 @@ export function useImportSessions({
 
   const rescan = useCallback(() => {
     if (batchRunning) return
-    previewCacheRef.current.clear()
-    scopeCacheRef.current = { all: emptyScopeCache(), project: emptyScopeCache() }
+    previewCacheRef.current = new Map()
+    dropScopes()
     setServerSearchResult(null)
     void refreshControl.run(() => runDiscover(scope, { force: true }))
-  }, [batchRunning, refreshControl, runDiscover, scope])
+  }, [batchRunning, dropScopes, refreshControl, runDiscover, scope])
+
+  const searchResult = useServerSearch ? serverSearchResult : null
+  const showMore = useCallback(() => {
+    if (batchRunning) return
+    if (trimmedQuery) {
+      if (!searchResult || searchResult.nextCursor === null || searchResult.loadingMore) return
+      void runDiscover(scope, {
+        searchQuery: trimmedQuery,
+        more: true,
+        searchCursor: searchResult.nextCursor,
+      })
+      return
+    }
+    if (loading[scope] || loadingMore[scope]) return
+    void runDiscover(scope, { more: true })
+  }, [batchRunning, loading, loadingMore, runDiscover, scope, searchResult, trimmedQuery])
 
   const clearFilters = useCallback(() => {
     setQuery('')
@@ -652,15 +872,20 @@ export function useImportSessions({
       setFocusedKey(key)
       if (options?.focusOnly || !isSessionPickable(session)) return
       if (options?.shiftKey) {
-        setSelectedKeys((prev) =>
-          selectRowRange(prev, orderedVisibleSessions, lastClickedKeyRef.current, key),
+        const anchor = lastClickedKeyRef.current
+        setPicks((prev) =>
+          changePicks(prev, scope, orderedVisibleSessions, (keys) =>
+            selectRowRange(keys, orderedVisibleSessions, anchor, key),
+          ),
         )
       } else {
-        setSelectedKeys((prev) => toggleRowSelection(prev, key))
+        setPicks((prev) =>
+          changePicks(prev, scope, [session], (keys) => toggleRowSelection(keys, key)),
+        )
         lastClickedKeyRef.current = key
       }
     },
-    [orderedVisibleSessions],
+    [orderedVisibleSessions, scope],
   )
 
   const moveFocusBy = useCallback(
@@ -681,11 +906,44 @@ export function useImportSessions({
     [orderedVisibleSessions, effectiveFocusedKey],
   )
 
+  const toggleVersions = useCallback(
+    ({ session, earlier }: ImportSessionRow, expand?: boolean) => {
+      const group = session.versionGroup
+      if (group === undefined || earlier.length === 0) return
+      const shown = expandedVersions.has(group)
+      if ((expand ?? !shown) === shown) return
+      setExpandedVersions((prev) => {
+        const next = new Set(prev)
+        if (shown) next.delete(group)
+        else next.add(group)
+        return next
+      })
+      if (shown && earlier.some((s) => s.dedupeKey === effectiveFocusedKey)) {
+        setFocusedKey(session.dedupeKey)
+      }
+    },
+    [expandedVersions, effectiveFocusedKey],
+  )
+
+  /** Shows or folds the earlier versions of the focused session's conversation. */
+  const expandFocused = useCallback(
+    (expand: boolean) => {
+      const row = projectGroups
+        .flatMap((group) => group.rows)
+        .find((r) => [r.session, ...r.earlier].some((s) => s.dedupeKey === effectiveFocusedKey))
+      if (row) toggleVersions(row, expand)
+    },
+    [projectGroups, effectiveFocusedKey, toggleVersions],
+  )
+
   const toggleFocusedSelection = useCallback(() => {
     if (!focusedSession || !isSessionPickable(focusedSession)) return
-    setSelectedKeys((prev) => toggleRowSelection(prev, focusedSession.dedupeKey))
-    lastClickedKeyRef.current = focusedSession.dedupeKey
-  }, [focusedSession])
+    const key = focusedSession.dedupeKey
+    setPicks((prev) =>
+      changePicks(prev, scope, [focusedSession], (keys) => toggleRowSelection(keys, key)),
+    )
+    lastClickedKeyRef.current = key
+  }, [focusedSession, scope])
 
   /** Picks a replacement folder on the target host for `cwd_missing` retry flows. */
   const pickFolderForHost = useCallback(async (): Promise<string | null> => {
@@ -722,9 +980,9 @@ export function useImportSessions({
       }
       scopeCacheRef.current = nextCache
       setScopeCache(nextCache)
-      setSelectedKeys((prev) => {
+      setPicks((prev) => {
         if (!prev.has(dedupeKey)) return prev
-        const next = new Set(prev)
+        const next = new Map(prev)
         next.delete(dedupeKey)
         return next
       })
@@ -739,7 +997,7 @@ export function useImportSessions({
         hostId !== null && hostOfPath(summary.projectPath) === null
           ? onHost(hostId, summary.projectPath)
           : summary.projectPath
-      expandSidebarProject(qualifiedPath)
+      expandSidebarGroup(summary, hostId)
       if (run.current !== token) return
       if (shouldOpen) {
         closeSettings()
@@ -752,24 +1010,20 @@ export function useImportSessions({
 
   const buildBatchItem = useCallback(
     (session: DiscoveredImportSession, overrideCwd?: string): SessionImportBatchItem => {
-      const targetProject =
-        scope === 'project' && scopedProjectPath
-          ? scopedProjectPath
-          : (attributedPathOf(session) ?? undefined)
       return {
         clientKey: session.dedupeKey,
         harnessId: session.harnessId,
         ...(session.agentId ? { agentId: session.agentId } : {}),
         acpSessionId: session.acpSessionId,
-        ...(targetProject ? { projectPath: targetProject } : {}),
+        ...importTarget(session, overrideCwd),
         ...(overrideCwd ? { overrideCwd } : {}),
         ...(session.configDir ? { configDir: session.configDir } : {}),
-        tier: session.tier,
+        tier: importTier(session),
         ...(session.remoteSessionId ? { remoteSessionId: session.remoteSessionId } : {}),
         autoAddProject: true,
       }
     },
-    [scope, scopedProjectPath],
+    [importTarget, importTier],
   )
 
   /** Hover one-click `Import & open` for a single pickable session. */
@@ -781,7 +1035,7 @@ export function useImportSessions({
       setBusyRowKey(key)
       try {
         let overrideCwd: string | undefined
-        if (!session.cwdExists && session.cwd) {
+        if (!session.cwdExists && session.cwd && !noProject) {
           const picked = await pickFolderForHost()
           if (run.current !== token) return
           if (!picked) {
@@ -790,20 +1044,15 @@ export function useImportSessions({
           }
           overrideCwd = picked
         }
-        const projectTarget =
-          overrideCwd ??
-          (scope === 'project' && scopedProjectPath
-            ? scopedProjectPath
-            : (attributedPathOf(session) ?? undefined))
         const params = {
           agentId: (session.agentId ?? session.harnessId) as AgentId,
           acpSessionId: session.acpSessionId,
           sourceHarnessId: session.harnessId,
-          ...(projectTarget ? { projectPath: projectTarget } : {}),
+          ...importTarget(session, overrideCwd),
           ...(overrideCwd ? { overrideCwd } : {}),
           ...(session.configDir ? { configDir: session.configDir } : {}),
           ...(session.remoteSessionId ? { remoteSessionId: session.remoteSessionId } : {}),
-          tier: session.tier,
+          tier: importTier(session),
           autoAddProject: true,
         }
         let summary: SessionSummary
@@ -843,10 +1092,11 @@ export function useImportSessions({
       batchRunning,
       busyRowKey,
       hostId,
+      importTarget,
+      importTier,
       markSessionImportedLocally,
+      noProject,
       pickFolderForHost,
-      scope,
-      scopedProjectPath,
       syncAfterImport,
       t,
     ],
@@ -860,15 +1110,11 @@ export function useImportSessions({
       const key = session.dedupeKey
       setBusyRowKey(key)
       try {
-        const projectTarget =
-          scope === 'project' && scopedProjectPath
-            ? scopedProjectPath
-            : (attributedPathOf(session) ?? undefined)
         const summary = await hostAt(hostId, 'sessions.import', {
           agentId: (session.agentId ?? session.harnessId) as AgentId,
           acpSessionId: session.acpSessionId,
           sourceHarnessId: session.harnessId,
-          ...(projectTarget ? { projectPath: projectTarget } : {}),
+          ...importTarget(session),
           ...(session.configDir ? { configDir: session.configDir } : {}),
           fork: true,
           autoAddProject: true,
@@ -884,7 +1130,7 @@ export function useImportSessions({
         })
       }
     },
-    [batchRunning, busyRowKey, hostId, scope, scopedProjectPath, syncAfterImport, t],
+    [batchRunning, busyRowKey, hostId, importTarget, syncAfterImport, t],
   )
 
   /** Tier C seed-replica handoff (`Continue with another Agent…`) from the preview pane. */
@@ -895,7 +1141,7 @@ export function useImportSessions({
       setContinuingAgent(true)
       try {
         let overrideCwd: string | undefined
-        if (!session.cwdExists && session.cwd && !scopedProjectPath) {
+        if (!session.cwdExists && session.cwd && !scopedProjectPath && !noProject) {
           const picked = await pickFolderForHost()
           if (run.current !== token) return
           if (!picked) {
@@ -904,18 +1150,13 @@ export function useImportSessions({
           }
           overrideCwd = picked
         }
-        const projectTarget =
-          overrideCwd ??
-          (scope === 'project' && scopedProjectPath
-            ? scopedProjectPath
-            : (attributedPathOf(session) ?? registeredProjects[0]?.path ?? undefined))
         const summary = await hostAt(hostId, 'sessions.import', {
           agentId: (session.agentId ?? targetAgentId) as AgentId,
           continueWithAgentId: targetAgentId,
           sourceHarnessId: session.harnessId,
           acpSessionId: session.acpSessionId,
           tier: 'replica',
-          ...(projectTarget ? { projectPath: projectTarget } : {}),
+          ...importTarget(session, overrideCwd),
           ...(overrideCwd ? { overrideCwd } : {}),
           ...(session.configDir ? { configDir: session.configDir } : {}),
           autoAddProject: true,
@@ -935,9 +1176,9 @@ export function useImportSessions({
       batchRunning,
       continuingAgent,
       hostId,
+      importTarget,
+      noProject,
       pickFolderForHost,
-      registeredProjects,
-      scope,
       scopedProjectPath,
       syncAfterImport,
       t,
@@ -966,9 +1207,9 @@ export function useImportSessions({
             .refresh()
             .catch(() => undefined)
         }
-        previewCacheRef.current.clear()
-        scopeCacheRef.current = { all: emptyScopeCache(), project: emptyScopeCache() }
-        await runDiscover(scope, { force: true })
+        previewCacheRef.current = new Map()
+        dropScopes()
+        await runDiscover(scopeRef.current, { force: true })
         if (run.current === token) setRegisteringConfigDir(false)
       } catch (error) {
         if (run.current !== token) return
@@ -979,7 +1220,7 @@ export function useImportSessions({
         })
       }
     },
-    [hostId, registeringConfigDir, runDiscover, scope, t],
+    [dropScopes, hostId, registeringConfigDir, runDiscover, t],
   )
 
   /** Opens a session that is already imported into Kettu. */
@@ -998,31 +1239,33 @@ export function useImportSessions({
     [handleOpenChange, hostId],
   )
 
-  // Selected pickable sessions (preserving current order, deduplicated).
+  // The picked sessions: those on screen in their order there, then the others, newest first.
   const selectedPickableSessions = useMemo(() => {
     if (selectedKeys.size === 0) return []
-    const byKey = new Map<string, DiscoveredImportSession>()
-    for (const s of orderedVisibleSessions) {
-      if (selectedKeys.has(s.dedupeKey) && isSessionPickable(s)) byKey.set(s.dedupeKey, s)
+    const left = new Map<string, DiscoveredImportSession>()
+    for (const [key, pick] of picks) if (selectedKeys.has(key)) left.set(key, pick.session)
+    const onScreen: DiscoveredImportSession[] = []
+    for (const { dedupeKey } of orderedVisibleSessions) {
+      const session = left.get(dedupeKey)
+      if (!session) continue
+      onScreen.push(session)
+      left.delete(dedupeKey)
     }
-    for (const s of activeScopeData.sessions) {
-      if (selectedKeys.has(s.dedupeKey) && isSessionPickable(s) && !byKey.has(s.dedupeKey)) {
-        byKey.set(s.dedupeKey, s)
-      }
-    }
-    return [...byKey.values()]
-  }, [selectedKeys, orderedVisibleSessions, activeScopeData.sessions])
+    return [...onScreen, ...mergeDiscoveredSessions([...left.values()], [])]
+  }, [picks, selectedKeys, orderedVisibleSessions])
 
   const unaddedSelectedProjectCount = useMemo(
     () =>
-      countUnaddedSelectedProjects(
-        selectedKeys,
-        selectedPickableSessions,
-        rawProjects,
-        registeredProjects,
-        hostId,
-      ),
-    [selectedKeys, selectedPickableSessions, rawProjects, registeredProjects, hostId],
+      noProject
+        ? 0
+        : countUnaddedSelectedProjects(
+            selectedKeys,
+            selectedPickableSessions,
+            rawProjects,
+            registeredProjects,
+            hostId,
+          ),
+    [noProject, selectedKeys, selectedPickableSessions, rawProjects, registeredProjects, hostId],
   )
 
   /** Bounded-concurrency batch import (`concurrency = 4`) via `sessions.importBatch`. */
@@ -1070,11 +1313,7 @@ export function useImportSessions({
         for (const r of result.results) {
           if (r.ok && r.session) {
             useSessionsStore.getState().upsert(r.session)
-            const qPath =
-              hostId !== null && hostOfPath(r.session.projectPath) === null
-                ? onHost(hostId, r.session.projectPath)
-                : r.session.projectPath
-            expandSidebarProject(qPath)
+            expandSidebarGroup(r.session, hostId)
           }
         }
         if (run.current !== token) return
@@ -1116,12 +1355,7 @@ export function useImportSessions({
     }
 
     if (run.current !== token) return
-    if (addedAnyProject && hostId === null) {
-      void useProjectsStore
-        .getState()
-        .refresh()
-        .catch(() => undefined)
-    }
+    if (addedAnyProject) void refreshHostProjects(hostId).catch(() => undefined)
     setBatchRunning(false)
   }, [
     batchRunning,
@@ -1165,16 +1399,9 @@ export function useImportSessions({
         const first = result.results[0]
         if (first?.ok && first.session) {
           useSessionsStore.getState().upsert(first.session)
-          const qPath =
-            hostId !== null && hostOfPath(first.session.projectPath) === null
-              ? onHost(hostId, first.session.projectPath)
-              : first.session.projectPath
-          expandSidebarProject(qPath)
-          if (result.addedProjects.length > 0 && hostId === null) {
-            void useProjectsStore
-              .getState()
-              .refresh()
-              .catch(() => undefined)
+          expandSidebarGroup(first.session, hostId)
+          if (result.addedProjects.length > 0) {
+            void refreshHostProjects(hostId).catch(() => undefined)
           }
           if (run.current !== token) return
           markSessionImportedLocally(key, first.session.id, first.session.projectPath)
@@ -1246,7 +1473,7 @@ export function useImportSessions({
 
   const projectDisplayName = useCallback(
     (rawPath: string | null): string => {
-      if (!rawPath) return t('import.otherFolders')
+      if (!rawPath) return t('project.noProject')
       const matched = registeredProjects.find((p) => sameHostFolder(p.path, rawPath))
       return matched?.name ?? basename(hostPath(rawPath))
     },
@@ -1256,7 +1483,7 @@ export function useImportSessions({
   const hasActiveFilter = trimmedQuery.length > 0 || selectedHarnesses.size > 0
   const viewState = resolveImportDialogViewState({
     batchActive,
-    loading: loading || !activeScopeData.loaded,
+    loading: loading[scope] || !activeScopeData.loaded || searching,
     error: activeScopeData.error,
     scopedCount: scopedSessions.length,
     visibleCount: orderedVisibleSessions.length,
@@ -1278,6 +1505,9 @@ export function useImportSessions({
     focusedSession,
     effectiveFocusedKey,
     selectedKeys,
+    expandedVersions,
+    toggleVersions,
+    expandFocused,
     selectedCount: selectedPickableSessions.length,
     unaddedSelectedProjectCount,
     busyRowKey,
@@ -1294,8 +1524,12 @@ export function useImportSessions({
     batchRunning,
     batchItems,
     viewState,
+    hasMore: (trimmedQuery ? searchResult : activeScopeData)?.nextCursor != null,
+    loadingMore: trimmedQuery ? searchResult?.loadingMore === true : loadingMore[scope],
+    showMore,
     discoveryError: activeScopeData.error,
     refreshPhase: refreshControl.phase,
+    importTier,
     handleOpenChange,
     changeScope,
     toggleHarness,

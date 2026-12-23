@@ -21,14 +21,11 @@ import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import type { FromChannel, FromSession, ToolEntry, UserContent } from '@shared/thread'
 import type { Routine, RoutineReportPolicy, RoutineRun } from '@shared/routines'
 import type { InstalledBotChannel } from '../plugins/service'
-import { SessionManager, type BotWorkPermissionSnapshot } from '../sessions'
-import {
-  BotManager,
-  DELIVERY_CLEANUP_MAX_RETRIES,
-  isPermanentDeliveryCleanupError,
-  type BotManagerDeps,
-  type BotSessionBridge,
-} from './manager'
+import { SessionManager } from '../sessions'
+import type { BotWorkPermissionSnapshot } from '../sessions/deps'
+import { BotManager } from './manager'
+import { DELIVERY_CLEANUP_MAX_RETRIES, isPermanentDeliveryCleanupError } from './delivery-cleanup'
+import type { BotManagerDeps, BotSessionBridge } from './manager-deps'
 import {
   BotStorage,
   STORED_TERMINAL_ASKED_CHARS,
@@ -1625,7 +1622,7 @@ describe('sweepDeliveries backoff, retry cap, and permanent-error handling (#652
     const bot = await manager.create({ name: 'Sweeper', handle: 'sweeper', agentId: 'claude-code' })
     type InternalSweep = {
       requests: Map<string, BotRequest>
-      sweepDeliveries: () => Promise<void>
+      deliveryActions: { sweepDeliveries: () => Promise<void> }
     }
     const internal = manager as unknown as InternalSweep
     internal.requests.set('req-timeout', {
@@ -1670,38 +1667,38 @@ describe('sweepDeliveries backoff, retry cap, and permanent-error handling (#652
 
     const MIN = 60_000
     // Attempt 1 fails -> next retry in 30m (15m * 2^1).
-    await internal.sweepDeliveries()
+    await internal.deliveryActions.sweepDeliveries()
     expect(removeCalls).toHaveLength(1)
     expect(fetched).toHaveLength(1)
 
     // 15m later: backed off -> neither fetchProject nor removeBotWorktree runs.
     clock += 15 * MIN
-    await internal.sweepDeliveries()
+    await internal.deliveryActions.sweepDeliveries()
     expect(removeCalls).toHaveLength(1)
     expect(fetched).toHaveLength(1)
 
     // +15m (30m total): attempt 2 runs and fails -> next retry in 60m.
     clock += 15 * MIN
-    await internal.sweepDeliveries()
+    await internal.deliveryActions.sweepDeliveries()
     expect(removeCalls).toHaveLength(2)
     expect(fetched).toHaveLength(2)
 
     // +30m (< 60m): still backed off.
     clock += 30 * MIN
-    await internal.sweepDeliveries()
+    await internal.deliveryActions.sweepDeliveries()
     expect(removeCalls).toHaveLength(2)
     expect(fetched).toHaveLength(2)
 
     // Run remaining transient retries up to DELIVERY_CLEANUP_MAX_RETRIES.
     for (let attempt = 3; attempt <= DELIVERY_CLEANUP_MAX_RETRIES; attempt++) {
       clock += 24 * 60 * MIN
-      await internal.sweepDeliveries()
+      await internal.deliveryActions.sweepDeliveries()
       expect(removeCalls).toHaveLength(attempt)
     }
 
     // Once DELIVERY_CLEANUP_MAX_RETRIES is reached, automatic sweeps stop completely.
     clock += 24 * 60 * MIN
-    await internal.sweepDeliveries()
+    await internal.deliveryActions.sweepDeliveries()
     expect(removeCalls).toHaveLength(DELIVERY_CLEANUP_MAX_RETRIES)
     expect(fetched).toHaveLength(DELIVERY_CLEANUP_MAX_RETRIES)
 
@@ -1709,6 +1706,78 @@ describe('sweepDeliveries backoff, retry cap, and permanent-error handling (#652
     h.bridge.removeBotWorktree = vi.fn(async () => 'removed' as const)
     await manager.deliveryAction('req-timeout', 'merge')
     expect(internal.requests.get('req-timeout')?.delivery?.cleanedAt).toBe(clock)
+  })
+
+  it('runs one recheck per project at a time, with one more pass for those asked meanwhile (#8965)', async () => {
+    const clock = 1_500_000_000
+    let release = (): void => {}
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const removeCalls: string[] = []
+    h.bridge.removeBotWorktree = vi.fn(async (sessionId: string) => {
+      removeCalls.push(sessionId)
+      await gate
+      return 'kept' as const
+    })
+    const manager = h.makeManager({ now: () => clock })
+    const bot = await manager.create({ name: 'Recheck', handle: 'recheck', agentId: 'claude-code' })
+    const internal = manager as unknown as {
+      requests: Map<string, BotRequest>
+      recheckProjectDeliveries: (
+        projectPath: string,
+        targetHostId: string | null,
+        excludeRequestId?: string,
+      ) => Promise<void>
+    }
+    for (const id of ['one', 'two']) {
+      internal.requests.set(id, {
+        id,
+        botId: bot.id,
+        title: id,
+        prompt: 'test',
+        source: { kind: 'main' },
+        targetHostId: null,
+        targetHostName: 'Test Mac',
+        targetPlatform: 'darwin',
+        projectPath: '/Users/dev/busy-repo',
+        projectName: 'busy-repo',
+        agentId: 'claude-code',
+        model: null,
+        scope: { level: 'edit', web: true },
+        worktree: true,
+        branch: `bot/${id}`,
+        sessionId: `sess-${id}`,
+        status: 'delivered',
+        summary: 'done',
+        error: null,
+        dedupKey: null,
+        createdAt: clock - 10_000,
+        updatedAt: clock - 5_000,
+        startedAt: clock - 9_000,
+        endedAt: clock - 5_000,
+        archivedAt: null,
+        delivery: {
+          summary: 'done',
+          checks: [],
+          checksMs: null,
+          rule: null,
+          steps: [],
+          base: 'main',
+          added: 1,
+          removed: 0,
+          files: 1,
+          reportedAt: clock - 5_000,
+        },
+      })
+    }
+    const recheck = () => internal.recheckProjectDeliveries('/Users/dev/busy-repo', null)
+    const passes = [recheck(), recheck(), recheck()]
+    await vi.waitFor(() => expect(removeCalls.length).toBeGreaterThan(0))
+    expect(removeCalls).toEqual(['sess-one'])
+    release()
+    await Promise.all(passes)
+    expect(removeCalls).toEqual(['sess-one', 'sess-two', 'sess-one', 'sess-two'])
   })
 
   it('stops retrying immediately on permanent errors while healthy projects continue sweeping', async () => {
@@ -1733,7 +1802,7 @@ describe('sweepDeliveries backoff, retry cap, and permanent-error handling (#652
     const bot = await manager.create({ name: 'PermBot', handle: 'permbot', agentId: 'claude-code' })
     type InternalSweep = {
       requests: Map<string, BotRequest>
-      sweepDeliveries: () => Promise<void>
+      deliveryActions: { sweepDeliveries: () => Promise<void> }
     }
     const internal = manager as unknown as InternalSweep
     const makeDelivered = (id: string, projectPath: string, sessionId: string): BotRequest => ({
@@ -1781,13 +1850,13 @@ describe('sweepDeliveries backoff, retry cap, and permanent-error handling (#652
     )
     internal.requests.set('req-ok', makeDelivered('req-ok', '/Users/dev/healthy-repo', 'sess-ok'))
 
-    await internal.sweepDeliveries()
+    await internal.deliveryActions.sweepDeliveries()
     expect(removed).toEqual(['sess-ok'])
     expect(fetched).toEqual(['/Users/dev/tcc-blocked', '/Users/dev/healthy-repo'])
 
     // Even days later, the permanently failed project is never fetched or retried again.
     clock += 24 * 60 * 60_000
-    await internal.sweepDeliveries()
+    await internal.deliveryActions.sweepDeliveries()
     expect(fetched).toEqual(['/Users/dev/tcc-blocked', '/Users/dev/healthy-repo'])
     expect(h.bridge.removeBotWorktree).toHaveBeenCalledTimes(2)
   })
@@ -2335,7 +2404,9 @@ describe('BotManager auto-archive finished Bot work (#7038)', () => {
 
     // Once merged and worktree removed via sweepDeliveries, it auto-archives automatically.
     worktreeOutcomes.set(pendingSid, 'removed')
-    await (manager as unknown as { sweepDeliveries: () => Promise<void> }).sweepDeliveries()
+    await (
+      manager as unknown as { deliveryActions: { sweepDeliveries: () => Promise<void> } }
+    ).deliveryActions.sweepDeliveries()
     expect(archivedIds).toContain(pendingSid)
     expect(
       (await manager.workOf(bot.id)).find((r) => r.id === reqPending.id)?.archivedAt,
@@ -2733,161 +2804,6 @@ describe('BotManager auto-archive finished Bot work (#7038)', () => {
       lastTurnReason: 'end_turn',
     })
     expect(archivedIds).not.toContain('routine-sess-1')
-  })
-
-  it('protects active, unarchived, pending-delivery, and active-worktree work sessions from retention cleanup while releasing archived settled ones', async () => {
-    let clock = 1_700_000_500_000
-    const worktreeStates = new Map<string, 'active' | 'removed' | 'none'>()
-    let seq = 0
-    h.bridge.createWorkSession = vi.fn(async (params) => {
-      const sessionId = `ret-work-${++seq}`
-      worktreeStates.set(sessionId, params.worktree ? 'active' : 'none')
-      return {
-        sessionId,
-        branch: params.worktree ? `kettu/${sessionId}` : null,
-        worktree: params.worktree,
-      }
-    })
-    h.bridge.worktreeState = (sessionId) => worktreeStates.get(sessionId) ?? 'none'
-    h.bridge.removeBotWorktree = vi.fn(async () => 'kept' as const)
-    h.bridge.botWorkChange = vi.fn(async () => ({
-      base: 'dev',
-      added: 10,
-      removed: 2,
-      files: 1,
-      uncommitted: 0,
-    }))
-    h.bridge.workState = () => ({
-      status: 'ready',
-      permissionCount: 0,
-      error: null,
-      lastTurnEndedAt: clock,
-      workPending: false,
-    })
-
-    const manager = h.makeManager({
-      now: () => clock,
-      reportDebounceMs: 5,
-      agents: () => [makeAgentStatus('claude-code', 'Claude Code')],
-    })
-
-    // Fail-closed before BotManager has loaded persisted requests.
-    expect(manager.isWorkSessionProtectedForRetention('any-session')).toBe(true)
-
-    await manager.load()
-    const readBot = await manager.create({
-      name: 'ReadRetentionBot',
-      handle: 'read-retention-bot',
-      agentId: 'claude-code',
-      grants: [{ kind: 'project', hostId: null, path: '/Users/dev/app', level: 'read' }],
-    })
-    const readMainSessionId = await manager.ensureMainSession(readBot.id)
-    const bot = await manager.create({
-      name: 'RetentionBot',
-      handle: 'retention-bot',
-      agentId: 'claude-code',
-      grants: [{ kind: 'project', hostId: null, path: '/Users/dev/app', level: 'commands' }],
-    })
-    const mainSessionId = await manager.ensureMainSession(bot.id)
-
-    // 1. Running request (read-only, no worktree) -> protected.
-    const reqRunning = await manager.dispatch({
-      botId: readBot.id,
-      targetHostId: null,
-      projectPath: '/Users/dev/app',
-      title: 'Running task',
-      prompt: 'Still working',
-      worktree: false,
-      source: { kind: 'main', sessionId: readMainSessionId },
-    })
-    expect(manager.isWorkSessionProtectedForRetention(reqRunning.sessionId!)).toBe(true)
-
-    // 2. Settled but still unarchived in Bot Tasks panel -> protected.
-    await manager.onLocalSessionUpdate({
-      sessionId: reqRunning.sessionId!,
-      status: 'ready',
-      permissionCount: 0,
-      lastTurnEndedAt: (clock += 1000),
-      lastTurnReason: 'end_turn',
-    })
-    await vi.waitFor(() =>
-      expect(
-        h.sentMessages.some(
-          (m) => m.sessionId === readMainSessionId && m.text.includes('Running task'),
-        ),
-      ).toBe(true),
-    )
-    expect(manager.isWorkSessionProtectedForRetention(reqRunning.sessionId!)).toBe(true)
-
-    // 3. Once archived with no pending delivery or active worktree -> eligible (not protected).
-    await manager.archiveRequest(reqRunning.id)
-    expect(manager.isWorkSessionProtectedForRetention(reqRunning.sessionId!)).toBe(false)
-
-    // 4. Archived request with an active unremoved worktree -> protected until worktree is removed.
-    const reqWorktree = await manager.dispatch({
-      botId: bot.id,
-      targetHostId: null,
-      projectPath: '/Users/dev/app',
-      title: 'Worktree fix',
-      prompt: 'Fix in worktree',
-      worktree: true,
-      source: { kind: 'main', sessionId: mainSessionId },
-    })
-    worktreeStates.set(reqWorktree.sessionId!, 'active')
-    await manager.onLocalSessionUpdate({
-      sessionId: reqWorktree.sessionId!,
-      status: 'ready',
-      permissionCount: 0,
-      lastTurnEndedAt: (clock += 1000),
-      lastTurnReason: 'end_turn',
-    })
-    await vi.waitFor(() =>
-      expect(
-        h.sentMessages.some(
-          (m) => m.sessionId === mainSessionId && m.text.includes('Worktree fix'),
-        ),
-      ).toBe(true),
-    )
-    await manager.archiveRequest(reqWorktree.id)
-    expect(manager.isWorkSessionProtectedForRetention(reqWorktree.sessionId!)).toBe(true)
-
-    worktreeStates.set(reqWorktree.sessionId!, 'removed')
-    expect(manager.isWorkSessionProtectedForRetention(reqWorktree.sessionId!)).toBe(false)
-
-    // 5. Archived request with pending undecided delivery -> protected even if worktree state is removed.
-    const reqPendingDelivery = await manager.dispatch({
-      botId: bot.id,
-      targetHostId: null,
-      projectPath: '/Users/dev/app',
-      title: 'Delivery review',
-      prompt: 'Await delivery decision',
-      worktree: true,
-      source: { kind: 'main', sessionId: mainSessionId },
-    })
-    await manager.reportDelivery(reqPendingDelivery.sessionId!, {
-      summary: 'Ready for review',
-      checks: [{ name: 'test', ok: true }],
-      checksMs: 500,
-      rule: null,
-      steps: [],
-    })
-    worktreeStates.set(reqPendingDelivery.sessionId!, 'removed')
-    await manager.onLocalSessionUpdate({
-      sessionId: reqPendingDelivery.sessionId!,
-      status: 'ready',
-      permissionCount: 0,
-      lastTurnEndedAt: (clock += 1000),
-      lastTurnReason: 'end_turn',
-    })
-    await vi.waitFor(() =>
-      expect(
-        h.sentMessages.some(
-          (m) => m.sessionId === mainSessionId && m.text.includes('Delivery review'),
-        ),
-      ).toBe(true),
-    )
-    await manager.archiveRequest(reqPendingDelivery.id)
-    expect(manager.isWorkSessionProtectedForRetention(reqPendingDelivery.sessionId!)).toBe(true)
   })
 })
 

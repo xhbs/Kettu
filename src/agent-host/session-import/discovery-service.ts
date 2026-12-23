@@ -31,6 +31,7 @@ import type { AgentConnection, AgentInit, ListedSession } from '../connection'
 import type { Env } from '../find-command'
 import { mapLimit } from '../map-limit'
 import { claudeEntrypoint } from '../claude/entrypoint'
+import { HostError } from '../errors'
 import { findHolder, readLastRequest } from '../outside-sessions'
 import { normalizeLocalPath, pathKey, samePath } from '../paths'
 import { toIsoTimestamp } from './bounded-io'
@@ -76,6 +77,15 @@ export interface ImportedLookupMatch {
   projectPath: string
 }
 
+/** Where an external session comes from: with its native id, what tells two sessions apart. */
+export interface ImportSource {
+  configDir: string | null
+  /** Canonical key of `configDir`; empty for a harness that has no config directory. */
+  canonicalConfigDir: string
+  /** The registered agent whose own directory this is, or null for an unregistered one. */
+  agentId: AgentId | null
+}
+
 export interface DiscoveryServiceDeps {
   platform: Platform
   home: string
@@ -105,6 +115,8 @@ export interface DiscoveryServiceDeps {
 export interface CachedDiscoveryEntry {
   session: DiscoveredImportSession
   sourceFile?: string
+  /** Key of the conversation the session is a version of. */
+  versionGroup?: string
 }
 
 function chooseTier(
@@ -176,6 +188,24 @@ function sortSessionsNewestFirst(a: DiscoveredImportSession, b: DiscoveredImport
   const tb = b.updatedAt ? Date.parse(b.updatedAt) : 0
   if (tb !== ta) return tb - ta
   return a.acpSessionId.localeCompare(b.acpSessionId)
+}
+
+/** Marks the versions of each conversation, before any filter can leave out the newest one. */
+function markVersions(entries: Iterable<CachedDiscoveryEntry>): void {
+  const groups = new Map<string, DiscoveredImportSession[]>()
+  for (const { session, versionGroup } of entries) {
+    if (versionGroup === undefined) continue
+    const group = groups.get(versionGroup)
+    if (group) group.push(session)
+    else groups.set(versionGroup, [session])
+  }
+  for (const [versionGroup, sessions] of groups) {
+    if (sessions.length < 2) continue
+    sessions.sort(sortSessionsNewestFirst).forEach((session, index) => {
+      session.versionGroup = versionGroup
+      if (index > 0) session.earlierVersion = true
+    })
+  }
 }
 
 export class SessionImportDiscoveryService {
@@ -511,6 +541,8 @@ export class SessionImportDiscoveryService {
       })
     }
 
+    markVersions(byKey.values())
+
     // Cache every discovered item for O(1) preview & batch import without re-paginating.
     for (const entry of byKey.values()) this.rememberEntry(entry)
 
@@ -559,6 +591,47 @@ export class SessionImportDiscoveryService {
   }
 
   /**
+   * The isolated directory discovery found at `configDir` that may become an agent of its own, or
+   * null. A directory the caller names is only compared with what discovery finds by itself.
+   */
+  async findRegistrable(
+    harnessId: HarnessId,
+    configDir: string,
+  ): Promise<DiscoveredConfigTarget | null> {
+    const { home, platform } = this.deps
+    const key = await canonicalizeConfigDir(configDir, home, platform)
+    const targets = await this.discoverTargets(harnessId)
+    return targets.find((t) => t.canonicalConfigDir === key && t.canRegister) ?? null
+  }
+
+  private async discoverTargets(harnessId: HarnessId): Promise<DiscoveredConfigTarget[]> {
+    return discoverConfigTargetsForHarness({
+      harnessId,
+      env: await this.deps.env(),
+      home: this.deps.home,
+      platform: this.deps.platform,
+      settings: this.deps.settings(),
+      includeUnregistered: true,
+    })
+  }
+
+  /**
+   * Whether the host already reads the directory of `source` for this harness: an agent's own,
+   * which may not exist yet, or one discovery finds. Anything else must not reach a disk reader.
+   */
+  private async isKnownSource(harnessId: HarnessId, source: ImportSource): Promise<boolean> {
+    if (source.agentId !== null) return true
+    const { home, platform } = this.deps
+    const key = source.canonicalConfigDir
+    for (const agent of this.deps.listAgents()) {
+      if (agent.harnessId !== harnessId || !agent.configDir) continue
+      if ((await canonicalizeConfigDir(agent.configDir, home, platform)) === key) return true
+    }
+    const targets = await this.discoverTargets(harnessId)
+    return targets.some((t) => t.canonicalConfigDir === key)
+  }
+
+  /**
    * Ephemeral on-demand preview for a single candidate session.
    * Strictly read-only: NEVER writes to SQLite/disk and NEVER logs preview text.
    */
@@ -570,7 +643,17 @@ export class SessionImportDiscoveryService {
       ? (allAgents.find((a) => a.id === params.agentId) ?? null)
       : null
 
-    let configDir = params.configDir?.trim() || agentInfo?.configDir || null
+    const named = params.configDir?.trim()
+      ? await this.resolveSource({ harnessId: params.harnessId, configDir: params.configDir })
+      : null
+    if (
+      named &&
+      supportsDiskDiscovery(params.harnessId) &&
+      !(await this.isKnownSource(params.harnessId, named))
+    ) {
+      return null
+    }
+    let configDir = named?.configDir || agentInfo?.configDir || null
     if (!configDir && supportsDiskDiscovery(params.harnessId)) {
       configDir = primaryConfigDirFor(
         params.harnessId,
@@ -663,7 +746,7 @@ export class SessionImportDiscoveryService {
     const remoteSessionId = diskPreview?.remoteSessionId ?? cached?.session.remoteSessionId ?? null
     const importedMatch = this.deps.findImported({
       harnessId: params.harnessId,
-      agentId: effectiveAgentId,
+      agentId: matchedTarget ? matchedTarget.agentId : effectiveAgentId,
       canonicalConfigDir: effectiveCanonical,
       nativeSessionId: params.nativeSessionId,
       remoteSessionId,
@@ -740,6 +823,52 @@ export class SessionImportDiscoveryService {
     }
   }
 
+  /**
+   * Resolves the config directory a session lives in and the agent that owns it. Without a
+   * `configDir`, it is the directory of `agentId`, or the harness's default one.
+   */
+  async resolveSource(input: {
+    harnessId: HarnessId
+    agentId?: AgentId | null
+    configDir?: string | null
+  }): Promise<ImportSource> {
+    const { harnessId } = input
+    const { home, platform } = this.deps
+    const env = await this.deps.env()
+    const { agents, addedAgents } = this.deps.settings()
+    const onDisk = supportsDiskDiscovery(harnessId)
+    const dirOf = (agentId: AgentId): string | null => {
+      if (!onDisk) return this.deps.listAgents().find((a) => a.id === agentId)?.configDir ?? null
+      const chosen =
+        agentId === harnessId
+          ? agents[harnessId]?.configDir
+          : addedAgents.find((a) => a.id === agentId)?.configDir
+      return primaryConfigDirFor(harnessId, env, home, platform, chosen ?? null)
+    }
+    const ownAgentId =
+      input.agentId && harnessOf(input.agentId) === harnessId ? input.agentId : harnessId
+    const requested = input.configDir?.trim() || null
+    const p = platform === 'win32' ? path.win32 : path.posix
+    const configDir =
+      requested && harnessId === 'zcode' && p.basename(requested) === '.zcode'
+        ? p.dirname(requested)
+        : (requested ?? dirOf(ownAgentId))
+    if (!configDir) return { configDir: null, canonicalConfigDir: '', agentId: ownAgentId }
+
+    const canonicalConfigDir = await canonicalizeConfigDir(configDir, home, platform)
+    const registered: AgentId[] = [
+      harnessId,
+      ...addedAgents.filter((a) => harnessOf(a.id) === harnessId).map((a) => a.id),
+    ]
+    for (const agentId of registered) {
+      const dir = dirOf(agentId)
+      if (dir && (await canonicalizeConfigDir(dir, home, platform)) === canonicalConfigDir) {
+        return { configDir, canonicalConfigDir, agentId }
+      }
+    }
+    return { configDir, canonicalConfigDir, agentId: null }
+  }
+
   /** Resolves one candidate session on disk (cache first, then targeted disk scan; never re-paginates protocol). */
   async resolveCandidate(input: {
     harnessId: HarnessId
@@ -750,21 +879,8 @@ export class SessionImportDiscoveryService {
     const env = await this.deps.env()
     const settings = this.deps.settings()
     const allAgents = this.deps.listAgents()
-    const agentInfo = input.agentId ? (allAgents.find((a) => a.id === input.agentId) ?? null) : null
-
-    let configDir = input.configDir?.trim() || agentInfo?.configDir || null
-    if (!configDir && supportsDiskDiscovery(input.harnessId)) {
-      configDir = primaryConfigDirFor(
-        input.harnessId,
-        env,
-        this.deps.home,
-        this.deps.platform,
-        null,
-      )
-    }
-    const canonicalConfigDir = configDir
-      ? await canonicalizeConfigDir(configDir, this.deps.home, this.deps.platform)
-      : ''
+    const source = await this.resolveSource(input)
+    const { configDir, canonicalConfigDir } = source
 
     const cached = this.getCached({
       harnessId: input.harnessId,
@@ -775,6 +891,7 @@ export class SessionImportDiscoveryService {
 
     const reader = diskReaderFor(input.harnessId)
     if (!reader || !configDir) return null
+    if (!(await this.isKnownSource(input.harnessId, source))) return null
 
     const targets = await discoverConfigTargetsForHarness({
       harnessId: input.harnessId,
@@ -829,9 +946,15 @@ export class SessionImportDiscoveryService {
     const reader = diskReaderFor(input.harnessId)
     if (!reader?.extractTurns) return []
     const env = await this.deps.env()
-    const configDir =
-      input.configDir?.trim() ||
-      primaryConfigDirFor(input.harnessId, env, this.deps.home, this.deps.platform, null)
+    const source = await this.resolveSource(input)
+    if (!source.configDir) return []
+    if (!(await this.isKnownSource(input.harnessId, source))) {
+      throw new HostError(
+        'restricted',
+        `Not a configuration directory of ${input.harnessId} on this host: ${source.configDir}`,
+      )
+    }
+    const { configDir } = source
     return reader
       .extractTurns(
         {
@@ -930,7 +1053,20 @@ export class SessionImportDiscoveryService {
         : {}),
     }
 
-    return { session, ...(raw.sourceFile ? { sourceFile: raw.sourceFile } : {}) }
+    return {
+      session,
+      ...(raw.sourceFile ? { sourceFile: raw.sourceFile } : {}),
+      ...(raw.versionGroup
+        ? {
+            versionGroup: sessionImportDedupeKey(
+              target.harnessId,
+              target.canonicalConfigDir,
+              raw.versionGroup,
+              this.deps.platform,
+            ),
+          }
+        : {}),
+    }
   }
 
   private async buildFromProtocolSession(
@@ -1043,6 +1179,7 @@ export class SessionImportDiscoveryService {
     map.set(key, {
       session: merged,
       sourceFile: existing.sourceFile ?? incoming.sourceFile,
+      versionGroup: existing.versionGroup ?? incoming.versionGroup,
     })
   }
 

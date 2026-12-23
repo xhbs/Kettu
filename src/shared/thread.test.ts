@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { continueResends, stoppedTurn, type StoppedTurnInput } from './continue-turn'
 import {
   applyPatchInPlace,
   applyPatches,
@@ -20,6 +21,7 @@ import {
   isToolAutoReview,
   isToolContent,
   lastVisibleEntry,
+  kettuEventFrom,
   latestErrorNotice,
   outOfCreditTurn,
   parseAgyInlineWarning,
@@ -720,6 +722,8 @@ describe('isThreadEntry', () => {
       after: 'm:1',
     },
     { kind: 'compaction', id: 'c:1', status: 'completed', summary: '' },
+    { kind: 'compaction', id: 'c:2', status: 'completed', summary: '', trigger: 'idle' },
+    { kind: 'compaction', id: 'c:3', status: 'completed', summary: '', trigger: 'user' },
     { kind: 'turn_end', id: 'e:4', stopReason: 'end_turn', durationMs: 5 },
     { kind: 'turn_end', id: 'e:8', stopReason: 'cancelled', durationMs: 5, after: 't:1' },
     { kind: 'git', id: 'g:1', event: 'commit', commits: [{ oid: 'a', subject: 'b' }], more: 0 },
@@ -1701,6 +1705,70 @@ describe('retryableTurn', () => {
   })
 })
 
+describe('a turn that stopped early (#9357)', () => {
+  const input = (overrides: Partial<StoppedTurnInput> = {}): StoppedTurnInput => ({
+    status: 'ready',
+    origin: 'user',
+    lastTurn: { reason: 'cancelled', endedAt: 5 },
+    ...overrides,
+  })
+
+  it('is one that was stopped, failed, hit a limit or was cut by a restart', () => {
+    expect(stoppedTurn(input())?.reason).toBe('cancelled')
+    expect(stoppedTurn(input({ lastTurn: { reason: 'failed', endedAt: 5 } }))?.reason).toBe(
+      'failed',
+    )
+    expect(stoppedTurn(input({ lastTurn: { reason: 'limit', endedAt: 5 } }))).toEqual({
+      key: 'limit:5',
+      reason: 'limit',
+      continuesAt: null,
+    })
+    expect(
+      stoppedTurn(input({ lastTurn: null, interrupted: { at: 7, reason: 'update' } }))?.reason,
+    ).toBe('interrupted')
+  })
+
+  it('is none that ended normally, still runs or waits for the user', () => {
+    expect(stoppedTurn(input({ lastTurn: { reason: 'end_turn', endedAt: 5 } }))).toBeNull()
+    expect(stoppedTurn(input({ lastTurn: undefined }))).toBeNull()
+    for (const status of ['running', 'awaiting_permission', 'starting'] as const) {
+      expect(stoppedTurn(input({ status }))).toBeNull()
+    }
+  })
+
+  it('leaves the button to Send once the composer holds a message', () => {
+    expect(stoppedTurn(input({ holdsMessage: true }))).toBeNull()
+  })
+
+  it('names the planned time, unless another agent takes over', () => {
+    const lastTurn = { reason: 'limit', endedAt: 5, continuesAt: 900 } as const
+    expect(stoppedTurn(input({ lastTurn }))?.continuesAt).toBe(900)
+    expect(stoppedTurn(input({ lastTurn, hasPendingSwitch: true }))?.continuesAt).toBeNull()
+  })
+
+  it('needs a session that takes a message', () => {
+    expect(stoppedTurn(input({ origin: 'subagent' }))).toBeNull()
+    expect(stoppedTurn(input({ heldOutside: true }))).toBeNull()
+    expect(stoppedTurn(input({ mustSwitch: true }))).toBeNull()
+    expect(stoppedTurn(input({ mustSwitch: true, hasPendingSwitch: true }))).not.toBeNull()
+    expect(stoppedTurn(input({ status: 'auth_required' }))).toBeNull()
+    expect(stoppedTurn(input({ status: 'auth_required', hasPendingSwitch: true }))).not.toBeNull()
+  })
+
+  it('sends the message again only when the failed turn left no work', () => {
+    const failed: ThreadEntry = {
+      kind: 'notice',
+      id: 'e:9',
+      severity: 'error',
+      title: 'The turn failed',
+      cause: 'turn_failed',
+    }
+    expect(continueResends(state([user, failed]))).toBe(true)
+    expect(continueResends(state([user, agent, failed]))).toBe(false)
+    expect(continueResends(state([user, agent]))).toBe(false)
+  })
+})
+
 describe('turnFailedNoticeState and dismissal eligibility (#5765)', () => {
   const user: ThreadEntry = {
     kind: 'user',
@@ -2013,6 +2081,45 @@ describe("a Bot's message origin", () => {
 })
 
 describe("Kettu's event on a message origin", () => {
+  it('keeps a work stall event with whole minutes only (#8518)', () => {
+    expect(parseFromKettuEvent({ kind: 'work_stall', minutes: 5, extra: 1 })).toEqual({
+      kind: 'work_stall',
+      minutes: 5,
+    })
+    for (const minutes of [0, -1, 1.5, Number.NaN, '5', undefined]) {
+      expect(parseFromKettuEvent({ kind: 'work_stall', minutes })).toBeUndefined()
+    }
+  })
+
+  it('reads a stall notice stored before it carried an event (#8518)', () => {
+    const from = { sessionId: 'work-1', title: 'Render', report: false as const }
+    const notice = (sessionId: string, silence: string) => [
+      {
+        type: 'text' as const,
+        text: [
+          '[Bot work stall notice \u2014 sub-session still running with no activity]',
+          `- [req-1] "Render" on Mac / app (sessionId=${sessionId}, running)`,
+          `Emitted a final assistant reply, then produced no output or tool activity for ${silence}.`,
+          '',
+          'This notice is non-destructive: the sub-session has NOT been stopped.',
+        ].join('\n'),
+      },
+    ]
+    expect(kettuEventFrom({ from, content: notice('work-1', '7 minutes') })).toEqual({
+      kind: 'work_stall',
+      minutes: 7,
+    })
+    expect(kettuEventFrom({ from, content: notice('work-1', '30 seconds') })).toEqual({
+      kind: 'work_stall',
+      minutes: 1,
+    })
+    // Text the user typed, or another session's message that only quotes a notice, stays a message.
+    expect(kettuEventFrom({ content: notice('work-1', '7 minutes') })).toBeUndefined()
+    expect(kettuEventFrom({ from, content: notice('work-2', '7 minutes') })).toBeUndefined()
+    const event = { kind: 'work_stall' as const, minutes: 9 }
+    expect(kettuEventFrom({ from: { ...from, event }, content: [] })).toEqual(event)
+  })
+
   it('keeps a known event and caps its label', () => {
     expect(
       parseFromSession({

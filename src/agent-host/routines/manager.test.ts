@@ -23,7 +23,8 @@ import { Diagnostics } from '../diagnostics'
 import { setLocale } from '../i18n'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
-import { SessionManager, type SessionEvents } from '../sessions'
+import { SessionManager } from '../sessions'
+import type { SessionEvents } from '../sessions/deps'
 import {
   returnedFile,
   routinesFile,
@@ -208,6 +209,7 @@ function setup(overrides?: {
   let creating: Promise<void> = Promise.resolve()
   let now = overrides?.now ?? NOW
   let timer: (() => void) | null = null
+  let timerDelay: number | null = null
   const createdRuns: Parameters<RoutineSessions['createRun']>[0][] = []
   const cancelledSessions: string[] = []
   const deletedSessions: string[] = []
@@ -285,8 +287,9 @@ function setup(overrides?: {
     },
     clock: {
       now: () => now,
-      setTimeout: (callback) => {
+      setTimeout: (callback, ms) => {
         timer = callback
+        timerDelay = ms
         return 1
       },
       clearTimeout: () => {
@@ -348,6 +351,7 @@ function setup(overrides?: {
     holdCreate,
     advance,
     setNow,
+    timerDelay: () => timerDelay,
     running,
   }
 }
@@ -1055,6 +1059,93 @@ describe('RoutinesManager', () => {
       agentId: 'opencode',
       options: { model: encodedGateway, effort: 'high' },
     })
+  })
+
+  it('orders the changes of a routine even when the clock stands still or goes back (#8763)', async () => {
+    const h = setup()
+    await h.manager.load()
+    const first = await h.manager.update(ID, { name: 'First' })
+    const second = await h.manager.update(ID, { name: 'Second' })
+    h.setNow(NOW - 60_000)
+    const third = await h.manager.update(ID, { name: 'Third' })
+    expect(first.updatedAt).toBeGreaterThan(ROUTINE.updatedAt)
+    expect(second.updatedAt).toBeGreaterThan(first.updatedAt)
+    expect(third.updatedAt).toBeGreaterThan(second.updatedAt)
+  })
+
+  it('runs a due one-off at once when a refresh replaces its timer (#8760)', async () => {
+    const dueAt = NOW + 60_000
+    const onceRoutine: Routine = {
+      ...ROUTINE,
+      trigger: {
+        kind: 'schedule',
+        schedule: { kind: 'once', at: '2026-11-25T12:01', timeZone: 'UTC' },
+      },
+    }
+    const h = setup({
+      initialRoutines: [onceRoutine, { ...ROUTINE, id: 'r-876000000001' }],
+    })
+    await h.manager.load()
+    h.manager.start()
+    expect(h.timerDelay()).toBe(60_000)
+
+    // Each update refreshes the scheduler before the due timer had its turn.
+    for (const late of [1, 30_001]) {
+      h.setNow(dueAt + late)
+      await h.manager.update('r-876000000001', { name: `Renamed ${late}` })
+      expect(h.timerDelay()).toBe(0)
+    }
+
+    h.advance(dueAt + 30_002)
+    await settle()
+    expect(h.createdRuns).toHaveLength(1)
+    expect(h.timerDelay()).toBe(60_000)
+  })
+
+  it('skips a one-off due during a pause whichever of the limits and the wake comes first (#8762)', async () => {
+    const minute = 60_000
+    const near: PlanLimit = {
+      window: 'five_hour',
+      label: '5-hour',
+      usedPercent: 95,
+      resetsAt: NOW + 2 * minute,
+      state: 'ok',
+      observedAt: NOW,
+    }
+    const wake = async (at: string, limitsFirst: boolean) => {
+      let limits: PlanLimit[] = [near]
+      const h = setup({
+        initialRoutines: [
+          {
+            ...ROUTINE,
+            trigger: { kind: 'schedule', schedule: { kind: 'once', at, timeZone: 'UTC' } },
+          },
+        ],
+        limits: () => limits,
+      })
+      await h.manager.load()
+      h.manager.start()
+      h.manager.limitsChanged('claude-code')
+      expect(h.paused).toHaveLength(1)
+      h.manager.power('suspend')
+      h.setNow(NOW + 3 * minute)
+      limits = []
+      if (limitsFirst) h.manager.limitsChanged('claude-code')
+      h.manager.power('resume')
+      await settle()
+      return h
+    }
+
+    for (const limitsFirst of [false, true]) {
+      const held = await wake('2026-11-25T12:01', limitsFirst)
+      expect(held.createdRuns).toHaveLength(0)
+      expect([...held.store.runs.values()]).toMatchObject([
+        { status: 'skipped', reason: 'plan_limit' },
+      ])
+      // The time at the reset itself still runs.
+      const atReset = await wake('2026-11-25T12:02', limitsFirst)
+      expect(atReset.createdRuns).toHaveLength(1)
+    }
   })
 
   it('keeps a newly rescheduled future one-off enabled when an older scheduled run finishes (#5977)', async () => {

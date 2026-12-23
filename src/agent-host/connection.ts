@@ -56,9 +56,10 @@ export interface PermissionRequest {
   autoReview?: ToolAutoReview
   /**
    * Authoritative MCP origin when this permission request is for a concrete MCP tool call
-   * (used for Bot-level persistent MCP tool authorization across harnesses).
+   * (used for Bot-level persistent MCP tool authorization across harnesses). Null when the call
+   * has no single configured server: no lasting grant is offered or applied.
    */
-  mcpTool?: { server: string; tool: string; rawInput?: unknown }
+  mcpTool?: { server: string; tool: string; rawInput?: unknown } | null
   /**
    * The agent does not wait for the answer, so its turn goes on or ends and the card stays until
    * the user answers it or the session closes.
@@ -185,8 +186,9 @@ export interface ConnectionHooks {
   /**
    * Called when a shared agent process is confirmed unresponsive (for example, a liveness probe
    * timed out while a control-plane RPC stayed wedged) and should be terminated and replaced.
+   * Returns whether that was done; a report nothing acted on is made again.
    */
-  unresponsive?(reason: string): void
+  unresponsive?(reason: string): boolean
   log(level: 'info' | 'warn' | 'error', message: string, data?: Record<string, unknown>): void
 }
 
@@ -415,6 +417,8 @@ export interface SideAnswerEvents {
 }
 
 export interface SideAnswer {
+  /** The hidden session that answered, when it had one of its own. */
+  sessionId?: string
   text: string
   /** True when the agent gave a note in place of an answer. */
   synthetic: boolean
@@ -936,7 +940,8 @@ export interface AgentConnection {
     options?: SessionOptions,
     point?: ForkPoint,
   ): Promise<OpenedSession>
-  closeSession(sessionId: string): Promise<void>
+  /** `waitExit`: settles only once a process of the session's own has exited, or rejects. */
+  closeSession(sessionId: string, options?: { waitExit?: boolean }): Promise<void>
   deleteSession(sessionId: string): Promise<void>
   /** Marks a session archived upstream when `capabilities.archiveSession` is true. */
   archiveSession?(sessionId: string): Promise<void>

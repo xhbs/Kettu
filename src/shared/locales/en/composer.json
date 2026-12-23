@@ -47,6 +47,16 @@
     "searchModels": "Search models",
     "cyclesModes": "cycles modes",
     "effort": "Effort",
+    "effortLevels": {
+      "off": "Off",
+      "minimal": "Minimal",
+      "low": "Low",
+      "medium": "Medium",
+      "high": "High",
+      "xhigh": "Extra",
+      "max": "Max"
+    },
+    "fastMode": "Fast mode",
     "followsAgent": "Follows {{agent}}",
     "followsAgentOn": "Follows {{agent}} · on",
     "followsAgentOff": "Follows {{agent}} · off",
@@ -141,6 +151,9 @@
     "openAgentSettings": "Open Agent Settings",
     "noModelSourcesTitle": "{{agent}} has no model sources enabled",
     "noModelSourcesDesc": "The official source is disabled and no usable model provider is turned on. Open Agent Settings to re-enable the official source or enable a model provider.",
+    "noModelsTickedDesc": "The official source is disabled and every model of the providers below is unticked. Choose models to use, or re-enable the official source in Agent Settings.",
+    "chooseModels": "Choose models",
+    "chooseModelsOf": "Choose models of {{provider}}",
     "useAgent": "Use {{agent}}",
     "reading": "Reading {{agent}}’s models…",
     "readFailed": "Couldn’t read {{agent}}’s models",
@@ -331,7 +344,8 @@
     },
     "lastRequest": {
       "title": "Last request",
-      "running": "running"
+      "running": "running",
+      "cacheHit": "Last request: {{percent}} cache hit"
     },
     "everyRequest": "Every request",
     "mcp": {
@@ -388,6 +402,8 @@
     "tooLarge": "These attachments are over 20 MB in all. Remove some to send.",
     "announceAdded": "{{name}} attached",
     "announceRemoved": "{{name}} removed",
+    "announceSelected": "{{name}} selected. Press Backspace again to remove it.",
+    "announceRemovedUndo": "{{name}} removed. Press {{keys}} to undo.",
     "add": "Add files, photos or a folder",
     "addTextOnly": "Add to prompt",
     "addFiles": "Add files or photos…",
@@ -484,6 +500,18 @@
     "sideChat": "Side chat",
     "btw": "Side chat: ask without interrupting the turn or adding to the conversation",
     "sideNoAttachments": "A side question takes no attachments"
+  },
+  "areaCapture": {
+    "attached": "Screenshot attached to the composer",
+    "attach": "Attach",
+    "discard": "Discard",
+    "kept": "Kept here until you attach or discard it.",
+    "noComposer": "No composer is open for the screenshot",
+    "unavailable": "The composer can’t take attachments right now",
+    "failed": "Could not take the screenshot",
+    "permissionTitle": "Allow Screen Recording",
+    "permissionBody": "In Privacy & Security › Screen & System Audio Recording, turn on Kettu and reopen it.",
+    "openSettings": "Open Settings"
   },
   "history": {
     "label": "History"
@@ -628,6 +656,7 @@
     "browseSessionsMore_one": "{{count}} more match",
     "browseSessionsMore_other": "{{count}} more matches",
     "browseSessionsBack": "Back to @ menu",
+    "subSessionOf": "Sub-session of “{{title}}”",
     "sessionsScopeProject": "This project",
     "sessionsScopeAll": "All",
     "sessionsOtherGroup": "Other projects and computers",
@@ -643,6 +672,8 @@
     "cannotReferenceType": "This session can’t be referenced",
     "computerOfflineReason": "{{name}} is offline",
     "botNotGrantedReason": "{{bot}} isn’t granted {{project}}",
+    "botUngrantedRemoved_one": "Removed {{count}} session reference: {{bot}} isn’t granted its project",
+    "botUngrantedRemoved_other": "Removed {{count}} session references: {{bot}} isn’t granted their projects",
     "noComposerInView": "No composer in this view",
     "projectSessions": "Project sessions",
     "projectSessionsHint": "Granted projects",
@@ -655,6 +686,13 @@
     "sessionLimit_one": "A message can reference {{count}} session at most",
     "sessionLimit_other": "A message can reference {{count}} sessions at most",
     "removeBotHandoff": "Cancel handoff to {{name}}",
+    "artifacts": "Artifacts",
+    "referenceArtifacts": "Reference artifacts",
+    "browseArtifactsCount_one": "Browse {{count}} artifact",
+    "browseArtifactsCount_other": "Browse all {{count}} artifacts",
+    "browseArtifactsMore_one": "{{count}} more match",
+    "browseArtifactsMore_other": "{{count}} more matches",
+    "keysAttach": "↵ to attach",
     "browserTabs": "Browser tabs",
     "folder": "Folder",
     "keysMove": "↑↓ to move",
@@ -711,6 +749,7 @@
     "clickToJump": "Click to jump",
     "removeQuote": "Remove quote",
     "removeSession": "Remove session reference",
+    "removeCommand": "Remove /{{name}}",
     "sessionLabel": "Referenced sessions",
     "sessionId": "Session ID",
     "sessionProject": "Project",
@@ -744,6 +783,7 @@
     "pickerTitle": "Attach artifact",
     "searchPlaceholder": "Search artifacts…",
     "loading": "Loading artifacts…",
+    "failed": "Couldn’t load the artifacts",
     "emptyProject": "No artifacts in this project yet",
     "empty": "No artifacts yet",
     "allAttached": "All artifacts are already attached",
@@ -849,6 +889,8 @@
     "balanceShort": "Balance {{amount}}",
     "keyQuotaShort": "Key quota {{amount}}",
     "balanceUnlimited": "No key limit",
+    "balanceReadAt": "{{ago}}",
+    "balanceStale": "{{ago}}, refresh failed",
     "authErrorShort": "Invalid key",
     "authErrorCaption": "{{name}}’s API key was rejected. Update the key in Model providers.",
     "downCaptionLocal": "{{name}} is not running on {{host}}. Start it first, or pick another model.",
@@ -888,6 +930,12 @@
     "restore": "Restore",
     "attachmentsSkipped_one": "{{count}} attachment couldn’t be restored",
     "attachmentsSkipped_other": "{{count}} attachments couldn’t be restored"
+  },
+  "sharedAccount": {
+    "title": "Account is now {{account}}",
+    "body": "It was switched in the Antigravity app or terminal, which share this sign-in. Your message waits here.",
+    "continue": "Continue",
+    "separate": "New separate agent"
   },
   "geminiTrust": {
     "title": "Folder isn’t trusted by Gemini CLI",

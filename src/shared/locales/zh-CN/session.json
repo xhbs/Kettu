@@ -63,12 +63,24 @@
     "subagents_other": "{{count}} 个子智能体",
     "commands_other": "{{count}} 条命令",
     "monitors_other": "{{count}} 个监控任务",
+    "workflows_other": "{{count}} 个工作流",
     "scheduled_other": "{{count}} 个定时任务",
     "timerLeft": "定时器（剩余 {{left}}）",
     "cronExpr": "定时任务（{{cron}}）",
     "listSeparator": "、",
     "both": "{{subagents}}和 {{commands}}",
-    "openBoard": "查看看板"
+    "openBoard": "查看看板",
+    "openInBoard": "在看板中查看 {{title}}",
+    "longest": "最久",
+    "longRunning": "已运行较久",
+    "kind": {
+      "subagent": "子智能体",
+      "command": "命令",
+      "workflow": "工作流",
+      "monitor": "监控",
+      "timer": "定时器",
+      "cron": "定时任务"
+    }
   },
   "tool": {
     "verb": {
@@ -90,7 +102,10 @@
     "showAll": "显示全部",
     "showFullDiff": "显示完整差异",
     "mcp": "{{server}}：{{tool}}",
-    "hookFailed": "Hook 失败"
+    "hookFailed": "Hook 失败",
+    "hookName": "{{event}} Hook",
+    "hookNameMatcher": "{{event}} Hook（{{matcher}}）",
+    "hookOrigin": "这个 Hook 来自智能体自己的设置，不是 Kettu 的。"
   },
   "kettuTool": {
     "read_kettu_guide": "读取 Kettu 指南",
@@ -470,10 +485,22 @@
       "timeout": "未回答"
     },
     "notice": "<b>{{agent}}</b> 会在第一条消息时运行这个项目的 {{names}}，没有开关能拦住。来自 {{files}}。",
+    "instructions": {
+      "where": "{{files}} 没有加载。信任这个文件夹后，这里的新会话会自动加载它的指令；在那之前这个会话照常工作，不用这些指令。",
+      "trust": "信任文件夹",
+      "skip": "不信任",
+      "answer": {
+        "use": "已信任文件夹",
+        "skip": "未信任，项目指令没有加载",
+        "timeout": "未回答，项目指令没有加载；会话下次启动时会再问"
+      }
+    },
     "skippedBanner": {
       "messageSettings": "此项目的自定义配置曾被跳过，项目级 Skill 与规则未加载",
       "messageMcp": "此项目的 MCP 配置曾被跳过，项目级 MCP 服务器未加载",
       "messageBoth": "此项目的自定义配置曾被跳过，项目级 Skill 与 MCP 未加载",
+      "messageInstructions": "项目指令没有加载，因为这个文件夹未被信任",
+      "messageInstructionsMcp": "项目指令和 MCP 服务器没有加载，因为此前在这个文件夹选择了跳过",
       "filesTooltip": "{{message}}（{{files}}）",
       "allowReload": "允许并重新加载",
       "reloading": "正在加载…",
@@ -867,6 +894,7 @@
       "elicitationBare": "在等回答",
       "open": "打开「{{title}}」"
     },
+    "workStall_other": "还在运行，但已 {{count}} 分钟没有动静",
     "resumed": {
       "cut": "电脑断开过，Kettu 让它从断开的地方接着做",
       "background": "电脑断开时后台还有活，Kettu 让它检查后台的活并接着做",
@@ -948,6 +976,11 @@
   "compaction": {
     "inProgress": "正在压缩上下文…",
     "completed": "上下文已压缩",
+    "completedIdle": "空闲时已自动压缩上下文",
+    "inProgressIdle": "正在空闲时自动压缩上下文…",
+    "failedIdle": "空闲时自动压缩上下文失败",
+    "cancelledIdle": "已取消空闲时的自动压缩",
+    "completedByUser": "已按你的要求压缩上下文",
     "failed": "无法压缩上下文",
     "cancelled": "已取消压缩",
     "summary": "摘要"
@@ -1009,6 +1042,7 @@
     "copyMessage": "复制消息",
     "label": "消息操作",
     "edit": "从这里重新编辑",
+    "editSteered": "插进去的话不能单独改，请改这一轮开头那条",
     "editShort": "重新编辑"
   },
   "editFrom": {
@@ -1226,7 +1260,11 @@
   "failed": {
     "reportProblem": "报告问题",
     "install": "安装…",
-    "installing": "正在安装…"
+    "installing": "正在安装…",
+    "accessStale": "Kettu 的 macOS 文件访问权限已失效，重启 Kettu 即可恢复。",
+    "restartKettu": "重启 Kettu",
+    "accessMissing": "macOS 阻止了对此位置的访问。请为 Kettu 开启“完全磁盘访问权限”，然后重试。",
+    "openPrivacySettings": "打开隐私设置"
   },
   "pending": {
     "back": "返回",
@@ -1372,8 +1410,14 @@
       "attachScopeNotice": "仅当前会话临时授权附加，不修改左侧项目配置。",
       "up": "上一级",
       "location": "位置",
+      "editPath": "编辑路径",
       "list": "{{folder}} 里的文件夹",
       "folders": "文件夹",
+      "places": "常用位置",
+      "home": "主目录",
+      "root": "根目录",
+      "matches": "匹配的文件夹",
+      "complete": "补全",
       "goIn": "进入",
       "goUp": "上一级",
       "empty": "这里没有文件夹。",
@@ -1635,7 +1679,27 @@
         "collab": "协作",
         "review": "审阅"
       },
-      "approveOnPage": "去批准"
+      "approveOnPage": "去批准",
+      "roles": {
+        "title": "缺少角色",
+        "ready": "缺少的角色都处理好了，点「启动」继续。",
+        "hint": "角色提供指令，智能体负责执行。可以改选已有的角色，也可以不用角色、直接指定智能体。只改这次运行，不改工作流本身。",
+        "edit": "编辑工作流",
+        "choose": "选择角色",
+        "chooseFor": "替换角色 {{role}}",
+        "none": "不用角色，直接指定智能体",
+        "noneChosen": "不用角色",
+        "chooseAgent": "选择智能体",
+        "chooseAgentPerStep": "点每一步分别选择智能体",
+        "sameName": "有一个叫 {{agent}} 的智能体。如果工作流本来想用它，请选择不用角色，再指定它。",
+        "unchecked": "无法确认 {{host}} 上的角色",
+        "why": {
+          "offline": "这台电脑离线。",
+          "unsupported": "这台电脑上的 Kettu 版本太旧，不支持检查。",
+          "failed": "没有连上这台电脑。"
+        },
+        "startAnyway": "仍然可以启动：再点一次「启动」。"
+      }
     }
   },
   "signIn": {
@@ -1712,6 +1776,7 @@
       "titleCrash": "Kettu 异常退出时已中断",
       "note": "确认进度后再继续执行",
       "noteWaiting": "退出前在等你确认或输入",
+      "noteScheduled": "循环或定时任务已暂停，继续后恢复",
       "continue": "继续执行",
       "continuing": "正在继续…",
       "dismiss": "忽略"
@@ -1743,6 +1808,13 @@
     "coldCacheDetailNoTokens": "当前上下文较大，届时提示词缓存已过期，将跳过自动继续以避免高额冷缓存重写。可在重置后手动继续，或现在切换智能体、压缩上下文、开启新会话。",
     "coldCacheDetailReset": "当前上下文约 {{tokens}} tokens，等待期间提示词缓存已过期，已跳过自动继续以避免高额冷缓存重写。现在可手动继续，或切换智能体、压缩上下文、开启新会话。",
     "coldCacheDetailResetNoTokens": "当前上下文较大，等待期间提示词缓存已过期，已跳过自动继续以避免高额冷缓存重写。现在可手动继续，或切换智能体、压缩上下文、开启新会话。"
+  },
+  "continueTurn": {
+    "continue": "继续",
+    "now": "立即继续",
+    "planned": "将在 {{time}} 自动继续",
+    "nowPlanned": "立即继续 · 将在 {{time}} 自动继续",
+    "message": "继续"
   },
   "protocolConversion": {
     "useAnotherProvider": "换一个 API"
@@ -1783,6 +1855,8 @@
       "working": "处理中"
     },
     "modelWait": {
+      "preparing": "正在准备下一步",
+      "silentFor": "已 <time/>没有新输出",
       "retrying": "等待模型响应 · 第 {{attempt}} 次重试",
       "retryingOf": "等待模型响应 · 第 {{attempt}}/{{max}} 次重试",
       "waitedPrefix": "已等待 ",
@@ -1871,6 +1945,24 @@
     "due": "由 {{name}} 发送 · {{when}} 到期",
     "catchUp": "由 {{name}} 发送 · 补运行 {{when}}"
   },
+  "threadRef": {
+    "copyId": "复制 ID",
+    "copied": "已复制 ID",
+    "copiedLink": "已复制链接",
+    "archived": "已归档",
+    "offline": "电脑离线",
+    "gone": "当前列表里没有它，可能已归档或删除。",
+    "state": {
+      "waiting": "等你处理",
+      "queued": "排队中",
+      "running": "运行中",
+      "background": "后台还在运行",
+      "interrupted": "因重启中断",
+      "failed": "失败",
+      "done": "已完成",
+      "idle": "空闲"
+    }
+  },
   "link": {
     "title": "打开链接？",
     "userinfo": "链接中“@”之前的文字并不是它的去向。",
@@ -1928,6 +2020,7 @@
     "copyMarkdown": "复制为 Markdown",
     "downloadCsv": "下载 CSV",
     "expandTable": "放大查看表格",
+    "foldedColumns": "已折叠到每行下方",
     "tableDialogTitle": "表格",
     "filterTable": "筛选行内容…",
     "tableFilteredCount": "{{shown}} / {{total}}",
@@ -1966,6 +2059,11 @@
     "openImage": "打开图片 {{name}}",
     "openImageMore_other": "打开图片 {{name}}，另有 {{count}} 张",
     "moreBadge": "+{{count}}",
+    "addToComposer": "添加到输入框",
+    "addFailed": "没能添加这张图片。{{message}}",
+    "pictureGone": "图片文件已经不在了。",
+    "pictureUnread": "图片文件读取失败。",
+    "noComposer": "这个会话现在不能添加图片。",
     "pixels": "{{width}} × {{height}}",
     "retryFile": "重试 {{name}}",
     "notFound": "在 {{path}} 找不到。",
@@ -2158,6 +2256,7 @@
       "app": "使用应用",
       "projectMcp": "启动 MCP 服务器",
       "projectSettings": "用这个项目自己的设置",
+      "projectInstructions": "加载这个文件夹的指令",
       "projectHooks": "运行这个项目设为自动执行的命令",
       "projectEnv": "使用这个项目设置的环境变量",
       "projectHooksEnv": "运行这个项目设为自动执行的命令，并使用它设置的环境变量"
@@ -2488,6 +2587,7 @@
           "document": "要交的文档是在这一步里写的",
           "deliverables": "交出的文件都在",
           "committed": "改动都已提交",
+          "allowed_paths": "改动都在允许的路径内",
           "merged": "合并已提交",
           "picks": "选择都成立"
         },
@@ -2771,7 +2871,7 @@
       "keys": "{{send}} 问 · Esc 回到对话",
       "runningQueue": "{{queue}} 排队 · Esc 回到对话",
       "runningSteer": "{{queue}} 排队 · {{steer}} 引导",
-      "close": "{{keys}} 收起"
+      "close": "{{keys}} 聚焦侧聊，已聚焦时收起"
     },
     "queue": {
       "label": "排队中的侧聊问题：{{count}} 条",
@@ -2787,6 +2887,7 @@
     "send": "问",
     "quoted": "引用的段落",
     "removeQuote": "去掉引用",
+    "quoteTooLong": "两段引用合起来超过 {{max}} 个字符，请先去掉草稿里的引用。",
     "images": {
       "add": "添加图片",
       "list": "已添加的图片",
@@ -3042,6 +3143,7 @@
     "undoLabel": "撤销对 {{name}} 的修改"
   },
   "extensionChange": {
+    "installsAs": "安装标识",
     "title_install_plugin": "安装插件",
     "title_install_skill": "安装 Skill",
     "title_install_theme": "安装主题",
@@ -3219,7 +3321,12 @@
       "settledAbortedCanary": "试跑后已中止全量执行",
       "settledDenied": "已取消 SSH 命令执行",
       "settledTimeout": "SSH 命令审批已超时",
-      "settledCancelled": "SSH 命令执行已中断"
+      "settledCancelled": "SSH 命令执行已中断",
+      "rowOk_other": "{{count}} 台全部成功",
+      "rowPartial": "成功 {{succeeded}} 台，失败 {{failed}} 台",
+      "rowSkipped": "成功 {{succeeded}} 台，失败 {{failed}} 台，跳过 {{skipped}} 台",
+      "ran_other": "在 {{servers}}上执行了 {{count}} 条 SSH 命令",
+      "servers_other": "{{count}} 台服务器"
     },
     "canary": {
       "cardLabel": "SSH 试跑结果确认",

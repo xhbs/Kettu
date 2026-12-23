@@ -13,6 +13,7 @@ import {
   compareSortableSidebarRows,
   isGloballyPinned,
   isProjectPinned,
+  latestActivityOf,
   type SortableSidebarRow,
 } from './session-pin'
 import {
@@ -92,6 +93,11 @@ export interface SidebarRevealKeyBuilders {
 export interface SidebarRevealInput {
   sessionId: string
   sessionsById: Readonly<Record<string, SessionSummary>>
+  /**
+   * Every direct child of a session, archived or not, in any order. Pass a cached index's lookup
+   * to spare status filters a scan of all of `sessionsById`.
+   */
+  childrenOf?: (parentId: string) => readonly SessionSummary[]
   projects: readonly Project[]
   tasks?: Readonly<Record<string, TaskSummary>>
   noProjects?: Readonly<Record<string, NoProject>>
@@ -531,13 +537,16 @@ function projectRevealRows(params: {
   const { project, allProjects, sessionsById, tasks, draftedIds, shownBotIds, fallbackTitle } =
     params
   const roots = new Map<string, SessionSummary>()
+  const listed: SessionSummary[] = []
   for (const summary of Object.values(sessionsById)) {
     if (summary.archivedAt != null) continue
     if (!sessionBelongsToProject(summary, project, allProjects, shownBotIds)) continue
+    listed.push(summary)
     if (summary.parentId && sessionsById[summary.parentId]) continue
     if (summary.origin === 'subagent' || isGloballyPinned(summary)) continue
     roots.set(summary.id, summary)
   }
+  const latestAt = latestActivityOf(indexChildren(listed))
 
   const groupTasks = listedTasksForProject(tasks, project, allProjects)
   const origins = new Map<string, SessionSummary>()
@@ -568,7 +577,7 @@ function projectRevealRows(params: {
       if (draftedRoots.has(summary.id)) draftedRowIds.add(id)
       const row = groupRows.get(id)
       if (row) {
-        row.updatedAt = Math.max(row.updatedAt, summary.updatedAt)
+        row.updatedAt = Math.max(row.updatedAt, latestAt(summary))
         row.createdAt = Math.max(row.createdAt, summary.createdAt)
         continue
       }
@@ -576,7 +585,7 @@ function projectRevealRows(params: {
         id,
         projectPinned: false,
         pinnedAt: 0,
-        updatedAt: summary.updatedAt,
+        updatedAt: latestAt(summary),
         createdAt: summary.createdAt,
         title: summary.bot?.botName?.trim() || botId,
       }
@@ -588,7 +597,7 @@ function projectRevealRows(params: {
       id: summary.id,
       projectPinned: isProjectPinned(summary),
       pinnedAt: summary.pinnedAt ?? 0,
-      updatedAt: summary.updatedAt,
+      updatedAt: latestAt(summary),
       createdAt: summary.createdAt,
       title: summary.title?.trim() || fallbackTitle,
     })
@@ -607,7 +616,7 @@ function projectRevealRows(params: {
       id: task.id,
       projectPinned: false,
       pinnedAt: task.pinnedAt ?? 0,
-      updatedAt: Math.max(task.updatedAt, origin?.updatedAt ?? 0),
+      updatedAt: Math.max(task.updatedAt, origin ? latestAt(origin) : 0),
       createdAt: task.createdAt,
       title: task.title?.trim() || task.id,
     })
@@ -668,10 +677,15 @@ function isTopRowTruncatedInNoProject(params: {
   const draftedRoots = collectDraftedRootIds(sessionsById, draftedIds)
   const draftedRowIds = new Set<string>()
   const rows: SortableSidebarRow[] = []
-  for (const summary of Object.values(sessionsById)) {
-    if (summary.archivedAt != null) continue
-    if (!summary.scratch || !isListedOrigin(summary)) continue
-    if (hostOfPath(summary.projectPath) !== hostId) continue
+  const listed = Object.values(sessionsById).filter(
+    (summary) =>
+      summary.archivedAt == null &&
+      summary.scratch &&
+      isListedOrigin(summary) &&
+      hostOfPath(summary.projectPath) === hostId,
+  )
+  const latestAt = latestActivityOf(indexChildren(listed))
+  for (const summary of listed) {
     if (summary.parentId && sessionsById[summary.parentId]) continue
     if (summary.origin === 'subagent' || isGloballyPinned(summary)) continue
     if (draftedRoots.has(summary.id)) draftedRowIds.add(summary.id)
@@ -679,7 +693,7 @@ function isTopRowTruncatedInNoProject(params: {
       id: summary.id,
       projectPinned: isProjectPinned(summary),
       pinnedAt: summary.pinnedAt ?? 0,
-      updatedAt: summary.updatedAt,
+      updatedAt: latestAt(summary),
       createdAt: summary.createdAt,
       title: summary.title?.trim() || fallbackTitle,
     })
@@ -703,32 +717,37 @@ function pushUnique(target: string[], key: string): void {
   if (!target.includes(key)) target.push(key)
 }
 
-/**
- * Lightweight O(depth + projects + tasks) availability check used by UI controls (such as the
- * sidebar "Locate current session" button) so streaming ticks on unrelated sessions never scan
- * sibling rows or cause re-renders.
- */
-function buildRevealSessionNode(
-  sessionsById: Readonly<Record<string, SessionSummary>>,
-  rootId: string,
-): SidebarViewSessionNode | null {
-  const root = sessionsById[rootId]
-  if (!root || root.archivedAt != null) return null
+function indexChildren(
+  sessions: readonly SessionSummary[],
+): (parentId: string) => readonly SessionSummary[] {
   const childrenByParent = new Map<string, SessionSummary[]>()
-  for (const summary of Object.values(sessionsById)) {
-    if (summary.archivedAt != null || !summary.parentId) continue
+  for (const summary of sessions) {
+    if (!summary.parentId) continue
     let list = childrenByParent.get(summary.parentId)
     if (!list) childrenByParent.set(summary.parentId, (list = []))
     list.push(summary)
   }
+  return (parentId) => childrenByParent.get(parentId) ?? []
+}
+
+function buildRevealSessionNode(
+  sessionsById: Readonly<Record<string, SessionSummary>>,
+  rootId: string,
+  childrenOf?: (parentId: string) => readonly SessionSummary[],
+): SidebarViewSessionNode | null {
+  const root = sessionsById[rootId]
+  if (!root || root.archivedAt != null) return null
+  const allChildrenOf = childrenOf ?? indexChildren(Object.values(sessionsById))
+  const liveChildrenOf = (parentId: string) =>
+    allChildrenOf(parentId).filter((child) => child.archivedAt == null)
   const seen = new Set<string>()
   const build = (summary: SessionSummary): SidebarViewSessionNode => {
     seen.add(summary.id)
-    const direct = childrenByParent.get(summary.id) ?? []
+    const direct = liveChildrenOf(summary.id)
     const subagents: SessionSummary[] = []
     const children: SidebarViewSessionNode[] = []
     const walkChildren = (parentId: string) => {
-      for (const child of childrenByParent.get(parentId) ?? []) {
+      for (const child of liveChildrenOf(parentId)) {
         if (seen.has(child.id)) continue
         if (child.origin === 'subagent') {
           subagents.push(child)
@@ -776,7 +795,7 @@ function matchesRevealStatusFilters(
   if (resolved.kind === 'task-step') {
     const originId = resolved.task.from?.sessionId
     const origin = originId
-      ? (buildRevealSessionNode(input.sessionsById, originId) ?? undefined)
+      ? (buildRevealSessionNode(input.sessionsById, originId, input.childrenOf) ?? undefined)
       : undefined
     return matchesSidebarStatusFilters(
       { kind: 'task', id: resolved.task.id, task: resolved.task, origin },
@@ -784,7 +803,11 @@ function matchesRevealStatusFilters(
       { away },
     )
   }
-  const rootNode = buildRevealSessionNode(input.sessionsById, resolved.rootSession.id)
+  const rootNode = buildRevealSessionNode(
+    input.sessionsById,
+    resolved.rootSession.id,
+    input.childrenOf,
+  )
   if (!rootNode) return false
   if ('adoptingTask' in resolved && resolved.adoptingTask) {
     return matchesSidebarStatusFilters(
@@ -800,6 +823,11 @@ function matchesRevealStatusFilters(
   )
 }
 
+/**
+ * Lightweight O(depth + projects + tasks) availability check used by UI controls (such as the
+ * sidebar "Locate current session" button) so streaming ticks on unrelated sessions never scan
+ * sibling rows or cause re-renders. With status filters on, pass `childrenOf` to keep it so.
+ */
 export function checkSessionRevealAvailability(
   input: SidebarRevealInput,
 ): SidebarRevealAvailability {

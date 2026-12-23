@@ -6,6 +6,7 @@ import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } fro
 import {
   Add01Icon,
   Alert02Icon,
+  ArrowDown01Icon,
   ArrowLeft01Icon,
   ArrowUpRight01Icon,
   Clock01Icon,
@@ -62,9 +63,11 @@ import { Spinner } from '@renderer/components/ui/spinner'
 import { toast } from '@renderer/components/ui/toast'
 import { openActiveRun } from '@renderer/features/routines/actions'
 import { DeleteRoutineDialog } from '@renderer/features/routines/delete-routine-dialog'
+import { FailedRunDetails } from '@renderer/features/routines/failed-run'
 import { Notice, SettingsStyles as RoutineSettingsStyles } from '@renderer/features/routines/kit'
 import {
   cloneSchedule,
+  isFailedWithoutSession,
   minutesLabel,
   pauseNotice,
   routineState,
@@ -75,12 +78,14 @@ import {
   runTime,
   runTone,
   runTrigger,
+  runWord,
   scheduleWords,
   stateText,
   type RunEntry,
 } from '@renderer/features/routines/model'
 import { RunMark } from '@renderer/features/routines/run-mark'
 import { ScheduleField } from '@renderer/features/routines/schedule-field'
+import { useOptionNames } from '@renderer/features/session/composer/option-names'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import {
   DangerButton,
@@ -111,7 +116,7 @@ import {
   useRoutinesStore,
 } from '@renderer/stores/routines'
 import { useSessionsStore } from '@renderer/stores/sessions'
-import { closeBotManage, openSession } from '@renderer/stores/view'
+import { openSession } from '@renderer/stores/view'
 import { Fact, PlainRow, Section } from './channel-entries'
 
 const SCOPE_LEVELS: readonly PermissionScope['level'][] = ['read', 'edit', 'commands']
@@ -244,6 +249,7 @@ function isFollowingBotAgent(bot: BotView, routine: RoutineView): boolean {
 
 /** Human-readable Bot agent + model + effort summary for inheritance display. */
 function useBotAgentSummary(bot: BotView, home: string | null): string {
+  const names = useOptionNames()
   const options = useAgentOptionsStore((s) => optionsOn(s, home)[bot.agentId])
   const modelName = useMemo(() => {
     if (!bot.model) return null
@@ -255,8 +261,9 @@ function useBotAgentSummary(bot: BotView, home: string | null): string {
     const levelOpt =
       (bot.model ? options?.levels[bot.model] : undefined) ??
       options?.config.find((o) => o.category === 'thought_level')
-    return levelOpt?.choices?.find((c) => c.value === bot.effort)?.name ?? bot.effort
-  }, [options, bot.model, bot.effort])
+    const name = levelOpt?.choices?.find((c) => c.value === bot.effort)?.name ?? bot.effort
+    return names.level({ value: bot.effort, name })
+  }, [options, bot.model, bot.effort, names])
   return [agentName(bot.agentId, home), modelName, effortName].filter(Boolean).join(' · ')
 }
 
@@ -445,6 +452,7 @@ export function BotRoutineRows({
       })}
       <div className="k-row kbg-add">
         <button type="button" className="kbg-add__row" onClick={onNew}>
+          <span className="kbg-add__fill" aria-hidden />
           <Icon icon={Add01Icon} size={15} />
           {t('manage.routineAssign', { name: bot.name })}
         </button>
@@ -923,7 +931,6 @@ function BotRoutineBody({
     if (!activeRun?.sessionId || openingRun) return
     setNonDraftError(null)
     setOpeningRun(true)
-    closeBotManage()
     openActiveRun(routine)
       .catch((failure: unknown) => warn(failure))
       .finally(() => setOpeningRun(false))
@@ -1241,7 +1248,13 @@ function BotRoutineBody({
           ) : (
             <>
               {entries.map((entry) => (
-                <BotRoutineRunRow key={entry.run.id} entry={entry} home={home} now={now} />
+                <BotRoutineRunRow
+                  key={entry.run.id}
+                  routine={routine}
+                  entry={entry}
+                  home={home}
+                  now={now}
+                />
               ))}
               {runsState?.older !== null && runsState?.older !== undefined && (
                 <div className="k-row kbr-runs-more">
@@ -1322,10 +1335,12 @@ function BotRoutineBody({
 }
 
 function BotRoutineRunRow({
+  routine,
   entry,
   home,
   now,
 }: {
+  routine: RoutineView
   entry: RunEntry
   home: string | null
   now: number
@@ -1335,6 +1350,8 @@ function BotRoutineRunRow({
   const { run, skipped } = entry
   const live = useSessionsStore((s) => (run.sessionId ? s.byId[run.sessionId] : undefined))
   const session = run.session ?? live ?? null
+  const [expanded, setExpanded] = useState(false)
+  const detailsId = useId()
   const when = runTime(run, now)
   const took = runDuration(run, now)
   const trigger = skipped > 1 ? tr('run.skippedTimes', { count: skipped }) : runTrigger(run)
@@ -1361,12 +1378,41 @@ function BotRoutineRunRow({
             useSessionsStore
               .getState()
               .upsert(projectPath === session.projectPath ? session : { ...session, projectPath })
-            closeBotManage()
             openSession(session.id, projectPath)
           }}
         >
           <ItemLine>{line}</ItemLine>
         </ItemRow>
+      </div>
+    )
+  }
+
+  if (isFailedWithoutSession(run, session)) {
+    return (
+      <div className="k-row">
+        <div className="ui-sg-row k-item kbg-row">
+          <button
+            type="button"
+            className="k-hit"
+            aria-label={`${summary} · ${line}`}
+            aria-expanded={expanded}
+            aria-controls={expanded ? detailsId : undefined}
+            onClick={() => setExpanded(!expanded)}
+          />
+          <span className="kbg-row__lead" aria-hidden>
+            {mark}
+          </span>
+          <span className="ui-sg-label">
+            <b>
+              <span className="kbg-row__name">{expanded ? runWord(run) : summary}</span>
+            </b>
+            <small>{line}</small>
+          </span>
+          <span className="k-run__chev" data-open={expanded || undefined} aria-hidden>
+            <Icon icon={ArrowDown01Icon} size={14} />
+          </span>
+        </div>
+        {expanded && <FailedRunDetails id={detailsId} routine={routine} run={run} now={now} />}
       </div>
     )
   }

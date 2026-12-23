@@ -13,6 +13,7 @@ import type {
   MarketAvatarPackSummary,
 } from '@shared/avatar-packs'
 import {
+  hasCommunityLocaleText,
   mergeCommunityLocales,
   workflowLocalesToMarket,
   type BundleRef,
@@ -48,7 +49,7 @@ import {
 import { HostError } from '../errors'
 import { t } from '../i18n'
 import { renameWithRetry, type LogFn } from '../storage'
-import { parseWorkflow, problemText } from '../workflow/format'
+import { parseWorkflow, problemText, workflowHash } from '../workflow/format'
 import type { CommunityOrigin } from '../workflow/library'
 import { WORKFLOW_FILE, publishLimitsFor, utf8 } from './publish-check'
 import { MarketCallError } from './publish-tools'
@@ -578,7 +579,7 @@ export class MarketCommunityService {
       const item = enriched[i]!
       if (
         item.kind === 'workflow' &&
-        (!item.locales || Object.keys(item.locales).length === 0) &&
+        !hasCommunityLocaleText(item.locales) &&
         item.version !== null &&
         VERSION.test(item.version)
       ) {
@@ -780,7 +781,7 @@ export class MarketCommunityService {
     let { listing } = found
     if (
       listing.kind === 'workflow' &&
-      (!listing.locales || Object.keys(listing.locales).length === 0) &&
+      !hasCommunityLocaleText(listing.locales) &&
       VERSION.test(listing.version)
     ) {
       const cached = this.workflowSummaries.get(listing.id)
@@ -962,6 +963,8 @@ export class MarketCommunityService {
     if (
       options?.approve &&
       entry.approval === 'pending' &&
+      // The library may have kept a file of the user's own instead of the one just shown.
+      entry.hash === workflowHash(text) &&
       this.deps.approveWorkflow &&
       entry.workflow &&
       entry.problems.length === 0

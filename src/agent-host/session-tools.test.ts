@@ -18,33 +18,47 @@ import type { ModelProvider } from '@shared/providers'
 import type { HostBridgeTarget } from '@shared/host-dispatch'
 import { DEFAULT_STARTED_LIMITS, type StartedSessionLimits } from '@shared/started-sessions'
 import type { AgentId, ConfigOption, SessionUsage, ThreadEntry } from '@shared/thread'
+import type { CachedAgentUsageSnapshot } from './agent-manager/deps'
 import type { Caller } from './artifacts/tools'
 import { historyPage, threadTurns, type RenderedTurn } from './carried-context'
 import { HostError, invalidParams } from './errors'
+import { agentLimitWindows } from './plugin-runtime/usage-api'
 import { mergeProviderToolOptions } from './providers/tool-options'
 import { SessionDispatcher } from './session-dispatcher'
+import { SessionTools as HostSessionTools, summarizeReportPendingWork } from './session-tools'
+import { canStop, startLimit } from './session-tools/status'
+import { crossHostReportText, reportText } from './session-tools/reports'
 import {
-  canStop,
-  crossHostReportText,
-  reportText,
   SESSION_TOOLS,
-  SessionTools,
   sessionRoleRestrictionNote,
   sessionToolsForRole,
-  sliceReply,
-  startLimit,
-  summarizeReportPendingWork,
-  type BotDispatchBridgeResult,
-  type SessionToolsDeps,
-  type ToolDelivery,
-  type ToolMode,
-  type ToolSession,
-  type ToolSessionOrigin,
-  type ToolStopResult,
-  type ToolSwitchAgentParams,
-  type ToolSwitchAgentResult,
-} from './session-tools'
+} from './session-tools/schema'
+import { sliceReply } from './session-tools/reply'
+import type {
+  BotDispatchBridgeResult,
+  SessionToolsDeps,
+  ToolDelivery,
+  ToolMode,
+  ToolSession,
+  ToolSessionOrigin,
+  ToolStopResult,
+  ToolSwitchAgentParams,
+  ToolSwitchAgentResult,
+} from './session-tools/types'
 import type { ModeRank, StartedScope } from './started-mode'
+import { cameThroughChannel, type SessionStart } from './turn-origin'
+
+/** Stub dispatchers give whole targets, which answer the lookup of one host as well. */
+class SessionTools extends HostSessionTools {
+  constructor(deps: SessionToolsDeps) {
+    const stub = deps.dispatcher as Partial<SessionDispatcher> | undefined
+    if (stub && !stub.localTarget) {
+      stub.localTarget = async () => (await stub.listTargets!())[0]!
+      stub.resolveTarget = stub.resolveHost as SessionDispatcher['resolveTarget']
+    }
+    super(deps)
+  }
+}
 
 const caller: Caller = { sessionId: 'starter', project: '/repo' }
 
@@ -4056,6 +4070,174 @@ describe("a Bot's reach into the user's sessions", () => {
     const out = await t.call(botCaller, 'list_sessions', { project: '*' })
     const ids = (out.structuredContent as { sessions: { id: string }[] }).sessions.map((s) => s.id)
     expect(ids.sort()).toEqual(['bot-main', 'mine', 'sub', 'user-a'])
+  })
+})
+
+describe('list_agents limits', () => {
+  const agentStatus = (id: string) =>
+    ({
+      id,
+      name: id,
+      harnessId: 'codex',
+      harnessName: 'Codex',
+      state: 'ready',
+      signIn: 'signed-in',
+    }) as unknown as AgentStatus
+  const snapshot = {
+    agentId: 'codex',
+    account: { kind: 'account', email: 'owner@example.com', label: 'ChatGPT Plus', tier: 'plus' },
+    accountIdentity: 'owner@example.com',
+    limits: [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 35,
+        resetsAt: 3_600_000,
+        state: 'ok',
+        observedAt: 60_000,
+      },
+      {
+        window: 'seven_day',
+        label: 'Weekly',
+        usedPercent: null,
+        resetsAt: null,
+        state: 'reached',
+        observedAt: 60_000,
+      },
+    ],
+    limitsReadAt: 60_000,
+  } as unknown as CachedAgentUsageSnapshot
+  const shared = [
+    {
+      window: '5-hour',
+      remaining_percent: 65,
+      resets_at: '1970-01-01T01:00:00.000Z',
+      read_at: '1970-01-01T00:01:00.000Z',
+    },
+    {
+      window: 'Weekly',
+      remaining_percent: 0,
+      resets_at: null,
+      read_at: '1970-01-01T00:01:00.000Z',
+    },
+  ]
+  const windows = agentLimitWindows([snapshot])
+  const remoteHost: HostBridgeTarget = {
+    hostId: 'box',
+    name: 'Box',
+    platform: 'linux',
+    online: true,
+    self: false,
+    projects: [],
+    agents: [],
+    load: { cpuPct: 1, memPct: 1, workingSessions: 0 },
+  }
+
+  function limitTools(options: { channel?: boolean; oldRemote?: boolean } = {}) {
+    const planLimits = vi.fn(() => windows)
+    const listRemoteAgents = vi.fn(async (_host: string, _agent?: AgentId, limits?: boolean) => ({
+      agents: [
+        {
+          id: 'codex',
+          name: 'Codex',
+          harnessId: 'codex',
+          harnessName: 'Codex',
+          status: 'ready',
+          offersFullAccess: true,
+          models: null,
+          efforts: null,
+        },
+      ],
+      roles: [],
+      ...(limits && !options.oldRemote ? { limits: windows } : {}),
+    }))
+    const t = new SessionTools({
+      info: () => session('starter', null),
+      starterRank: () => 4,
+      inheritanceScope: () => 'same-scope',
+      offersFullAccess: () => true,
+      startMode: () => undefined,
+      agents: () => [agentStatus('codex'), agentStatus('codex~work')],
+      agentOptions: () => null,
+      readOptions: async () => {},
+      roles: async () => [],
+      planLimits,
+      cameThroughChannel: () => options.channel === true,
+      dispatcher: { resolveHost: async () => remoteHost, listRemoteAgents },
+    } as unknown as SessionToolsDeps)
+    return { t, planLimits, listRemoteAgents }
+  }
+
+  type Listed = { agents: { id: string; limits?: unknown }[]; limits_note?: string }
+  const validate = new AjvJsonSchemaValidator().getValidator(
+    SESSION_TOOLS.find((tool) => tool.name === 'list_agents')!.outputSchema as Record<
+      string,
+      unknown
+    >,
+  )
+  async function listed(t: SessionTools, input: object, from: Caller = caller) {
+    const out = await t.call(from, 'list_agents', input)
+    expect(out.isError).toBeUndefined()
+    expect(validate(out.structuredContent).errorMessage).toBeUndefined()
+    return { content: out.structuredContent as unknown as Listed, raw: JSON.stringify(out) }
+  }
+
+  it('adds the cached windows only when asked, without the account or its plan', async () => {
+    const { t, planLimits } = limitTools()
+    for (const input of [{}, { limits: false }]) {
+      const { raw } = await listed(t, input)
+      expect(raw).not.toContain('limits')
+    }
+    expect(planLimits).not.toHaveBeenCalled()
+
+    const { content, raw } = await listed(t, { limits: true })
+    expect(content.agents.map((item) => item.limits)).toEqual([shared, undefined])
+    expect(raw).toContain('5-hour 65% left')
+    expect(raw).not.toMatch(/owner@example|plus/i)
+
+    const odd = await t.call(caller, 'list_agents', { limits: 'yes' })
+    expect(odd.isError).toBe(true)
+  })
+
+  it('keeps them from a session that came through a channel and from clients outside', async () => {
+    const external = { ...caller, external: { starterId: 'external:mcp', label: 'CLI' } } as Caller
+    for (const [channel, from] of [
+      [true, caller],
+      [false, external],
+    ] as const) {
+      const { t, planLimits, listRemoteAgents } = limitTools({ channel })
+      for (const input of [{ limits: true }, { limits: true, host: 'box' }]) {
+        const { content } = await listed(t, input, from)
+        expect(content.agents.every((item) => !('limits' in item))).toBe(true)
+        expect(content.limits_note).toBe('Plan limits are not available to this session.')
+      }
+      expect(planLimits).not.toHaveBeenCalled()
+      expect(listRemoteAgents.mock.calls[0]?.[2]).not.toBe(true)
+    }
+  })
+
+  it('reads them from a paired computer, and says when its Kettu is too old', async () => {
+    const current = await listed(limitTools().t, { limits: true, host: 'box' })
+    expect(current.content.agents[0]?.limits).toEqual(shared)
+    expect(current.content.limits_note).toBeUndefined()
+
+    const old = await listed(limitTools({ oldRemote: true }).t, { limits: true, host: 'box' })
+    expect(old.content.agents[0]).not.toHaveProperty('limits')
+    expect(old.content.limits_note).toContain('older Kettu')
+  })
+
+  it('follows the sessions a session was started from back to a channel', () => {
+    const starts: Record<string, SessionStart> = {
+      owner: { channel: false, from: [] },
+      child: { channel: false, from: ['owner'] },
+      group: { channel: true, from: [] },
+      work: { channel: false, from: ['group'] },
+      nested: { channel: false, from: ['owner', 'work'] },
+      orphan: { channel: false, from: ['external:mcp'] },
+      loop: { channel: false, from: ['loop', 'owner'] },
+    }
+    const came = (id: string) => cameThroughChannel(id, (at) => starts[at] ?? null)
+    expect(Object.keys(starts).filter(came)).toEqual(['group', 'work', 'nested', 'orphan'])
   })
 })
 
@@ -11136,6 +11318,7 @@ describe('switch_session_agent (#7573)', () => {
     botIdOfSession?: (sessionId: string) => string | null
     isOwnerDirectBot?: (sessionId: string) => boolean
     botFolderWork?: (sessionId: string) => boolean
+    botFolderWorkLevel?: SessionToolsDeps['botFolderWorkLevel']
     botUserSessionLevel?: SessionToolsDeps['botUserSessionLevel']
     rearmBotWork?: SessionToolsDeps['rearmBotWork']
     botReportsWorkTo?: SessionToolsDeps['botReportsWorkTo']
@@ -11423,6 +11606,7 @@ describe('switch_session_agent (#7573)', () => {
       botIdOfSession: overrides?.botIdOfSession,
       isOwnerDirectBot: overrides?.isOwnerDirectBot,
       botFolderWork: overrides?.botFolderWork,
+      botFolderWorkLevel: overrides?.botFolderWorkLevel,
       botUserSessionLevel: overrides?.botUserSessionLevel,
       botSender: (botId) => ({ name: `Bot ${botId}` }),
       rearmBotWork: overrides?.rearmBotWork,
@@ -11729,6 +11913,67 @@ describe('switch_session_agent (#7573)', () => {
     expect(crossFull.isError).toBe(true)
     expect(crossFull.structuredContent).toMatchObject({ code: 'not_allowed' })
     expect(crossScope.switchAgent).not.toHaveBeenCalled()
+  })
+
+  it("keeps the level of work in the Bot's own folder without widening other work (#8513)", async () => {
+    const work = (id: string, projectPath: string): ToolSession => ({
+      ...session(id, null),
+      agentId: 'claude-code',
+      origin: 'bot_work',
+      botId: 'bot-1',
+      projectPath,
+      status: 'ready',
+    })
+    const fullAccess = { id: 'bypassPermissions', name: 'Full access' }
+    const folderLevels: Record<string, 'commands' | 'full'> = {
+      'folder-full': 'full',
+      'folder-commands': 'commands',
+    }
+    const h = makeSwitchHarness({
+      sessions: [
+        { ...session('bot-main', null), origin: 'bot_main', botId: 'bot-1', projectPath: '/bot' },
+        work('folder-full', '/bot'),
+        work('folder-commands', '/bot'),
+        work('project-ro', '/granted-ro'),
+        work('project-ungranted', '/revoked'),
+      ],
+      starterRanks: {
+        'bot-main': 4,
+        'folder-full': 4,
+        'folder-commands': 3,
+        'project-ro': 4,
+        'project-ungranted': 4,
+      },
+      modes: { 'folder-full': fullAccess, 'project-ro': fullAccess },
+      botIdOfSession: () => 'bot-1',
+      isOwnerDirectBot: (id) => id === 'bot-main',
+      botFolderWorkLevel: (id, botId) => (botId === 'bot-1' ? (folderLevels[id] ?? null) : null),
+      botUserSessionLevel: (_callerId, target) =>
+        target.projectPath === '/granted-ro' ? 'read' : null,
+    })
+    const caller: Caller = { sessionId: 'bot-main', project: '/bot' }
+    const switched = async (id: string): Promise<unknown> => {
+      h.switchAgent.mockClear()
+      const res = await h.tools.call(caller, 'switch_session_agent', { id, agent: 'codex' })
+      expect(res.isError).toBeUndefined()
+      return h.switchAgent.mock.calls[0]?.[1]
+    }
+
+    expect(await switched('folder-full')).toMatchObject({ mode: 'agent-full-access', maxRank: 4 })
+    expect(await switched('folder-commands')).toMatchObject({ mode: 'agent', maxRank: 3 })
+    expect(await switched('project-ro')).toMatchObject({ mode: 'read-only', maxRank: 1 })
+    expect(await switched('project-ungranted')).toMatchObject({ mode: 'agent', maxRank: 3 })
+
+    h.switchAgent.mockClear()
+    for (const id of ['folder-commands', 'project-ro']) {
+      const res = await h.tools.call(caller, 'switch_session_agent', {
+        id,
+        agent: 'codex',
+        mode: 'full-access',
+      })
+      expect(res.structuredContent).toMatchObject({ code: 'not_allowed' })
+    }
+    expect(h.switchAgent).not.toHaveBeenCalled()
   })
 
   it('enforces Bot project grants (rejects read-only user switch, rejects escalation beyond grant, rearms bot_work on follow-up text, and suppresses duplicate reports)', async () => {

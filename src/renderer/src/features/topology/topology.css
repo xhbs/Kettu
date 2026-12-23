@@ -20,6 +20,27 @@
   transition: transform 0.35s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
+/* A full view lower than its graph scrolls, and one zoomed in does both ways. It scales from the
+   edges it scrolls from, since nothing scrolls to what is beyond them, and at once, since the
+   scroll position moves with it. */
+.topo-stage[data-scroll] {
+  overflow-y: auto;
+}
+
+.topo-stage[data-zoomed] {
+  overflow-x: auto;
+}
+
+.topo-stage[data-scroll] .topo-world {
+  min-height: var(--topo-least);
+  transform-origin: 50% 0;
+  transition: none;
+}
+
+.topo-stage[data-zoomed] .topo-world {
+  transform-origin: 0 0;
+}
+
 .topo-cloud {
   position: absolute;
   border-radius: 14px;
@@ -35,14 +56,16 @@
 
 .topo-cloud__label {
   position: absolute;
-  left: 12px;
-  top: 8px;
+  left: 14px;
+  top: 50%;
   display: flex;
   align-items: center;
   gap: 5px;
   font-size: 11px;
   font-weight: 600;
   color: var(--text-secondary);
+  white-space: nowrap;
+  transform: translateY(-50%);
 }
 
 .topo-cloud__empty {
@@ -51,7 +74,17 @@
   display: grid;
   place-items: center;
   font-size: 12px;
-  color: var(--text-tertiary);
+  text-align: center;
+  color: var(--text-secondary);
+}
+
+/* Too narrow for one row: the name and the chip stand above what is in the band. */
+.topo-cloud[data-stacked] .topo-cloud__label {
+  top: 26px;
+}
+
+.topo-cloud[data-stacked] .topo-cloud__empty {
+  inset: 30px 10px 0;
 }
 
 .topo-zone {
@@ -64,8 +97,21 @@
   font-size: 10.5px;
   font-weight: 600;
   color: var(--text-tertiary);
+  white-space: pre;
   pointer-events: none;
   animation: topo-fade 0.6s ease both;
+}
+
+/* Only the name gives way, so that what follows it in some languages stays. */
+.topo-zone:has(> .topo-zone__name) {
+  display: flex;
+}
+
+.topo-zone__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: auto;
 }
 
 .topo-svg {
@@ -107,13 +153,6 @@
   stroke-dasharray: 1.5 4.5;
   opacity: 0.75;
   animation: topo-dashflow 1.2s linear infinite;
-}
-
-.topo-line[data-state='login'] {
-  stroke: var(--topo-main);
-  stroke-width: 1.2;
-  stroke-dasharray: 2 5;
-  opacity: 0.7;
 }
 
 .topo-line[data-state='failed'] {
@@ -171,7 +210,7 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  max-width: 260px;
+  max-width: min(260px, calc(50% - 56px));
   padding: 9px 12px 9px 10px;
   border-radius: 12px;
   background: var(--bg-surface);
@@ -183,7 +222,7 @@
   transition:
     opacity 0.25s ease,
     box-shadow 0.2s ease;
-  animation: topo-in 0.55s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation: topo-in 0.55s cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
   animation-delay: var(--d, 0ms);
 }
 
@@ -251,16 +290,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-.topo-node__meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px 10px;
-  margin-top: 5px;
-  font-size: 11px;
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
 .topo-badge {
   padding: 0 6px;
   border-radius: 999px;
@@ -288,10 +317,25 @@
   box-shadow: 0 0 0 2px var(--bg-surface);
 }
 
+/* Its content fades, not the box: a line that passes behind must not show through the words. */
 .topo-node[data-state='offline'] {
-  opacity: 0.62;
-  background: transparent;
+  background: var(--topo-canvas);
   box-shadow: 0 0 0 1px var(--topo-ring);
+}
+
+.topo-node[data-state='offline'] > * {
+  opacity: 0.62;
+}
+
+/* One of the account's computers that is not connected here yet: there, but not a part of it. */
+.topo-node[data-account]:not([data-state='offline'], [data-selected]) {
+  background: color-mix(in srgb, var(--bg-surface) 60%, var(--topo-canvas));
+  box-shadow: none;
+  outline: 1px dashed var(--topo-ring);
+}
+
+.topo-node[data-account='remote_off'] .topo-status {
+  background: var(--warning);
 }
 
 .topo-node[data-state='offline'] .topo-status {
@@ -318,6 +362,7 @@
 /* This computer, at the center: a slow radar ring while it listens. */
 .topo-node[data-kind='host'] {
   gap: 12px;
+  max-width: 260px;
   padding: 14px 16px 14px 14px;
   border-radius: 16px;
   box-shadow:
@@ -353,7 +398,7 @@
   font-size: 14.5px;
 }
 
-/* Relays */
+/* The relay pools in use */
 .topo-node[data-kind='relay'] {
   gap: 9px;
   padding: 8px 12px 8px 9px;
@@ -368,18 +413,7 @@
   color: var(--c);
 }
 
-.topo-node[data-kind='relay'] .topo-node__name {
-  font-size: 12.5px;
-}
-
-.topo-node[data-kind='relay'] .topo-badge {
-  background: color-mix(in srgb, var(--c) 12%, transparent);
-  color: var(--c);
-  font-weight: 600;
-}
-
-.topo-node[data-kind='relay'][data-idle] .topo-node__icon,
-.topo-node[data-kind='relay'][data-idle] .topo-badge {
+.topo-node[data-kind='relay'][data-idle] .topo-node__icon {
   background: var(--bg-subtle);
   color: var(--text-secondary);
 }
@@ -392,18 +426,28 @@
   background: var(--c);
 }
 
-.topo-node[data-kind='relay'][data-idle] .topo-rdot {
-  background: transparent;
-  box-shadow: inset 0 0 0 1.5px var(--c);
-}
-
 .topo-node[data-kind='relay'][data-state='down'] .topo-rdot {
   background: var(--topo-fail);
 }
 
+/* The band shares out its width by these nodes, so their lines never wrap. */
+.topo-node[data-kind='relay'] .topo-node__name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.topo-node[data-kind='relay'] .topo-node__sub {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* The card's smaller nodes; a name that does not fit wraps, it is never cut. */
 .topo-stage[data-layout='compact'] .topo-node {
-  max-width: 168px;
+  max-width: min(168px, calc(50% - 30px));
   gap: 8px;
   padding: 6px 10px 6px 6px;
   border-radius: 10px;
@@ -445,7 +489,6 @@
 }
 
 .topo-stage[data-layout='compact'] .topo-node[data-kind='relay'] {
-  max-width: 150px;
   gap: 6px;
   padding: 4px 10px 4px 8px;
   border-radius: 99px;
@@ -486,10 +529,19 @@
 .topo-empty {
   position: absolute;
   max-width: 240px;
-  margin: 0;
   font-size: 12px;
   line-height: 1.5;
   color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.topo-empty > p {
+  margin: 0;
+}
+
+.topo-empty > .topo-more {
+  position: static;
+  margin-top: 8px;
 }
 
 .topo-more {
@@ -503,12 +555,27 @@
   font: inherit;
   font-size: 11px;
   cursor: pointer;
-  animation: topo-in 0.5s ease both;
+  animation: topo-in 0.5s ease backwards;
   animation-delay: 600ms;
 }
 
 .topo-more:hover {
   color: var(--text-primary);
+}
+
+.topo-more:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--focus);
+}
+
+/* The relays no node names, in one chip at the band's end. */
+.topo-more--relays {
+  z-index: 1;
+  overflow: hidden;
+  height: 23px;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Edge labels */
@@ -537,7 +604,8 @@
     opacity 0.25s ease,
     left 0.5s ease,
     top 0.5s ease;
-  animation: topo-fade 0.5s ease both;
+  /* Filled backwards only, like the nodes, for the ones out of focus to dim. */
+  animation: topo-fade 0.5s ease backwards;
   animation-delay: 700ms;
 }
 
@@ -597,7 +665,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 14px;
-  font-size: 11.5px;
+  font-size: calc(11.5px * var(--ui-scale));
   color: var(--text-secondary);
 }
 
@@ -631,13 +699,16 @@
 }
 
 /* The settings card */
+/* Its canvas and foot have backgrounds of their own, cut to the settings card's corners. */
 .topo-card {
   overflow: hidden;
+  border-radius: inherit;
   padding: 0;
 }
 
 .topo-card .topo-stage {
-  height: var(--topo-card-height, 300px);
+  height: calc(var(--topo-card-height, 300px) + var(--topo-band-extra, 0px));
+  min-height: var(--topo-least, 0px);
 }
 
 .topo-card__foot {
@@ -652,7 +723,7 @@
 .topo-card__foot .topo-legend {
   flex: 1;
   gap: 4px 11px;
-  font-size: 11px;
+  font-size: calc(11px * var(--ui-scale));
 }
 
 .topo-card__foot .topo-legend svg {
@@ -664,7 +735,7 @@
   align-items: center;
   gap: 5px;
   color: var(--success);
-  font-size: 11.5px;
+  font-size: calc(11.5px * var(--ui-scale));
   font-weight: 500;
   white-space: nowrap;
 }
@@ -693,6 +764,7 @@
   content: '';
 }
 
+/* Filled backwards only: held at its end, it would keep what is out of focus or offline from dimming. */
 @keyframes topo-in {
   from {
     opacity: 0;
@@ -788,8 +860,13 @@
 }
 
 /* The full view */
+/* It fills the window but for 24 px, and at the top but for the title row, where the window's own
+   buttons are drawn over everything. */
 .topo-sheet {
+  --topo-top: max(24px, calc(var(--title-row) + 8px));
   display: block;
+  top: calc(50% + (var(--topo-top) - 24px) / 2);
+  height: calc(100dvh - var(--topo-top) - 24px);
   border-radius: 14px;
   background: var(--bg-surface);
 }
@@ -797,8 +874,12 @@
 .topo-sheet__grid {
   display: grid;
   height: 100%;
-  grid-template-columns: minmax(0, 1fr) 340px;
-  grid-template-rows: 60px minmax(0, 1fr) 48px;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: calc(60px * var(--ui-scale)) minmax(0, 1fr) calc(48px * var(--ui-scale));
+}
+
+.topo-sheet__grid[data-side] {
+  grid-template-columns: minmax(0, 1fr) calc(340px * var(--ui-scale));
 }
 
 .topo-head {
@@ -814,7 +895,7 @@
 .topo-head__title {
   flex: none;
   margin: 0;
-  font-size: 16px;
+  font-size: calc(16px * var(--ui-scale));
   font-weight: 650;
   color: var(--text-primary);
 }
@@ -822,10 +903,17 @@
 .topo-head__sub {
   display: flex;
   min-width: 0;
+  /* One line: what has no room wraps to a second one, which is cut away. The padding keeps the
+     live dot's halo. */
+  height: calc(1lh + 20px);
+  margin: -10px;
+  padding: 10px;
   flex-wrap: wrap;
+  align-content: flex-start;
   align-items: center;
-  gap: 2px 6px;
-  font-size: 12.5px;
+  gap: 20px 6px;
+  overflow: clip;
+  font-size: calc(12.5px * var(--ui-scale));
   color: var(--text-secondary);
 }
 
@@ -833,12 +921,30 @@
   flex: 1;
 }
 
-.topo-check {
-  display: inline-flex;
+/* The computer at the center can have a long name, which leaves the controls their room. */
+.topo-head__sub > span {
+  max-width: calc(220px * var(--ui-scale));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.topo-head .ui-segc__label {
+  max-width: calc(120px * var(--ui-scale));
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.topo-head > :is(.ui-segc, .ui-buttonc) {
   flex: none;
+}
+
+.topo-check {
+  display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 12.5px;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: calc(12.5px * var(--ui-scale));
   color: var(--text-primary);
   cursor: pointer;
 }
@@ -879,6 +985,18 @@
   overflow: auto;
   border-left: 1px solid var(--border-subtle);
   background: var(--bg-surface);
+  animation: topo-side 0.28s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+@keyframes topo-side {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 .topo-foot {
@@ -901,12 +1019,12 @@
 
 .topo-zoom button {
   width: 28px;
-  height: 26px;
+  height: calc(26px * var(--ui-scale));
   border: 0;
   background: none;
   color: var(--icon-default);
   font: inherit;
-  font-size: 15px;
+  font-size: calc(15px * var(--ui-scale));
   cursor: pointer;
 }
 
@@ -917,15 +1035,56 @@
 
 .topo-zoom .topo-zoom__v {
   width: auto;
-  min-width: 42px;
+  min-width: calc(42px * var(--ui-scale));
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: calc(11.5px * var(--ui-scale));
   font-variant-numeric: tabular-nums;
+}
+
+.topo-row--pick {
+  width: calc(100% + 16px);
+  margin: -4px -8px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.topo-row--pick:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--focus);
+}
+
+.topo-row--pick .topo-row__end {
+  flex: none;
+}
+
+/* What it is, and below it which way or how fast. */
+.topo-row__text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.topo-row__text > small {
+  display: block;
+  font-size: calc(11.5px * var(--ui-scale));
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.topo-row__open {
+  flex: none;
+  margin: 0 -4px 0 -6px;
+  color: var(--text-tertiary);
 }
 
 .topo-toast {
   position: absolute;
-  top: 146px;
+  top: 106px;
   left: 50%;
   z-index: 4;
   display: flex;
@@ -937,7 +1096,7 @@
   background: var(--bg-raised);
   box-shadow: var(--elevation-popover);
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--ui-scale));
   line-height: 1.5;
   transform: translateX(-50%);
   animation: topo-toast 0.35s cubic-bezier(0.2, 0.8, 0.2, 1) both;
@@ -957,7 +1116,7 @@
 
 .topo-toast small {
   display: block;
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-scale));
 }
 
 @keyframes topo-toast {
@@ -971,12 +1130,62 @@
   }
 }
 
+/* Too narrow for the inspector beside the graph: it goes below. */
+@media (width < 860px) {
+  .topo-sheet__grid,
+  .topo-sheet__grid[data-side] {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+
+  .topo-sheet__grid[data-side] {
+    grid-template-rows: auto minmax(0, 3fr) minmax(0, 2fr) auto;
+  }
+
+  .topo-head {
+    flex-wrap: wrap;
+    gap: 8px 14px;
+    padding-block: 10px;
+  }
+
+  .topo-head__sub {
+    display: none;
+  }
+
+  /* The title and Close, then the controls on a line of their own. */
+  .topo-head__title,
+  .topo-head__spacer,
+  .topo-head .topo-iconbtn {
+    order: -1;
+  }
+
+  .topo-head__spacer {
+    flex-basis: calc(100% - 240px);
+  }
+
+  .topo-side {
+    grid-row: auto;
+    grid-column: 1;
+    border-top: 1px solid var(--border-subtle);
+    border-left: 0;
+  }
+
+  .topo-foot {
+    padding-block: 6px;
+  }
+
+  .topo-foot .topo-legend {
+    display: none;
+  }
+}
+
 /* Inspector */
 .topo-insp {
   display: flex;
   flex-direction: column;
   gap: 18px;
   padding: 18px 18px 24px;
+  overflow-wrap: anywhere;
   animation: topo-fade 0.25s ease both;
 }
 
@@ -1008,7 +1217,7 @@
 }
 
 .topo-insp__title {
-  font-size: 15px;
+  font-size: calc(15px * var(--ui-scale));
   font-weight: 650;
   line-height: 1.3;
   color: var(--text-primary);
@@ -1016,7 +1225,7 @@
 }
 
 .topo-insp__sub {
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-scale));
   color: var(--text-secondary);
 }
 
@@ -1025,6 +1234,9 @@
 }
 
 .topo-sec {
+  position: relative;
+  isolation: isolate;
+  --glide-fill-bg: var(--bg-hover);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1036,12 +1248,92 @@
   justify-content: space-between;
   gap: 8px;
   margin: 0;
-  font-size: 11.5px;
+  font-size: calc(11.5px * var(--ui-scale));
   font-weight: 600;
   color: var(--text-secondary);
 }
 
+.topo-back {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 3px;
+  margin: -4px 0 -6px -6px;
+  padding: 3px 8px 3px 4px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: calc(12px * var(--ui-scale));
+  cursor: pointer;
+}
+
+.topo-back:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.topo-all {
+  height: calc(30px * var(--ui-scale));
+  border: 0;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: calc(12px * var(--ui-scale));
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.topo-all:hover {
+  background: var(--bg-hover);
+}
+
+.topo-find {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: calc(30px * var(--ui-scale));
+  padding: 0 10px;
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px var(--topo-ring);
+  color: var(--icon-default);
+}
+
+.topo-find > input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: calc(12.5px * var(--ui-scale));
+}
+
+.topo-find > input::placeholder {
+  color: var(--text-tertiary);
+}
+
+.topo-back:focus-visible,
+.topo-all:focus-visible,
+.topo-find:focus-within {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--focus);
+}
+
+.topo-sec > h3 > .topo-link {
+  flex: none;
+}
+
 .topo-sec__aside {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-weight: 500;
   color: var(--text-tertiary);
 }
@@ -1117,7 +1409,7 @@
 
 .topo-chain b {
   display: block;
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--ui-scale));
   font-weight: 600;
   line-height: 1.35;
   color: var(--text-primary);
@@ -1125,7 +1417,7 @@
 
 .topo-chain small {
   display: block;
-  font-size: 11.5px;
+  font-size: calc(11.5px * var(--ui-scale));
   line-height: 1.45;
   color: var(--text-secondary);
 }
@@ -1147,26 +1439,26 @@
 }
 
 .topo-kv dt {
-  font-size: 11px;
+  font-size: calc(11px * var(--ui-scale));
   color: var(--text-secondary);
 }
 
 .topo-kv dd {
   margin: 2px 0 0;
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-scale));
   font-weight: 600;
   color: var(--text-primary);
   font-variant-numeric: tabular-nums;
 }
 
 .topo-kv dd small {
-  font-size: 11px;
+  font-size: calc(11px * var(--ui-scale));
   font-weight: 500;
   color: var(--text-secondary);
 }
 
 .topo-kv .topo-kv__small {
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-scale));
   font-weight: 500;
 }
 
@@ -1174,7 +1466,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--ui-scale));
   line-height: 1.45;
   color: var(--text-primary);
 }
@@ -1195,7 +1487,7 @@
   margin-left: auto;
   padding-left: 8px;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-scale));
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
@@ -1206,7 +1498,7 @@
 
 .topo-note {
   margin: 0;
-  font-size: 11.5px;
+  font-size: calc(11.5px * var(--ui-scale));
   line-height: 1.55;
   color: var(--text-secondary);
 }
@@ -1216,7 +1508,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 5px;
-  font-size: 11.5px;
+  font-size: calc(11.5px * var(--ui-scale));
   color: var(--text-tertiary);
 }
 
@@ -1231,8 +1523,8 @@
   border-radius: 999px;
   background: var(--bg-subtle);
   color: var(--text-primary);
-  font-size: 11.5px;
-  line-height: 18px;
+  font-size: calc(11.5px * var(--ui-scale));
+  line-height: calc(18px * var(--ui-scale));
 }
 
 .topo-chip[data-on] {
@@ -1258,46 +1550,13 @@
   gap: 8px;
 }
 
-.topo-bar {
-  display: flex;
-  gap: 2px;
-  height: 8px;
-  overflow: hidden;
-  border-radius: 99px;
-}
-
-.topo-bar span {
-  border-radius: 2px;
-  background: var(--c);
-}
-
-.topo-stats {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.topo-stat {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 2px 6px;
-}
-
-.topo-stat b {
-  font-size: 22px;
-  font-weight: 650;
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
-}
-
-.topo-stat span {
-  font-size: 12px;
-  color: var(--text-secondary);
+.topo-actions__note {
+  flex-basis: 100%;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .topo-toast,
+  .topo-side,
   .topo-insp {
     animation: none !important;
   }

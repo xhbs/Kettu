@@ -11,6 +11,7 @@ import type { Platform } from '@shared/platform'
 import type { MarketKeyState } from '@shared/marketplace'
 import { PortRequestError, type PortErrorCode } from '@shared/port-rpc'
 import type { DeviceActivity } from '@shared/remote/activity'
+import { MAX_MESSAGE } from '@shared/remote/channel'
 import {
   DEVICE_ID,
   isDesktopPairingDevice,
@@ -58,10 +59,7 @@ import {
 } from '@shared/config-sync'
 import { parseBotTakeoverFallback, parseTakeoverBotId } from './sync/ipc'
 import {
-  parseArchivedBotWorkRetentionDays,
   parseCleanableCategories,
-  type ArchivedBotWorkPruneOptions,
-  type ArchivedBotWorkPruneResult,
   type CleanableStorageCategoryId,
   type StorageCleanResult,
   type StorageScanResult,
@@ -92,7 +90,7 @@ import {
   type ThemeMarketplaceInstallResult,
 } from '@shared/themes'
 import { isRetiredHarness } from '@shared/agents'
-import { isHarnessId } from '@shared/thread'
+import { isHarnessId, type HarnessId } from '@shared/thread'
 import type {
   SshAuditQuery,
   SshBatchImportOptions,
@@ -104,6 +102,7 @@ import type {
   SshVaultSnapshot,
 } from '@shared/ssh-vault'
 import {
+  skipTarget,
   isReleaseHighlightLang,
   isReleaseHighlightTheme,
   isUpdateConfirmationAction,
@@ -123,6 +122,7 @@ import type { AgentFolders } from './agent-folders'
 import type { Avatars } from './avatars'
 import { isExecutableFile, type ExecutableFileOptions } from './executable'
 import { t } from './i18n'
+import type { AgentStatus } from '@shared/agent-host'
 import { createLogger } from './log'
 import { MarketKeysError } from './market-keys'
 import { SshSecretsError } from './ssh-secrets'
@@ -165,6 +165,9 @@ const log = createLogger('host-admin')
 const PATH_CHARS = 32_767
 const FILE_NAME_CHARS = 255
 const AVATAR_URL_CHARS = 8_192
+
+/** The largest PDF whose base64, with room for the answer around it, fits one channel message. */
+export const PRINT_PDF_MAX_BYTES = Math.floor((MAX_MESSAGE - 64 * 1024) / 4) * 3
 
 /** A call refused with the code its caller is answered, such as `invalid_params`. */
 export class AdminError extends Error {
@@ -210,6 +213,15 @@ export async function runnableProgram(
     throw invalid(t('hostAdmin.desktopAppProgram', { path: file }))
   }
   return file
+}
+
+/** The program the agent host found on PATH for a harness whose picked one is gone, if any. */
+export function foundProgram(
+  statuses: readonly Pick<AgentStatus, 'harnessId' | 'reason'>[],
+  harnessId: HarnessId,
+): string | null {
+  const reason = statuses.find((status) => status.harnessId === harnessId)?.reason
+  return (reason?.kind === 'cannot-run' && reason.missing?.found) || null
 }
 
 /** An absolute path on the host as a device typed it, normalized. */
@@ -350,6 +362,8 @@ export interface AdminUpdates {
   ): UpdateStatus
   revokeRemoteDevice?(deviceId: string): void
   dismiss(): void
+  /** Skips a version on this computer, or with null stops skipping. */
+  skip?(version: string | null): UpdateStatus
   releaseNotes?(version: unknown, options?: ReleaseNotesRequestOptions): Promise<ReleaseNotes>
   releaseNotesRange?(
     version: unknown,
@@ -378,7 +392,6 @@ export interface AdminDiagnostics {
 export interface AdminStorage {
   scan(): Promise<StorageScanResult>
   clean(categories: readonly CleanableStorageCategoryId[]): Promise<StorageCleanResult>
-  pruneArchivedBotWork?(options?: ArchivedBotWorkPruneOptions): Promise<ArchivedBotWorkPruneResult>
 }
 
 export interface HostAdminDeps {
@@ -986,6 +999,8 @@ export class HostAdmin {
         }
         return (await remote.removeDevice(targetId)) ? null : 'not_removed'
       }
+      case 'remote.disconnectDevice':
+        throw new AdminError('forbidden', t('hostAdmin.disconnectHostOnly'))
       case 'remote.activity':
         return remote.activity(deviceIdArg(fields(params).id))
       case 'remote.reset':
@@ -1239,6 +1254,16 @@ export class HostAdmin {
       case 'updates.dismiss':
         this.updates().dismiss()
         return null
+      case 'updates.skip': {
+        const { version } = fields(params)
+        const updates = this.requireUpdatePermission(deviceId)
+        const target = version === null ? null : skipTarget(version, updates.getStatus().current)
+        if (version !== null && !target) {
+          throw invalid('"version" must be null or a release version newer than the running one')
+        }
+        if (!updates.skip) throw new AdminError('unavailable', t('hostAdmin.noUpdates'))
+        return updates.skip(target)
+      }
       case 'updates.releaseNotes': {
         const record = fields(params)
         const version = normalizeReleaseVersion(record.version)
@@ -1571,7 +1596,15 @@ export class HostAdmin {
       case 'artifacts.printPdf': {
         if (!this.deps.printPdf) throw new AdminError('unavailable', t('hostAdmin.noPrint'))
         const { id, version } = fields(params)
-        return (await this.deps.printPdf(id, version)).toString('base64')
+        const pdf = await this.deps.printPdf(id, version)
+        if (pdf.byteLength > PRINT_PDF_MAX_BYTES) {
+          throw new PortRequestError({
+            code: 'unsupported',
+            message: t('hostAdmin.pdfTooLarge'),
+            log: `PDF of ${pdf.byteLength} bytes exceeds the ${PRINT_PDF_MAX_BYTES} byte limit`,
+          })
+        }
+        return pdf.toString('base64')
       }
       case 'host.report': {
         if (!this.deps.report) throw new AdminError('unavailable', t('hostAdmin.noReports'))
@@ -1890,23 +1923,6 @@ export class HostAdmin {
           throw invalid('categories must be a non-empty list of cleanable storage categories')
         }
         return this.deps.storage.clean(categories)
-      }
-      case 'storage.pruneArchivedBotWork': {
-        if (!this.deps.storage?.pruneArchivedBotWork) {
-          throw new AdminError('unavailable', t('hostAdmin.noStorage'))
-        }
-        let options: ArchivedBotWorkPruneOptions | undefined
-        if (params !== undefined) {
-          const obj = fields(params)
-          if (obj.retentionDays !== undefined) {
-            const days = parseArchivedBotWorkRetentionDays(obj.retentionDays)
-            if (days === null) {
-              throw invalid('retentionDays must be an integer between 1 and 365')
-            }
-            options = { retentionDays: days }
-          }
-        }
-        return this.deps.storage.pruneArchivedBotWork(options)
       }
     }
   }

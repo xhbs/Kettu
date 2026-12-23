@@ -8,6 +8,7 @@ import {
   ArrowRight01Icon,
   Cancel01Icon,
   Clock01Icon,
+  FolderSyncIcon,
   InformationCircleIcon,
   Search01Icon,
 } from '@hugeicons/core-free-icons'
@@ -22,6 +23,7 @@ import { useHostScope } from '@renderer/stores/host-scope'
 import { openMarketplace } from '@renderer/stores/view'
 import { useHostAway } from '@renderer/stores/window-host'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { pageGlide } from '@renderer/lib/row-glide'
 import {
   importExternalSkillAction,
   setSkillOn,
@@ -43,12 +45,21 @@ import {
   type InstalledSkillUseGroup,
   type SkillGroupBy,
 } from './installed-skills-model'
-import { SkillConflictDialog, type SkillConflictState } from './local-skill-dialog'
+import {
+  LocalSkillPreviewDialog,
+  SkillConflictDialog,
+  type SkillConflictState,
+} from './local-skill-dialog'
+import { syncLocalSkills } from './local-skill-sync'
+import { LocalSkillSyncDialog } from './local-skill-sync-dialog'
 import { PublisherField } from './market-card'
 import { keptItemKey, matchesText } from './model'
 import { usePluginItemOff } from './plugin-hooks'
 import { skillSubject } from './tile-art'
 import { ItemTile } from './tiles'
+
+// A group's own row folds it, so the fill covers it as well as the skills under it.
+const glideGroup = pageGlide('.mk4-grp__h, .mk5-row')
 
 interface SkillGroupBucket {
   id: string
@@ -110,7 +121,12 @@ function SkillRow({ item, now }: { item: EnrichedInstalledSkill; now: number }) 
       ? updateCommunitySkill(scope, item.skill)
       : updateManagedSkill(scope, item.skill))
 
-  const status = !item.skill.on ? (
+  const sourceChanged = item.source?.state === 'changed'
+  const status = sourceChanged ? (
+    <RowStatus tone={item.source?.problem ? 'warn' : 'update'}>
+      {t(item.source?.problem ? 'skills.source.blocked' : 'skills.source.changed')}
+    </RowStatus>
+  ) : !item.skill.on ? (
     <RowStatus tone="off">
       {item.usage.kind === 'off' && item.usage.disabledAt !== null
         ? t('installedView.skillsTab.offSince', {
@@ -124,6 +140,8 @@ function SkillRow({ item, now }: { item: EnrichedInstalledSkill; now: number }) 
           })
         : t('installedView.off')}
     </RowStatus>
+  ) : item.source?.state === 'missing' || item.source?.state === 'unreadable' ? (
+    <RowStatus tone="warn">{t(`skills.source.${item.source.state}`)}</RowStatus>
   ) : item.hasUpdate || item.updating ? (
     <RowStatus tone="update">{t('v5.installed.updateAvailable')}</RowStatus>
   ) : (
@@ -153,7 +171,17 @@ function SkillRow({ item, now }: { item: EnrichedInstalledSkill; now: number }) 
       middle={<WhoCanUse agents={item.skill.agents} />}
       status={status}
       step={
-        item.hasUpdate || item.updating ? (
+        sourceChanged ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            loading={item.updating}
+            disabled={offline}
+            onClick={() => void syncLocalSkills(scope, [item.skill])}
+          >
+            {t('skills.source.sync')}
+          </Button>
+        ) : item.hasUpdate || item.updating ? (
           <Button
             size="sm"
             variant="ghost"
@@ -196,6 +224,7 @@ function FoundElsewhere({
   const [conflict, setConflict] = useState<SkillConflictState | null>(null)
   const [conflictFolder, setConflictFolder] = useState<string | null>(null)
   const [busyFolder, setBusyFolder] = useState<string | null>(null)
+  const [previewFolders, setPreviewFolders] = useState<readonly string[]>([])
 
   const found = useMemo(() => collectExternalSkills(skillsData?.own, kept), [skillsData, kept])
 
@@ -203,6 +232,11 @@ function FoundElsewhere({
 
   const importOne = async (item: ExternalSkillCandidate) => {
     if (busyFolder) return
+    if (item.installName !== item.name) {
+      // It goes in under another name than the one shown, which the preview says first.
+      setPreviewFolders([item.folder])
+      return
+    }
     setBusyFolder(item.folder)
     try {
       const res = await importExternalSkillAction(scope, { path: item.folder, conflict: 'check' })
@@ -266,6 +300,7 @@ function FoundElsewhere({
           )
         })}
       </InstalledTable>
+      <LocalSkillPreviewDialog folders={previewFolders} onClose={() => setPreviewFolders([])} />
       <SkillConflictDialog
         conflict={conflict}
         onClose={() => {
@@ -297,6 +332,7 @@ export function InstalledSkillsTab({
 }) {
   const { t } = useTranslation('marketplace')
   const scope = useHostScope()
+  const offline = useHostAway(scope.hostId) !== null
   const [search, setSearch] = useState('')
   const [publisherFilter, setPublisherFilter] = useState('all')
   const [groupBy, setGroupBy] = useState<SkillGroupBy>('none')
@@ -476,6 +512,7 @@ export function InstalledSkillsTab({
     )
   }
 
+  const changed = items.filter((item) => item.source?.state === 'changed')
   const showUnusedHint = !unusedOnly && unusedCount > 0 && !q && effectivePublisher === 'all'
 
   return (
@@ -572,6 +609,30 @@ export function InstalledSkillsTab({
         />
       </div>
 
+      {changed.length > 0 && (
+        <div className="mk4-hint" role="status">
+          <Icon icon={FolderSyncIcon} size={16} />
+          <span className="mk4-hint__tx">
+            <b>{t('skills.source.hintLead', { count: changed.length })}</b>{' '}
+            {t('skills.source.hintBody')}
+          </span>
+          <Button
+            size="sm"
+            variant="ghost"
+            loading={changed.every((item) => item.updating)}
+            disabled={offline}
+            onClick={() =>
+              void syncLocalSkills(
+                scope,
+                changed.map((item) => item.skill),
+              )
+            }
+          >
+            {t('skills.source.syncAll')}
+          </Button>
+        </div>
+      )}
+
       {showUnusedHint && (
         <div className="mk4-hint" role="status">
           <Icon icon={Clock01Icon} size={16} />
@@ -645,7 +706,12 @@ export function InstalledSkillsTab({
                       ? t('installedView.skillsTab.groupStatus.allOn')
                       : ''
             return (
-              <div key={group.id} className="mk4-grp" data-open={open ? '' : undefined}>
+              <div
+                key={group.id}
+                ref={glideGroup}
+                className="mk4-grp"
+                data-open={open ? '' : undefined}
+              >
                 <button
                   type="button"
                   className="mk4-grp__h"
@@ -681,6 +747,7 @@ export function InstalledSkillsTab({
         </div>
       )}
       {found}
+      <LocalSkillSyncDialog />
     </div>
   )
 }

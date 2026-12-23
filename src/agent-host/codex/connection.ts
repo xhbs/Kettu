@@ -138,6 +138,7 @@ import {
   cleanCodexTitle,
   isReservedCodexTitle,
   normalizeSubagentTitle,
+  streamRetryEffect,
   subagentPathTitle,
   ThreadMapper,
 } from './mapper'
@@ -337,6 +338,17 @@ function addUsage(sum: TokenUsageBreakdown | null, next: TokenUsageBreakdown): T
     outputTokens: sum.outputTokens + next.outputTokens,
     reasoningOutputTokens: sum.reasoningOutputTokens + next.reasoningOutputTokens,
   }
+}
+
+function sameUsage(a: TokenUsageBreakdown, b: TokenUsageBreakdown): boolean {
+  return (
+    a.totalTokens === b.totalTokens &&
+    a.inputTokens === b.inputTokens &&
+    a.cachedInputTokens === b.cachedInputTokens &&
+    a.cacheWriteInputTokens === b.cacheWriteInputTokens &&
+    a.outputTokens === b.outputTokens &&
+    a.reasoningOutputTokens === b.reasoningOutputTokens
+  )
 }
 
 /** `[@name](uri)`, as codex-acp sent a file link, which a replay reads back as an attachment. */
@@ -1212,9 +1224,9 @@ export class CodexConnection implements AgentConnection {
 
   private reportUnresponsive(reason: string): void {
     if (this.isClosed || this.unresponsiveReported) return
-    this.unresponsiveReported = true
     this.hooks.log('warn', reason)
-    this.hooks.unresponsive?.(reason)
+    // A report nothing acted on must not end the probing, or the connection stays wedged for good.
+    this.unresponsiveReported = this.hooks.unresponsive?.(reason) ?? false
   }
 
   private async rpcRequest<T>(
@@ -1249,7 +1261,6 @@ export class CodexConnection implements AgentConnection {
             this.reportUnresponsive(
               `Codex app-server did not answer liveness probe while waiting on ${method}`,
             )
-            return
           }
           arm()
         })
@@ -4027,12 +4038,15 @@ export class CodexConnection implements AgentConnection {
   private countTokens(threadId: string, params: Record<string, unknown>): void {
     const record = this.threads.get(threadId)
     const usage = params.tokenUsage as ThreadTokenUsage | undefined
+    const counted = record?.usage?.total
     if (record && usage?.total) record.usage = usage
     const running = record?.running
     const last = usage?.last
     if (!running || !last || (params.turnId && params.turnId !== running.id)) return
     // Codex reports a compaction with a total but no input or output, and leaves it out of its own.
     if (last.inputTokens === 0 && last.outputTokens === 0) return
+    // Codex may report a request again; the thread's total only moves with a new one.
+    if (counted && usage.total && sameUsage(counted, usage.total)) return
     running.usage = addUsage(running.usage, last)
   }
 
@@ -4122,12 +4136,16 @@ export class CodexConnection implements AgentConnection {
   }
 
   private turnError(params: Record<string, unknown>): void {
-    if (params.willRetry === true) return
     const threadId = typeof params.threadId === 'string' ? params.threadId : null
     const running = threadId ? this.threads.get(threadId)?.running : null
-    if (running && (!params.turnId || params.turnId === running.id)) {
-      running.error = params.error as TurnError
+    if (!threadId || !running || (params.turnId && params.turnId !== running.id)) return
+    const error = params.error as TurnError
+    if (params.willRetry !== true) {
+      running.error = error
+      return
     }
+    const target = this.targets.get(threadId)
+    target?.apply({ patches: [], effects: [streamRetryEffect(error, target.context().now)] })
   }
 
   private turnCompleted(threadId: string, turn: Turn): void {

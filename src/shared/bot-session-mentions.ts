@@ -15,6 +15,10 @@ import {
 import type { Platform } from './platform'
 import type { AgentId } from './agents'
 import type { SessionSummary } from './agent-host'
+import {
+  resolveDelegatedTargetHostId,
+  resolveRemoteDispatchTargetHostId,
+} from './cross-host-delegation'
 
 /** Maximum number of distinct sessions referenced in a single message. */
 export const SESSION_MENTION_LIMIT = 12
@@ -87,12 +91,24 @@ export interface MatchedSessionMentionToken {
   label: string
 }
 
+/** What a sub-session's reference needs to know of the session it belongs to. */
+export interface ParentSessionInfo {
+  title: string | null
+  /** Belongs to a Bot chat or to a Bot's private work, at any depth, or that cannot be told. */
+  private: boolean
+}
+
 /** Input candidate representing a known session before regular or Bot grant filtering. */
 export interface BotSessionMentionCandidate {
   sessionId: string
   title: string | null
   origin: SessionSummary['origin']
   parentId?: string | null
+  /**
+   * The session a sub-session belongs to, from `resolveParentSession`. Without it a sub-session
+   * cannot be referenced.
+   */
+  parent?: ParentSessionInfo | null
   agentId?: AgentId
   status: SessionSummary['status']
   attention?: SessionSummary['attention']
@@ -138,6 +154,8 @@ export interface GrantedBotSessionRow {
   archived?: boolean
   offline?: boolean
   scratch?: boolean
+  /** Set on an ordinary sub-session: its parent's title, empty when the parent has none. */
+  parentTitle?: string
   updatedAt: number
   grantLevel: BotGrantLevel
 }
@@ -375,6 +393,137 @@ export function splitSessionMentionsPrompt(text: string): ParsedSessionMentionsP
   return { text: body, sessions }
 }
 
+/** The two host ids needed to translate between this window's and a composer host's perspective. */
+export interface ComposerHostPerspective {
+  /** Client-perspective id of the host the composer's session or Bot lives on (null for this computer). */
+  composerHostId: string | null
+  /** This computer's host id as paired hosts know it, or null while it is unknown. */
+  selfHostId: string | null
+}
+
+/**
+ * Translates a client-perspective host id into the composer host's own perspective, where `null`
+ * means that host itself. Returns `undefined` when this computer's identity there is unknown, in
+ * which case the session must not be referenced.
+ */
+export function toComposerHostId(
+  clientHostId: string | null,
+  { composerHostId, selfHostId }: ComposerHostPerspective,
+): string | null | undefined {
+  return resolveRemoteDispatchTargetHostId({
+    originHostId: composerHostId,
+    targetHostId: clientHostId,
+    selfHostId,
+  })
+}
+
+/** Inverse of `toComposerHostId`: a host id written on the composer's host, as this window names it. */
+export function toClientHostId(
+  hostId: string | null,
+  { composerHostId, selfHostId }: ComposerHostPerspective,
+): string | null {
+  return resolveDelegatedTargetHostId({
+    originHostId: composerHostId,
+    recordedTargetHostId: hostId,
+    selfHostId,
+  })
+}
+
+/**
+ * Re-expresses a draft's references for a composer on another host. A reference that host cannot
+ * address turns into its plain quoted title instead of naming the wrong computer.
+ */
+export function rebaseSessionMentions(
+  text: string,
+  refs: readonly SessionMentionRef[],
+  from: ComposerHostPerspective,
+  to: ComposerHostPerspective,
+): { text: string; refs: SessionMentionRef[] } {
+  const kept: SessionMentionRef[] = []
+  let next = text
+  for (const ref of refs) {
+    const clientHostId =
+      ref.clientHostId !== undefined ? ref.clientHostId : toClientHostId(ref.hostId, from)
+    const hostId = toComposerHostId(clientHostId, to)
+    if (hostId === undefined) {
+      next = next.replaceAll(sessionMentionToken(ref.id), () => sessionMentionMarker(ref))
+    } else {
+      kept.push({ ...ref, hostId, clientHostId })
+    }
+  }
+  return { text: next, refs: kept }
+}
+
+/** References taken out of a draft, with where their tokens stood in the text that was left. */
+export interface WithheldSessionMentions {
+  text: string
+  /** In the order of the text; `at` is an offset into `text`. */
+  tokens: { at: number; ref: SessionMentionRef }[]
+}
+
+/**
+ * Takes the tokens of the references `withhold` names out of `text`, leaving everything else as it
+ * was. `withheld` is null when there was none.
+ */
+export function withholdSessionMentions(
+  text: string,
+  refs: readonly SessionMentionRef[],
+  withhold: (ref: SessionMentionRef) => boolean,
+): { text: string; refs: SessionMentionRef[]; withheld: WithheldSessionMentions | null } {
+  const taken = new Map(refs.filter(withhold).map((ref) => [ref.id, ref]))
+  const matches = findSessionMentionTokens(text, (id) => taken.get(id) ?? null)
+  const kept = refs.filter((ref) => !taken.has(ref.id))
+  if (matches.length === 0) return { text, refs: kept, withheld: null }
+  const tokens: WithheldSessionMentions['tokens'] = []
+  let left = ''
+  let cursor = 0
+  for (const match of matches) {
+    left += text.slice(cursor, match.from)
+    cursor = match.to
+    tokens.push({ at: left.length, ref: match.session })
+  }
+  left += text.slice(cursor)
+  return { text: left, refs: kept, withheld: { text: left, tokens } }
+}
+
+/**
+ * Puts withheld references back into `text`, which may have been edited since: each returns to its
+ * place in the unchanged parts, or to the end of the edited part. A text the user emptied gets none.
+ */
+export function restoreWithheldSessionMentions(
+  text: string,
+  refs: readonly SessionMentionRef[],
+  withheld: WithheldSessionMentions,
+): { text: string; refs: SessionMentionRef[] } {
+  const before = withheld.text
+  if (!text.trim() && before.trim()) return { text, refs: [...refs] }
+  const shorter = Math.min(before.length, text.length)
+  let start = 0
+  while (start < shorter && before[start] === text[start]) start++
+  let end = 0
+  while (end < shorter - start && before[before.length - 1 - end] === text[text.length - 1 - end]) {
+    end++
+  }
+  let restored = ''
+  let cursor = 0
+  for (const { at, ref } of withheld.tokens) {
+    const place = at <= start ? at : text.length - Math.min(end, before.length - at)
+    restored += text.slice(cursor, place) + sessionMentionToken(ref.id)
+    cursor = place
+  }
+  const known = new Set(refs.map((ref) => ref.id))
+  const returned = new Map(withheld.tokens.map(({ ref }) => [ref.id, ref]))
+  return {
+    text: restored + text.slice(cursor),
+    refs: [...refs, ...[...returned.values()].filter((ref) => !known.has(ref.id))],
+  }
+}
+
+/** The quoted title a reference's token becomes in the sent text. */
+function sessionMentionMarker(ref: SessionMentionRef): string {
+  return `"${singleLineText(ref.title) || ref.sessionId}"`
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
@@ -382,17 +531,21 @@ function escapeRegExp(value: string): string {
 export interface RestoredSessionMentions {
   text: string
   refs: SessionMentionRef[]
-  unplaced: ParsedSessionMention[]
+  /** The items of `refs` whose title was not found in the text, so no token stands for them. */
+  unplaced: SessionMentionRef[]
 }
 
 /**
  * Restores inline `[[session:<id>]]` tokens in `text` from a parsed `splitSessionMentionsPrompt`
  * result by matching each referenced session's quoted inline title (`"Title"`), longest first,
  * so sent threads render inline chips and edit-and-resend / queue-edit restore editable chips.
+ * Each session takes one occurrence of its title, in order, so sessions with equal titles all keep
+ * their own chip and further occurrences stay text. `perspective` is that of the message's session.
  */
 export function restoreSessionMentionTokens(
   text: string,
   sessions: readonly ParsedSessionMention[],
+  perspective: ComposerHostPerspective,
   idPrefix = 'rs',
 ): RestoredSessionMentions {
   if (sessions.length === 0) return { text, refs: [], unplaced: [] }
@@ -401,7 +554,7 @@ export function restoreSessionMentionTokens(
     id: `${idPrefix}${index}`,
     sessionId: item.sessionId,
     hostId: item.hostId,
-    clientHostId: item.hostId,
+    clientHostId: toClientHostId(item.hostId, perspective),
     ...(item.hostName ? { hostName: item.hostName } : {}),
     projectPath: item.projectPath === 'none' ? '' : item.projectPath,
     projectName: item.projectPath === 'none' ? '' : item.projectName,
@@ -410,56 +563,35 @@ export function restoreSessionMentionTokens(
   }))
 
   if (!text) {
-    return { text, refs, unplaced: [...sessions] }
+    return { text, refs, unplaced: [...refs] }
   }
 
-  const placedIds = new Set<string>()
-  const entries = refs
-    .map((ref, index) => ({
-      marker: `"${singleLineText(ref.title) || ref.sessionId}"`,
-      ref,
-      parsed: sessions[index]!,
-    }))
-    .sort((a, b) => b.marker.length - a.marker.length)
-
-  const byMarker = new Map<string, SessionMentionRef>()
-  const patterns: string[] = []
-  for (const entry of entries) {
-    if (byMarker.has(entry.marker)) continue
-    byMarker.set(entry.marker, entry.ref)
-    patterns.push(escapeRegExp(entry.marker))
+  const waiting = new Map<string, SessionMentionRef[]>()
+  for (const ref of refs) {
+    const marker = sessionMentionMarker(ref)
+    const sameTitle = waiting.get(marker)
+    if (sameTitle) sameTitle.push(ref)
+    else waiting.set(marker, [ref])
   }
+  const patterns = [...waiting.keys()].sort((a, b) => b.length - a.length).map(escapeRegExp)
 
-  const re = new RegExp(patterns.join('|'), 'g')
-  const restored = text.replace(re, (hit) => {
-    const ref = byMarker.get(hit)
-    if (!ref) return hit
-    placedIds.add(ref.sessionId)
-    return sessionMentionToken(ref.id)
+  const restored = text.replace(new RegExp(patterns.join('|'), 'g'), (hit) => {
+    const ref = waiting.get(hit)?.shift()
+    return ref ? sessionMentionToken(ref.id) : hit
   })
 
-  const unplaced = sessions.filter((item) => !placedIds.has(item.sessionId))
-  return { text: restored, refs, unplaced }
+  const unplaced = new Set([...waiting.values()].flat())
+  return { text: restored, refs, unplaced: refs.filter((ref) => unplaced.has(ref)) }
 }
 
-/**
- * Translates a session's client-perspective host id into the Bot's own host perspective so grant
- * checks match how the Bot host stores `bot.grants` (`null` means the Bot's own home machine).
- * Returns `undefined` when the mapping cannot be resolved (e.g. a remote Bot checking a local
- * session before `selfHostId` is known).
- */
-export function toBotPerspectiveHostId(
-  clientHostId: string | null,
-  botHomeHostId: string | null,
-  selfHostId?: string | null,
-): string | null | undefined {
-  if (botHomeHostId === null) return clientHostId
-  if (clientHostId === botHomeHostId) return null
-  if (clientHostId === null) {
-    const trimmedSelf = selfHostId?.trim()
-    return trimmedSelf ? trimmedSelf : undefined
-  }
-  return clientHostId
+/** Puts references without a place in the text after it, so an editable draft keeps them all. */
+export function appendSessionMentionTokens(
+  text: string,
+  refs: readonly SessionMentionRef[],
+): string {
+  if (refs.length === 0) return text
+  const tokens = refs.map((ref) => sessionMentionToken(ref.id)).join(' ')
+  return text.trim() ? `${text}\n\n${tokens}` : tokens
 }
 
 function highestGrantForSession(
@@ -537,10 +669,46 @@ export function isSameSessionProject(
 }
 
 /**
- * Whether a candidate is eligible to appear in a regular (non-Bot) composer's session list:
- * user's own top-level sessions (including no-project sessions) and Bot work sessions shown in a
- * project. Excludes current session, sub-agents, Bot main chats, Bot-private work, routines,
- * tasks, prepared/missing sessions, and archived sessions unless `includeArchived` is true.
+ * The parent of a sub-session, with whether the sub-session is part of what a Bot keeps to itself.
+ * A Bot's sessions start ordinary sub-sessions, so their own origin does not tell. An ancestor
+ * `lookup` does not know counts as private. Null for a session without a parent.
+ */
+export function resolveParentSession<
+  T extends Pick<SessionSummary, 'title' | 'parentId' | 'origin'>,
+>(
+  session: Pick<SessionSummary, 'parentId'>,
+  lookup: (sessionId: string) => T | undefined,
+  isProjectWork: (work: T) => boolean,
+): ParentSessionInfo | null {
+  if (session.parentId === null) return null
+  const parent = lookup(session.parentId)
+  const title = parent?.title ?? null
+  const seen = new Set<string>()
+  let id: string | null = session.parentId
+  while (id !== null) {
+    const ancestor: T | undefined = seen.has(id) ? undefined : lookup(id)
+    if (!ancestor || ancestor.origin === 'bot_main') return { title, private: true }
+    // Work shown in its project can be referenced itself, whatever chat it was given from.
+    if (ancestor.origin === 'bot_work') return { title, private: !isProjectWork(ancestor) }
+    seen.add(id)
+    id = ancestor.parentId
+  }
+  return { title, private: false }
+}
+
+function subSessionFields(
+  candidate: Pick<BotSessionMentionCandidate, 'origin' | 'parentId' | 'parent'>,
+): Pick<GrantedBotSessionRow, 'parentTitle'> {
+  if (candidate.origin !== 'user' || !candidate.parentId) return {}
+  return { parentTitle: singleLineText(candidate.parent?.title ?? '') }
+}
+
+/**
+ * Whether a candidate is eligible to be referenced from a regular (non-Bot) composer: the user's
+ * own sessions and their sub-sessions (including no-project ones) and Bot work sessions shown in a
+ * project. Excludes current session, sub-agents, Bot main chats, Bot-private work and the
+ * sub-sessions of both, routines, tasks, prepared/missing sessions, and archived sessions unless
+ * `includeArchived` is true.
  */
 export function isMentionableRegularCandidate(
   candidate: BotSessionMentionCandidate,
@@ -550,8 +718,7 @@ export function isMentionableRegularCandidate(
   if (options.excludeSessionId && candidate.sessionId === options.excludeSessionId) return false
   if (candidate.archivedAt !== null && !options.includeArchived) return false
   if (candidate.origin === 'user') {
-    if (candidate.parentId !== undefined && candidate.parentId !== null) return false
-    return true
+    return !candidate.parentId || candidate.parent?.private === false
   }
   if (candidate.origin === 'bot_work' && candidate.botWorkVisibility === 'project') {
     return true
@@ -564,6 +731,8 @@ export interface FilterMentionableSessionsOptions {
   excludeSessionId?: string | null
   /** Host id of the active composer (null for this computer). */
   currentHostId?: string | null
+  /** This computer's host id as paired hosts know it; without it a remote composer lists no local session. */
+  selfHostId?: string | null
   /** Raw host path of the active composer's project, or null for New session with no project. */
   currentProjectPath?: string | null
   /** Platform of `currentHostId` for path normalization. */
@@ -599,6 +768,7 @@ export function filterMentionableSessions(
   const {
     excludeSessionId = null,
     currentHostId = null,
+    selfHostId = null,
     currentProjectPath = null,
     currentProjectPlatform = 'linux',
     includeArchived = false,
@@ -613,6 +783,11 @@ export function filterMentionableSessions(
 
   for (const candidate of candidates) {
     if (!isMentionableRegularCandidate(candidate, { excludeSessionId, includeArchived })) continue
+    const hostId = toComposerHostId(candidate.clientHostId, {
+      composerHostId: currentHostId,
+      selfHostId,
+    })
+    if (hostId === undefined) continue
 
     const rawPath = candidate.projectPath.trim()
     const title = singleLineText(candidate.title ?? '') || untitledLabel
@@ -642,7 +817,7 @@ export function filterMentionableSessions(
     const row: MentionableSessionRow = {
       sessionId: candidate.sessionId,
       title,
-      hostId: candidate.clientHostId,
+      hostId,
       clientHostId: candidate.clientHostId,
       hostName,
       projectPath: candidate.scratch ? '' : rawPath,
@@ -654,6 +829,7 @@ export function filterMentionableSessions(
       archived: candidate.archivedAt !== null,
       offline,
       scratch: candidate.scratch,
+      ...subSessionFields(candidate),
       updatedAt: candidate.updatedAt,
       grantLevel: 'full',
       isThisProject,
@@ -685,7 +861,10 @@ export function botGrantForSessionCandidate(
   if (candidate.scratch || candidate.prepared || candidate.missing) return null
   const rawPath = candidate.projectPath.trim()
   if (!rawPath) return null
-  const botHostId = toBotPerspectiveHostId(candidate.clientHostId, botHomeHostId, selfHostId)
+  const botHostId = toComposerHostId(candidate.clientHostId, {
+    composerHostId: botHomeHostId,
+    selfHostId,
+  })
   if (botHostId === undefined) return null
   const grantLevel = highestGrantForSession(grants, temporaryGrants, botHostId, {
     projectPath: rawPath,
@@ -727,7 +906,10 @@ export function filterGrantedBotSessions(
     const rawPath = candidate.projectPath.trim()
     if (!rawPath) continue
 
-    const botHostId = toBotPerspectiveHostId(candidate.clientHostId, botHomeHostId, selfHostId)
+    const botHostId = toComposerHostId(candidate.clientHostId, {
+      composerHostId: botHomeHostId,
+      selfHostId,
+    })
     if (botHostId === undefined) continue
 
     const grantLevel = highestGrantForSession(grants, temporaryGrants, botHostId, {
@@ -770,6 +952,7 @@ export function filterGrantedBotSessions(
       archived: false,
       offline,
       scratch: false,
+      ...subSessionFields(candidate),
       updatedAt: candidate.updatedAt,
       grantLevel,
     })

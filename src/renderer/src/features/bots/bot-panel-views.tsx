@@ -1,13 +1,4 @@
-import {
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Add01Icon,
   Alert02Icon,
@@ -26,6 +17,8 @@ import {
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
+import { lazyPart } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import {
   botChatOfSession,
   botRequestSourceChat,
@@ -849,7 +842,7 @@ export function BotMemoryFooter({ botName, count }: { botName: string; count: nu
   )
 }
 
-const FilesPanel = lazy(() => import('@renderer/features/files/files-panel'))
+const FilesPanel = lazyPart(() => import('@renderer/features/files/files-panel'))
 
 export function BotSpaceSection({
   bot,
@@ -937,9 +930,9 @@ export function BotSpaceSection({
         },
       }}
     >
-      <Suspense fallback={<span>{t('bots:space.previewLoading')}</span>}>
+      <PartBoundary fallback={<span>{t('bots:space.previewLoading')}</span>}>
         <FilesPanel panel={panel} projectPath={projectPath} />
-      </Suspense>
+      </PartBoundary>
       <UnsavedPrompt panel={panel} onClose={(path) => closeFileTab(panel, projectPath, path)} />
     </FilePassageTarget>
   )

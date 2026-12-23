@@ -590,6 +590,15 @@ describe('the host files', () => {
         sessions: [sourced],
       })
     }
+    const constrained = {
+      ...session,
+      titleSource: 'agent' as const,
+      titleConstrained: true as const,
+    }
+    expect(parseSessionsFile({ sessions: [constrained] })).toEqual({
+      version: 1,
+      sessions: [constrained],
+    })
     expect(parseSessionsFile({ sessions: [{ ...session, titleSource: 'other' }] })).toEqual({
       version: 1,
       sessions: [session],
@@ -2534,6 +2543,18 @@ describe('the host files', () => {
       version: 1,
       agents: { 'claude-code': { account: { ...account, tier: '5x' }, limits: [] } },
     })
+    // The account accepted for a shared sign-in outlives a sign-out; only an email is taken.
+    expect(
+      parseAgentsFile({
+        agents: {
+          antigravity: { account: null, limits: [], acceptedEmail: 'a@example.com' },
+          codex: { account: null, limits: [], acceptedEmail: 'not an email' },
+        },
+      }),
+    ).toEqual({
+      version: 1,
+      agents: { antigravity: { account: null, limits: [], acceptedEmail: 'a@example.com' } },
+    })
     // Legacy signInEnds fields from older state files are dropped on read.
     const ends = Date.parse('2026-12-02T13:46:01.033Z')
     expect(
@@ -2955,6 +2976,57 @@ describe('the host files', () => {
     }
   })
 
+  it('changes only the worktree settings a client names, on top of the latest (#9377)', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'kettu-wt-changes-'))
+    const log = () => {}
+    const makeRegistry = () =>
+      new Projects({
+        file: projectsFile(dir, log),
+        platform: 'linux',
+        now: () => 10,
+        realpath: async (value) => value,
+        isDirectory: async () => true,
+      })
+
+    try {
+      const projects = makeRegistry()
+      await projects.load()
+      await projects.add('/work/app')
+      const saved = {
+        branchTemplate: 'kettu/{slug}',
+        copy: ['.env'],
+        setup: 'make',
+        waitForSetup: false,
+        repositories: ['/work/app/api'],
+        defaultWorkspace: 'worktree' as const,
+        botsOnCurrentBranch: true,
+      }
+      projects.setWorktreeSettings('/work/app', saved)
+
+      // Another client still shows the defaults when it changes only the prefix.
+      expect(
+        projects.updateWorktreeSettings('/work/app', { branchTemplate: 'alpha/{slug}' }),
+      ).toEqual({ ...saved, branchTemplate: 'alpha/{slug}' })
+      projects.updateWorktreeSettings('/work/app', { copy: [] })
+      projects.updateWorktreeSettings('/work/app', { defaultWorkspace: 'inherit' })
+      await projects.flush()
+
+      const reloaded = makeRegistry()
+      await reloaded.load()
+      expect(reloaded.worktreeSettings('/work/app')).toEqual({
+        branchTemplate: 'alpha/{slug}',
+        copy: [],
+        setup: 'make',
+        waitForSetup: false,
+        repositories: ['/work/app/api'],
+        botsOnCurrentBranch: true,
+      })
+      expect(() => reloaded.updateWorktreeSettings('/work/other', { copy: [] })).toThrow()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('exposes project worktree default repositories on Project as worktreeRepositories (#7726)', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'kettu-wt-repos-'))
     const log = () => {}
@@ -3216,6 +3288,7 @@ describe('the host files', () => {
             tier: 'native',
             sourceHarness: 'claude-code',
             sourceSessionId: 'claude-ext-1',
+            forked: true,
             sourceConfigDir: '/Users/dev/.claude',
             externalWorktree: true,
           },
@@ -3256,6 +3329,7 @@ describe('the host files', () => {
         tier: 'native',
         sourceHarness: 'claude-code',
         sourceSessionId: 'claude-ext-1',
+        forked: true,
         sourceConfigDir: '/Users/dev/.claude',
         externalWorktree: true,
       })

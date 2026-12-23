@@ -73,7 +73,8 @@ import { CONTROL_WAIT_MS } from '@shared/control'
 import { isTimeLimit, TIME_LIMITS } from '@shared/routines'
 import type { BotChangeEntry, BotTargetAccessEntry, QuestionAnswer } from '@shared/thread'
 import type { Caller } from '../artifacts/tools'
-import { MAX_REPLY_LIMIT, sliceReply } from '../session-tools'
+import { MAX_REPLY_LIMIT } from '../session-tools/limits'
+import { sliceReply } from '../session-tools/reply'
 import { resolveBotAgentSwitchSelection } from './agent-switch'
 import {
   BOT_CHANNEL_SEND_MAX_BODY_CHARS,
@@ -3087,6 +3088,7 @@ export class BotTools {
         `kind=${kind}`,
         ...(t.threadId ? [`threadId=${t.threadId}`] : []),
         ...(t.chatTitle ? [`title=${t.chatTitle}`] : []),
+        ...(t.peerId ? [`peerId=${t.peerId}`] : []),
         ...(t.sendAs ? [`sendAs=${t.sendAs}`] : []),
         `active=${t.active}`,
         ...(t.proactiveSend !== null ? [`proactiveSend=${t.proactiveSend}`] : []),

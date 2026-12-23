@@ -1,13 +1,14 @@
-import { lazy, Suspense, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { BubbleChatIcon, File01Icon, Link01Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
+import { lazyPart } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import { readTextThumb } from '@shared/attachments'
 import { ATTACHMENT_IMAGE_TILE_LAYOUT } from '@shared/attachment-tile-layout'
 import {
   restoreSessionMentionTokens,
   splitSessionMentionsPrompt,
-  type ParsedSessionMention,
   type SessionMentionRef,
 } from '@shared/bot-session-mentions'
 import { githubReferenceFromLink, type GitHubRepository, type GitStatus } from '@shared/git'
@@ -19,6 +20,7 @@ import {
 import type { PluginMentionRef } from '@shared/plugin-refs'
 import {
   isSkillCommand,
+  isStackableCommand,
   stripLegacyBotContext,
   type Attachment,
   type ContentRef,
@@ -34,12 +36,13 @@ import { relativeToRoot } from '@renderer/features/files/file-location'
 import { AgentFileLink, FileLink } from '@renderer/features/files/file-link'
 import { ProjectPathContext, useAgentFileRef, useFileRef } from '@renderer/features/files/file-refs'
 import { ReferenceHoverCard } from '@renderer/features/git/gh-reference'
-import { host } from '@renderer/lib/host'
-import { onHost } from '@renderer/lib/host-paths'
+import { host, sessionHost } from '@renderer/lib/host'
+import { hostOfPath, onHost } from '@renderer/lib/host-paths'
 import { hostPlatform, isWeb } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { ensureFiles, openFile, useFilesStore } from '@renderer/stores/files'
 import { useGitStore } from '@renderer/stores/git'
+import { useHostsStore } from '@renderer/stores/hosts'
 import {
   findProjectForRepoPath,
   isPathWithinRepo,
@@ -86,12 +89,13 @@ import { useLinkOpener } from '../composer/link-opener'
 import { projectOf } from '../composer/prompt-chips'
 import { ArtifactLink } from '../markdown/artifact-link'
 import { CarriedImage } from '../media/carried-image'
+import { MessagePicture } from '../media/message-picture'
 import { CarriedMedia } from '../media/carried-media'
 import { SessionIdContext } from '../media/grants'
 import { attachmentKey } from '../media/viewer-items'
 import { SentText } from './sent-text'
 
-const SentMarkdown = lazy(() => import('./sent-markdown'))
+const SentMarkdown = lazyPart(() => import('./sent-markdown'))
 
 const EMPTY_PLUGINS: readonly PluginMentionRef[] = []
 const NOOP_RESOLVER = (): MentionTarget | null => null
@@ -152,6 +156,14 @@ export function UserContentView({
   markdown?: boolean
 }) {
   const { t } = useTranslation('composer')
+  const projectPath = useContext(ProjectPathContext)
+  const sessionPath = useSessionsStore((s) =>
+    sessionId ? s.byId[sessionId]?.projectPath : undefined,
+  )
+  const selfHostId = useHostsStore((s) => s.status?.self.hostId ?? null)
+  const contentPath = sessionPath ?? projectPath
+  const composerHostId =
+    contentPath !== null ? hostOfPath(contentPath) : sessionId ? sessionHost(sessionId) : null
   const rawText = textOf(content)
   const parsedArtifacts = splitAttachedArtifactsPrompt(rawText)
   const afterArtifacts = parsedArtifacts ? parsedArtifacts.text : rawText
@@ -162,13 +174,13 @@ export function UserContentView({
   const parsedModels = splitModelMentionsPrompt(afterSessions)
   const rawBody = parsedModels ? parsedModels.text : afterSessions
   const restoredSessions = parsedSessions
-    ? restoreSessionMentionTokens(rawBody, parsedSessions.sessions)
+    ? restoreSessionMentionTokens(rawBody, parsedSessions.sessions, { composerHostId, selfHostId })
     : null
   const text = restoredSessions ? restoredSessions.text : rawBody
   const attachedArtifacts = parsedArtifacts?.artifacts ?? []
   const browserAnnotations = parsedBrowser?.annotations ?? []
   const inlineSessionRefs: SessionMentionRef[] = restoredSessions?.refs ?? []
-  const unplacedSessions: ParsedSessionMention[] = restoredSessions?.unplaced ?? []
+  const unplacedSessions: SessionMentionRef[] = restoredSessions?.unplaced ?? []
   const mentionedModels: ModelMentionRef[] = parsedModels?.models ?? []
   const hasAttachedArtifacts = attachedArtifacts.length > 0
   const hiddenArtifacts = useArtifactsStore((s) => (hasAttachedArtifacts ? s.hidden : undefined))
@@ -242,10 +254,11 @@ export function UserContentView({
               key={item.sessionId}
               type="button"
               role="listitem"
-              title={`${item.title}${item.projectPath && item.projectPath !== 'none' ? `\n${item.projectPath}` : ''}${item.hostName ? ` · ${item.hostName}` : ''}`}
+              title={`${item.title}${item.projectPath ? `\n${item.projectPath}` : ''}${item.hostName ? ` · ${item.hostName}` : ''}`}
               onClick={() => {
                 const summary = useSessionsStore.getState().byId[item.sessionId]
-                const targetPath = summary?.projectPath ?? onHost(item.hostId, item.projectPath)
+                const targetPath =
+                  summary?.projectPath ?? onHost(item.clientHostId ?? null, item.projectPath)
                 openSession(item.sessionId, targetPath)
               }}
               className="inline-flex h-6 max-w-72 cursor-pointer items-center gap-1.5 overflow-hidden rounded-md bg-background/60 px-2 text-xs text-secondary shadow-card outline-none transition-colors duration-(--duration-fast) hover:text-primary focus-ring"
@@ -257,7 +270,7 @@ export function UserContentView({
                 className="size-3 shrink-0 text-control-on"
               />
               <span className="min-w-0 truncate font-medium text-primary">{item.title}</span>
-              {item.projectName && item.projectPath !== 'none' && (
+              {item.projectName && (
                 <span className="max-w-24 shrink-0 truncate text-caption text-tertiary">
                   {item.projectName}
                 </span>
@@ -638,6 +651,7 @@ function ChipText({
         ...(commands?.filter((c) => !isSkillCommand(c)).map((c) => c.name) ?? []),
         ...(command === null ? [] : [command]),
       ],
+      stackable: commands?.filter(isStackableCommand).map((c) => c.name) ?? [],
       skills: commands?.filter(isSkillCommand).map((c) => c.name) ?? [],
       resolve,
       ...(resolveModel ? { resolveModel } : {}),
@@ -654,7 +668,8 @@ function ChipText({
       return () => {
         const summary = useSessionsStore.getState().byId[chip.session.sessionId]
         const targetPath =
-          summary?.projectPath ?? onHost(chip.session.hostId, chip.session.projectPath)
+          summary?.projectPath ??
+          onHost(chip.session.clientHostId ?? null, chip.session.projectPath)
         openSession(chip.session.sessionId, targetPath)
       }
     }
@@ -838,9 +853,9 @@ function ChipText({
     <div className="min-w-0" data-selectable="">
       <SessionIdContext value={sessionId ?? null}>
         {markdown ? (
-          <Suspense fallback={<div className="whitespace-pre-wrap">{text}</div>}>
+          <PartBoundary fallback={<div className="whitespace-pre-wrap">{text}</div>}>
             <SentMarkdown text={text} context={context} renderChip={renderChip} />
-          </Suspense>
+          </PartBoundary>
         ) : (
           <SentText text={text} context={context} renderChip={renderChip} />
         )}
@@ -1037,20 +1052,37 @@ export function SentAttachments({
       role="list"
       className="ks-user__attachments flex max-w-[85%] flex-wrap justify-end gap-1.5"
     >
-      {shown.map((attachment) => (
-        <div
-          key={attachment.id}
-          role="listitem"
-          className={ATTACHMENT_IMAGE_TILE_LAYOUT.large.wrapperClass}
-        >
+      {shown.map((attachment) => {
+        const tile = (
           <SentAttachment
             sessionId={sessionId}
             attachment={attachment}
             viewerKey={attachment.type === 'image' ? viewerKey(attachment) : undefined}
             onOpen={open}
           />
-        </div>
-      ))}
+        )
+        const wrapper = ATTACHMENT_IMAGE_TILE_LAYOUT.large.wrapperClass
+        return attachment.type === 'image' && sessionId ? (
+          <MessagePicture
+            key={attachment.id}
+            role="listitem"
+            picture={{
+              source: { kind: 'attachment', attachment },
+              sessionId,
+              projectPath,
+              name: attachment.name,
+              thumb: attachment.thumb,
+            }}
+            className={wrapper}
+          >
+            {tile}
+          </MessagePicture>
+        ) : (
+          <div key={attachment.id} role="listitem" className={wrapper}>
+            {tile}
+          </div>
+        )
+      })}
       <TextDialog target={viewing} onClose={() => setViewing(null)} />
     </div>
   )

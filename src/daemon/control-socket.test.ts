@@ -19,6 +19,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   callControl,
+  ConnectionLost,
   NotRunning,
   serveControl,
   type ControlHandlers,
@@ -81,6 +82,7 @@ function statusHandlers(pid: number, dataPath: string): ControlHandlers {
     'pair.answer': stub,
     'direct.get': stub,
     'direct.port': stub,
+    'direct.listen': stub,
     'direct.add': stub,
     'direct.remove': stub,
     'direct.web': stub,
@@ -190,6 +192,15 @@ describe('claimControlSocket (POSIX)', () => {
     expect(lockExistedDuringPostCleanup).toBe(true)
     expect(await lstat(socketPath).catch(() => null)).toBeNull()
     expect(await lstat(lockPath).catch(() => null)).toBeNull()
+  })
+
+  it('takes no merge of a pull request from the command line', async () => {
+    const dir = await makeTempDir()
+    const socketPath = path.join(dir, 'control.sock')
+    cleanup.push({ claimed: await claimControlSocket(socketPath, serveReal(process.pid, dir)) })
+    await expect(
+      callControl(socketPath, 'git.mergePullRequest' as 'status', undefined, 2000),
+    ).rejects.toMatchObject({ code: 'unknown_method' })
   })
 
   it('rejects a second claim while a daemon owns the socket and leaves the live daemon untouched', async () => {
@@ -345,6 +356,46 @@ describe('claimControlSocket (POSIX)', () => {
 
     const status = await callControl(socketPath, 'status', undefined, 2000)
     expect(status.pid).toBe(20002)
+  })
+
+  it('waits for a daemon that drops the status request because it is closing', async () => {
+    const dir = await makeTempDir()
+    const socketPath = path.join(dir, 'control.sock')
+    const first = await claimControlSocket(socketPath, serveReal(10001, dir), {
+      owner: 'exiting-daemon',
+    })
+    cleanup.push({ claimed: first })
+
+    let probes = 0
+    const second = await claimControlSocket(socketPath, serveReal(20002, dir), {
+      owner: 'starting-daemon',
+      retryIntervalMs: 10,
+      probeStatus: async (target, timeoutMs) => {
+        if (++probes === 1) {
+          void first.release()
+          throw new ConnectionLost()
+        }
+        return (await callControl(target, 'status', undefined, timeoutMs)).pid
+      },
+    })
+    cleanup.push({ claimed: second })
+    expect((await callControl(socketPath, 'status', undefined, 2000)).pid).toBe(20002)
+  })
+
+  it('still refuses a live holder whose socket keeps dropping requests', async () => {
+    const dir = await makeTempDir()
+    const socketPath = path.join(dir, 'control.sock')
+    const first = await claimControlSocket(socketPath, serveReal(10001, dir))
+    cleanup.push({ claimed: first })
+
+    await expect(
+      claimControlSocket(socketPath, serveReal(20002, dir), {
+        contentionWaitMs: 50,
+        retryIntervalMs: 10,
+        probeStatus: () => Promise.reject(new ConnectionLost()),
+      }),
+    ).rejects.toBeInstanceOf(AlreadyRunning)
+    expect((await callControl(socketPath, 'status', undefined, 2000)).pid).toBe(10001)
   })
 
   it('reclaims a stale lock left by a dead PID without blocking startup', async () => {

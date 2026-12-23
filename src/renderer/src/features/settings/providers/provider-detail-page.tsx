@@ -77,8 +77,14 @@ import {
   shortEndpointUrl,
   type ModelPickerFilterTab,
 } from './helpers'
+import { useBalanceAge } from './balance-age'
 import { ModelFamilyPicker } from './model-family-picker'
-import { ConvertedProtocolStatus, EndpointHintTooltip, ProviderErrorAlert } from './provider-alert'
+import {
+  ConvertedProtocolStatus,
+  EndpointHintTooltip,
+  ProviderErrorAlert,
+  UnconfirmedKeyAlert,
+} from './provider-alert'
 import {
   EditEndpointsDialog,
   ModelMetaDialog,
@@ -213,7 +219,7 @@ function ProviderDetailBody({
       : null
 
   const heroStatusTone: 'ok' | 'warn' | 'bad' | 'idle' =
-    provider.status.state === 'unreachable' && provider.isLocal
+    provider.key.unconfirmed || (provider.status.state === 'unreachable' && provider.isLocal)
       ? 'warn'
       : provider.status.state === 'auth_error' ||
           provider.status.state === 'error' ||
@@ -224,6 +230,7 @@ function ProviderDetailBody({
           : 'ok'
 
   const heroStatusText = (() => {
+    if (provider.key.unconfirmed) return t('providers.list.statusKeyUnconfirmed')
     if (provider.status.state === 'unreachable' && provider.isLocal) {
       return t('providers.list.statusLocalDown')
     }
@@ -254,11 +261,11 @@ function ProviderDetailBody({
     setActionError(null)
     void testRefresh
       .run(async () => {
-        await actions.updateProvider(provider.id, {
+        const updated = await actions.updateProvider(provider.id, {
           routeId: route.id,
           endpoints: { ...route.endpoints },
         })
-        if (provider.key.set || provider.isLocal) {
+        if (!updated.key.unconfirmed && (provider.key.set || provider.isLocal)) {
           await actions.test({ providerId: provider.id })
         }
         await actions.refresh()
@@ -362,6 +369,7 @@ function ProviderDetailBody({
   })()
 
   const balance = provider.balance
+  const balanceAge = useBalanceAge(balance)
   const hasBalanceApi = !provider.isLocal && provider.balanceSpec !== null
   const dashboardUrl = preset?.dashboardUrl || preset?.keyUrl || null
   const isTesting = testRefresh.phase === 'turning'
@@ -427,7 +435,12 @@ function ProviderDetailBody({
             <i />
             {heroStatusText}
           </span>
-          <SetButton size="sm" loading={isTesting} onClick={runConnectionTest}>
+          <SetButton
+            size="sm"
+            loading={isTesting}
+            disabled={provider.key.unconfirmed}
+            onClick={runConnectionTest}
+          >
             {t('providers.test.testBtn')}
           </SetButton>
           <DropdownMenu>
@@ -494,6 +507,24 @@ function ProviderDetailBody({
       </header>
 
       <ControlError error={actionError} wrap />
+
+      {provider.key.unconfirmed && (
+        <div className="kmp-detail-alert">
+          <UnconfirmedKeyAlert
+            endpoints={provider.endpoints}
+            onConfirm={async () => {
+              setActionError(null)
+              try {
+                await actions.confirmKey(provider)
+                if (mountedRef.current) runConnectionTest()
+              } catch (e) {
+                if (mountedRef.current) setActionError(errorMessage(e))
+              }
+            }}
+            onReplace={() => setKeyDialogOpen(true)}
+          />
+        </div>
+      )}
 
       {/* Models section */}
       <section className="kmp-sec" aria-label={t('providers.detail.models.group')}>
@@ -582,7 +613,7 @@ function ProviderDetailBody({
           </span>
         </div>
 
-        {errorKind && (
+        {errorKind && !provider.key.unconfirmed && (
           <div className="kmp-detail-alert">
             <ProviderErrorAlert
               errorKind={errorKind}
@@ -768,9 +799,7 @@ function ProviderDetailBody({
                   <span className="kmp-row__r">
                     {hasBalanceApi ? (
                       <>
-                        {balance?.error ? (
-                          <span className="kmp-meta kmp-warn">{balance.error}</span>
-                        ) : balance?.unlimited ? (
+                        {balance?.unlimited ? (
                           <>
                             <span className="kmp-num">
                               {t('providers.detail.balance.keyUnlimitedShort')}
@@ -793,8 +822,19 @@ function ProviderDetailBody({
                           <span className="kmp-num">
                             {formatCurrencyAmount(balance.total, balance.currency)}
                           </span>
+                        ) : balance?.error ? (
+                          <span className="kmp-meta kmp-warn">{balance.error}</span>
                         ) : (
                           <span className="kmp-faint">—</span>
+                        )}
+                        {balance && (balance.unlimited || balance.total !== null) && (
+                          <span
+                            className="kmp-meta kmp-bal__age"
+                            data-stale={balance.error ? '' : undefined}
+                            title={balance.error ?? undefined}
+                          >
+                            {balanceAge}
+                          </span>
                         )}
                         <IconAction
                           label={t(

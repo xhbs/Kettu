@@ -123,7 +123,7 @@ function ThoughtViewToggle({
   onSelectTranslation: () => void
 }) {
   const itemClass = compact
-    ? 'inline-flex h-4.5 items-center rounded-sm px-1.5 text-[11px] leading-none font-medium transition-colors outline-none focus-ring'
+    ? 'inline-flex h-4.5 items-center rounded-sm px-1.5 text-[calc(11px*var(--ui-scale))] leading-none font-medium transition-colors outline-none focus-ring'
     : 'inline-flex h-5 items-center rounded-sm px-2 text-caption font-medium transition-colors outline-none focus-ring'
   return (
     <div
@@ -203,7 +203,7 @@ export const ThoughtTranslationHeaderAction = memo(function ThoughtTranslationHe
         size="xs"
         disabled
         aria-busy="true"
-        className="h-5 gap-1 px-1.5 text-[11px]"
+        className="h-5 gap-1 px-1.5 text-[calc(11px*var(--ui-scale))]"
         data-thought-translating=""
       >
         <Spinner className="size-3" />
@@ -234,7 +234,7 @@ export const ThoughtTranslationHeaderAction = memo(function ThoughtTranslationHe
 
 /**
  * 渲染智能体思考摘要并支持按需手动翻译与原文/译文切换。
- * 默认不自动翻译；在步骤卡片内（controlsPlacement="external"）正文顶格紧贴标题栏，
+ * 自动翻译由线程 store 触发，不在这里；在步骤卡片内（controlsPlacement="external"）正文顶格紧贴标题栏，
  * 翻译动作由卡片标题栏承载，仅译文态在正文底部轻放来源注脚。
  */
 export const ThoughtSummaryView = memo(function ThoughtSummaryView({
@@ -308,7 +308,7 @@ export const ThoughtSummaryView = memo(function ThoughtSummaryView({
     showingTranslation && translationSource ? (
       <span
         data-thought-translated-source=""
-        className="min-w-0 truncate text-[11px] leading-4 text-tertiary"
+        className="min-w-0 truncate text-[calc(11px*var(--ui-scale))] leading-4 text-tertiary"
         title={translationSource}
       >
         {translationSource}

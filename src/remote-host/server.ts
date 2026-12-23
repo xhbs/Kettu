@@ -88,6 +88,7 @@ import {
   RESUME_VERSION,
   SESSION_AUTHORIZED_ROOT_FEATURE,
   SESSION_EXISTING_WORKTREE_FEATURE,
+  MANUAL_UNREAD_FEATURE,
   SESSION_LIST_DELTA_FEATURE,
   SESSION_SCOPE_FEATURE,
   STANDBY_FEATURE,
@@ -304,6 +305,8 @@ export interface RemoteServerOptions {
   helloTimeoutMs?: number
   /** When a quiet device is pinged and given up, HOST_KEEPALIVE unless a test shortens it. */
   keepalive?: KeepaliveTimings
+  /** How long a device the owner disconnected is turned away; 30 s when absent. */
+  disconnectHoldMs?: number
   /** How long a session waits for its device to resume it, RESUME_MS unless a test shortens it. */
   resumeMs?: number
   /** The same for a device in the background, BACKGROUND_RESUME_MS unless a test changes it. */
@@ -333,6 +336,12 @@ const PROBE_MS = 60_000
 
 /** A ping not answered in this long is given up for timing; the keepalive judges the connection. */
 const PROBE_TIMEOUT_MS = 15_000
+
+/**
+ * How long a device the owner disconnected is turned away. An open app tries again after a second,
+ * which would look as if nothing had happened.
+ */
+const DISCONNECT_HOLD_MS = 30_000
 
 /** Bytes a connection carried, which its session adds up over the connections it moves across. */
 interface ByteCounts {
@@ -398,6 +407,8 @@ export class RemoteServer {
   private readonly tokens = new Map<string, DeviceSession>()
   /** Most recent `sessions.show` ids per device, retained across backgrounding and disconnects. */
   private readonly focusedByDevice = new Map<string, string[]>()
+  /** Until when each device the owner disconnected is turned away. */
+  private readonly held = new Map<string, number>()
   private refusedCount = 0
   private refusedTimer: ReturnType<typeof setTimeout> | null = null
   private refusedUnreported = false
@@ -595,6 +606,7 @@ export class RemoteServer {
     const before = key.length === 32 ? this.options.devices.withKey(key) : null
     const added = await this.options.devices.add(device)
     if (added) {
+      this.held.delete(added.id)
       this.options.activity.record(
         added.id,
         via === 'code' ? { kind: 'paired' } : { kind: 'paired', via },
@@ -608,21 +620,51 @@ export class RemoteServer {
     return added
   }
 
+  /** Tells a device why and ends all it has open here: sessions, standbys and data lanes. */
+  private closeDevice(id: string, reason: ClosingReason): Promise<void>[] {
+    return [
+      ...[...this.connections]
+        .filter((connection) => connection.device?.id === id)
+        .map((connection) => connection.close(reason)),
+      ...[...this.sessions]
+        .filter((session) => session.device.id === id)
+        .map((session) => session.close(reason)),
+      ...[...this.dataLanes]
+        .filter((lane) => lane.device.id === id)
+        .map((lane) => lane.close(reason)),
+    ]
+  }
+
+  /**
+   * Ends all of a device's connections and turns it away for a moment. It stays paired, so it
+   * connects again after that. False when no such device is paired.
+   */
+  async disconnectDevice(id: string): Promise<boolean> {
+    if (!this.options.devices.get(id)) return false
+    this.held.set(id, this.now() + (this.options.disconnectHoldMs ?? DISCONNECT_HOLD_MS))
+    // Clients of every version take this reason as a host to try again.
+    const closing = this.closeDevice(id, 'unavailable')
+    // The owner sees it gone now, not once a slow connection took the closing message.
+    this.options.changed()
+    await Promise.all(closing)
+    return true
+  }
+
+  /** Whether the owner disconnected the device a moment ago. */
+  holds(id: string): boolean {
+    const until = this.held.get(id)
+    if (until === undefined) return false
+    if (this.now() < until) return true
+    this.held.delete(id)
+    return false
+  }
+
   /** Forgets a device and ends its sessions at once. */
   async removeDevice(id: string, by: 'owner' | 'unseen' | 'reset' = 'owner'): Promise<boolean> {
     // The store forgets the device before its write, so a handshake meanwhile finds it removed.
     const removing = this.options.devices.remove(id)
-    const closing = [
-      ...[...this.connections]
-        .filter((connection) => connection.device?.id === id)
-        .map((connection) => connection.close('removed')),
-      ...[...this.sessions]
-        .filter((session) => session.device.id === id)
-        .map((session) => session.close('removed')),
-      ...[...this.dataLanes]
-        .filter((lane) => lane.device.id === id)
-        .map((lane) => lane.close('removed')),
-    ]
+    this.held.delete(id)
+    const closing = this.closeDevice(id, 'removed')
     const removed = await removing
     await Promise.all(closing)
     if (removed) {
@@ -1255,6 +1297,7 @@ class DeviceConnection {
       this.server.options.log('info', `Told device ${known?.id} that it was removed`)
       return this.close('removed')
     }
+    if (!joining && this.server.holds(device.id)) return this.close('unavailable')
     this.device = device
     if (!joining) {
       this.server.options.devices.noteAccount(device.id, account)
@@ -1595,6 +1638,9 @@ class DeviceSession {
   private shownBot: { botId: string; chatSessionId?: string | null } | null = null
   /** Whether a non-null `bots.show` selection is currently active on the agent host port. */
   private hostShownBot = false
+  /** Sessions the device opened while in the background, which the agent host has not heard of. */
+  private openedAway: string[] = []
+  private openedBotAway = false
   private paceMs = 0
   /** Whether the last welcome named the regions, and whether the device reads them. */
   private regionsOffered = false
@@ -2123,6 +2169,7 @@ class DeviceSession {
         SESSION_SCOPE_FEATURE,
         SESSION_AUTHORIZED_ROOT_FEATURE,
         SESSION_EXISTING_WORKTREE_FEATURE,
+        MANUAL_UNREAD_FEATURE,
         RESPONSE_STREAM_FEATURE,
         DATA_LANE_FEATURE,
         FILE_TRANSFER_FEATURE,
@@ -2430,11 +2477,15 @@ class DeviceSession {
         void this.ask('sessions.show', {
           sessionIds: [...this.shown],
           ...(this.shownFocused !== undefined ? { focused: this.shownFocused } : {}),
+          // Back in the foreground is no opening, but what it asked for while away is one.
+          opened: this.openedAway,
         }).catch(() => {})
+        this.openedAway = []
       }
       if (!this.hostShownBot && this.shownBot !== null) {
         this.hostShownBot = true
-        void this.ask('bots.show', this.shownBot).catch(() => {})
+        void this.ask('bots.show', { ...this.shownBot, opened: this.openedBotAway }).catch(() => {})
+        this.openedBotAway = false
       }
       return
     }
@@ -2458,6 +2509,13 @@ class DeviceSession {
       const list = Array.isArray(ids)
         ? [...new Set(ids.filter((value): value is string => typeof value === 'string'))]
         : []
+      const told = (params as { opened?: unknown } | null)?.opened
+      const opened = Array.isArray(told)
+        ? list.filter((id) => told.includes(id))
+        : list.filter((id) => !this.shown.has(id))
+      this.openedAway = this.foreground
+        ? []
+        : list.filter((id) => opened.includes(id) || this.openedAway.includes(id))
       // The agent host refuses a list that is not one, and the device then shows nothing.
       this.shown = new Set(list)
       this.shownFocused = typeof focused === 'boolean' ? focused : undefined
@@ -2479,8 +2537,17 @@ class DeviceSession {
           : botParams?.chatSessionId === null
             ? null
             : undefined
+      const before = this.shownBot
       this.shownBot =
         botId !== null ? { botId, ...(chatSessionId !== undefined ? { chatSessionId } : {}) } : null
+      const told = (params as { opened?: unknown } | null)?.opened
+      const same =
+        before?.botId === this.shownBot?.botId &&
+        before?.chatSessionId === this.shownBot?.chatSessionId
+      this.openedBotAway =
+        !this.foreground &&
+        this.shownBot !== null &&
+        ((typeof told === 'boolean' ? told : !same) || (same && this.openedBotAway))
       if (!this.foreground) {
         this.hostShownBot = false
         if (this.shownBot !== null) outgoing = { ...request, params: { botId: null } }

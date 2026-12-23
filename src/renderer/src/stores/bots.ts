@@ -33,6 +33,7 @@ import {
   type BotCheckFolderResult,
   type BotDraft,
   type BotGrant,
+  type BotGrantRef,
   type BotMemoryProposal,
   type BotSpaceList,
   type BotWorkspaceEntry,
@@ -72,6 +73,7 @@ import {
   hostOfBotKey,
   learnBotHost,
   learnBotRequestHost,
+  relinkBotWork,
 } from '@renderer/lib/host'
 import { avatarPackHostKey, useAvatarPacksStore } from './avatar-packs'
 import {
@@ -432,6 +434,8 @@ interface BotsStore {
   detachSession(sessionId: string): Promise<boolean>
   copyAsMySession(sessionId: string, botId?: string | null): Promise<SessionSummary>
   configureChannel(channelKey: string, config: Partial<BotChannelConfig>): Promise<BotChannelView>
+  /** Lets an authorization an update raised take effect, once the user confirmed it. */
+  confirmGrant(botId: string, grant: BotGrantRef): Promise<BotView>
   bindChannel(botId: string, channelKey: string, binding: BotChannelBindingPatch): Promise<BotView>
   /** Sends a group reply kept for the owner, with their own copy when given, or keeps it in Kettu. */
   answerChannelReply(
@@ -596,6 +600,13 @@ function seenFrom(home: string | null, request: BotRequest): BotRequest {
   const target = request.targetHostId
   if (target === null) return { ...request, targetHostId: home }
   return connectsTo(target) ? request : { ...request, targetHostId: null }
+}
+
+/** Points the work another host sent here at that host's Bot, once its requests are known. */
+function relinkSentWork(hostId: string | null): void {
+  if (hostId === null) return
+  const sessions = useSessionsStore.getState()
+  sessions.upsertMany(relinkBotWork(Object.values(sessions.byId)), { hydrated: true })
 }
 
 /** Ensures a `BotView` and its same-host Bot ID references carry `hostId`'s renderer scope. */
@@ -1093,6 +1104,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
     )
     if (hostId === null) applyChannelsUpdate(set, () => nextChannels)
     else set((state) => ({ remoteChannels: { ...state.remoteChannels, [hostId]: nextChannels } }))
+    relinkSentWork(hostId)
   },
 
   async refreshTargets(home = null, options) {
@@ -1639,6 +1651,13 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
     return bot
   },
 
+  async confirmGrant(botId, grant) {
+    const home = get().homes[botId] ?? botHost(botId)
+    const bot = scopeBotView(home, await hostAt(home, 'bots.grantConfirm', { botId, grant }))
+    get().receiveBot(bot, home)
+    return bot
+  },
+
   async answerChannelReply(botId, replyId, action, text) {
     const home = get().homes[botId] ?? botHost(botId)
     const bot = scopeBotView(
@@ -1981,6 +2000,7 @@ export const useBotsStore = create<BotsStore>()((set, get) => ({
       requestsById: { ...state.requestsById, [seen.id]: seen },
       syncedAt: { ...state.syncedAt, [resolvedHost ?? '']: Date.now() },
     }))
+    relinkSentWork(resolvedHost)
   },
 
   receiveRequestsRemoved(botId, requestIds, hostId = botHost(botId)) {

@@ -1,13 +1,17 @@
 // Consolidated HostAdmin exposure and remote trust boundary tests.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { HOST_METHODS } from '@shared/agent-host'
 import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { HostAdminEvent, HostSettingsPart } from '@shared/remote/host-admin'
 import { PortRequestError } from '@shared/port-rpc'
+import { MAX_MESSAGE } from '@shared/remote/channel'
 import {
   HostAdmin,
+  PRINT_PDF_MAX_BYTES,
+  foundProgram,
   runnableProgram,
   type AdminRemote,
   type AdminStorage,
@@ -728,6 +732,33 @@ describe('host-admin-remote', () => {
       })
     })
 
+    it('refuses every caller but the host itself to disconnect a device', async () => {
+      const settings = await SettingsStore.load(dir)
+      settings.update({ remote: { webRemoteAdmin: true } })
+      const refused = {
+        error: { code: 'forbidden', message: enMain.hostAdmin.disconnectHostOnly },
+      }
+      const guest = '00000000000000000000000000000000'
+      // A Bot or an agent of another computer calls as that computer's paired app or daemon does.
+      const callers = [CALLER_ID, OTHER_ID, ANDROID_ID, HARMONY_ID, DESKTOP_ID, DAEMON_ID, guest]
+      for (const options of [{}, { remotePair: true, allowWebRemoteAdmin: true }]) {
+        const { admin } = createAdmin(settings, {}, options)
+        for (const caller of callers) {
+          for (const id of [caller, caller === OTHER_ID ? CALLER_ID : OTHER_ID]) {
+            expect(
+              await admin.answer(caller, 'remote.disconnectDevice', { id }),
+              `${caller} asks for ${id}`,
+            ).toEqual(refused)
+          }
+        }
+        expect(await admin.answer(null, 'remote.disconnectDevice', { id: OTHER_ID })).toMatchObject(
+          { error: { code: 'invalid_params' } },
+        )
+      }
+      // The agent host, which this computer's agents, Bots and plugins call, knows no such method.
+      expect(HOST_METHODS.filter((method) => /disconnectDevice/i.test(method))).toEqual([])
+    })
+
     it('delivers discovery requests to online native mobile and desktop clients while excluding web and daemon clients', async () => {
       const settings = await SettingsStore.load(dir)
       const pending: DiscoveryRequestEvent = {
@@ -1081,6 +1112,45 @@ describe('host-admin-remote', () => {
       expect(Object.keys(zhMain.hostAdmin).sort()).toEqual(Object.keys(enMain.hostAdmin).sort())
     })
 
+    it('skips only a later release, or none, and only where the host can', async () => {
+      const settings = await SettingsStore.load(dir)
+      const status = { current: '0.1.65', skipped: null, state: { kind: 'idle', checkedAt: null } }
+      const skip = vi.fn(() => status as never)
+      const updates = {
+        getStatus: () => status as never,
+        check: async () => status as never,
+        download: async () => {},
+        cancel: () => {},
+        restart: () => {},
+        dismiss: () => {},
+      }
+      const { admin } = createAdmin(settings, {}, { updates: { ...updates, skip } })
+      expect(
+        'result' in (await admin.answer(CALLER_ID, 'updates.skip', { version: 'v0.1.67' })),
+      ).toBe(true)
+      expect('result' in (await admin.answer(CALLER_ID, 'updates.skip', { version: null }))).toBe(
+        true,
+      )
+      expect(skip.mock.calls).toEqual([['0.1.67'], [null]])
+      for (const params of [
+        undefined,
+        {},
+        { version: 7 },
+        { version: '../x' },
+        { version: '0.1.65' },
+      ]) {
+        expect(await admin.answer(CALLER_ID, 'updates.skip', params)).toMatchObject({
+          error: { code: 'invalid_params' },
+        })
+      }
+      expect(skip).toHaveBeenCalledTimes(2)
+
+      const old = createAdmin(settings, {}, { updates })
+      expect(
+        'error' in (await old.admin.answer(CALLER_ID, 'updates.skip', { version: '0.1.67' })),
+      ).toBe(true)
+    })
+
     it('routes updates.releaseNotesRange, validates params, and falls back to single-version notes', async () => {
       const settings = await SettingsStore.load(dir)
       const releaseNotesRange = vi.fn(async () => ({
@@ -1355,23 +1425,7 @@ describe('host-admin-remote', () => {
       }
       const scan = vi.fn(async () => scanResult)
       const clean = vi.fn(async () => cleanResult)
-      const pruneResult = {
-        prunedAt: 1_700_000_002_000,
-        retentionDays: 14,
-        prunedSessionIds: ['bw-old'],
-        prunedThreadCount: 2,
-        reclaimedPages: 4,
-        beforeThreadsBytes: 1024,
-        afterThreadsBytes: 512,
-        freedBytes: 512,
-        scan: { ...scanResult, protectedBytes: 512, totalBytes: 1536 },
-      }
-      const pruneArchivedBotWork = vi.fn(async () => pruneResult)
-      const { admin } = createAdmin(
-        settings,
-        {},
-        { storage: { scan, clean, pruneArchivedBotWork } },
-      )
+      const { admin } = createAdmin(settings, {}, { storage: { scan, clean } })
 
       const scanned = await admin.answer(CALLER_ID, 'storage.scan', undefined)
       expect(scanned).toEqual({ result: scanResult })
@@ -1395,27 +1449,12 @@ describe('host-admin-remote', () => {
       }
       expect(clean).toHaveBeenCalledTimes(1)
 
-      expect(await admin.answer(CALLER_ID, 'storage.pruneArchivedBotWork', undefined)).toEqual({
-        result: pruneResult,
-      })
-      expect(pruneArchivedBotWork).toHaveBeenLastCalledWith(undefined)
-      expect(
-        await admin.answer(CALLER_ID, 'storage.pruneArchivedBotWork', { retentionDays: 30 }),
-      ).toEqual({ result: pruneResult })
-      expect(pruneArchivedBotWork).toHaveBeenLastCalledWith({ retentionDays: 30 })
-      for (const bad of [
-        { retentionDays: 0 },
-        { retentionDays: -1 },
-        { retentionDays: 366 },
-        { retentionDays: 14.5 },
-        { retentionDays: '14' },
-        'bad',
-      ]) {
-        expect(await admin.answer(CALLER_ID, 'storage.pruneArchivedBotWork', bad)).toMatchObject({
-          error: { code: 'invalid_params' },
-        })
+      // An older paired computer or client may still ask for what 0.1.96 and earlier offered.
+      for (const params of [undefined, { retentionDays: 1 }]) {
+        expect(
+          await admin.answer(CALLER_ID, 'storage.pruneArchivedBotWork' as never, params),
+        ).toMatchObject({ error: { code: 'unknown_method' } })
       }
-      expect(pruneArchivedBotWork).toHaveBeenCalledTimes(2)
 
       const withoutStorage = createAdmin(settings, {}, { storage: null })
       expect(await withoutStorage.admin.answer(CALLER_ID, 'storage.scan', undefined)).toMatchObject(
@@ -1427,9 +1466,6 @@ describe('host-admin-remote', () => {
         await withoutStorage.admin.answer(CALLER_ID, 'storage.clean', {
           categories: ['rotatedLogs'],
         }),
-      ).toMatchObject({ error: { code: 'unavailable' } })
-      expect(
-        await withoutStorage.admin.answer(CALLER_ID, 'storage.pruneArchivedBotWork', undefined),
       ).toMatchObject({ error: { code: 'unavailable' } })
     })
 
@@ -1968,6 +2004,20 @@ describe('host-admin-remote', () => {
       expect(settings.get().agents.harn).toBeUndefined()
     })
 
+    it('names only the program the agent host found for a picked one that is gone (#9421)', () => {
+      const path = '/opt/old/codex'
+      const gone = (found: string | null) => [
+        {
+          harnessId: 'codex' as const,
+          reason: { kind: 'cannot-run' as const, why: '', missing: { path, found } },
+        },
+      ]
+      expect(foundProgram(gone('/usr/local/bin/codex'), 'codex')).toBe('/usr/local/bin/codex')
+      expect(foundProgram(gone('/usr/local/bin/codex'), 'pi')).toBeNull()
+      expect(foundProgram(gone(null), 'codex')).toBeNull()
+      expect(foundProgram([{ harnessId: 'codex', reason: null }], 'codex')).toBeNull()
+    })
+
     it('accepts .cjs/.js/.mjs agent scripts (including 0644 on POSIX and win32) while keeping shell selection strict (#7495)', async () => {
       const settings = await SettingsStore.load(dir)
       const { admin } = createAdmin(settings)
@@ -2101,6 +2151,27 @@ describe('host-admin-remote', () => {
       await expect(
         admin.answer(OTHER_ID, 'artifacts.printPdf', { id: 'art_html', version: 1 }),
       ).resolves.toEqual({ result: pdf.toString('base64') })
+
+      const largest = Buffer.alloc(PRINT_PDF_MAX_BYTES)
+      const tooLarge = Buffer.alloc(PRINT_PDF_MAX_BYTES + 1)
+      const encode = vi.spyOn(tooLarge, 'toString')
+      const sized = createAdmin(
+        settings,
+        {},
+        { printPdf: async (id) => (id === 'art_largest' ? largest : tooLarge) },
+      )
+      const fits = await sized.admin.answer(OTHER_ID, 'artifacts.printPdf', {
+        id: 'art_largest',
+        version: 1,
+      })
+      expect(JSON.stringify(fits).length).toBeLessThan(MAX_MESSAGE)
+      expect(fits).toHaveProperty('result')
+      await expect(
+        sized.admin.answer(OTHER_ID, 'artifacts.printPdf', { id: 'art_huge', version: 1 }),
+      ).resolves.toMatchObject({
+        error: { code: 'unsupported', message: enMain.hostAdmin.pdfTooLarge },
+      })
+      expect(encode).not.toHaveBeenCalled()
 
       await expect(
         admin.answer(OTHER_ID, 'artifacts.printPdf', { id: 'art_canvas', version: 1 }),

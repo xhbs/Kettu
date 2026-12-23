@@ -10,6 +10,7 @@ import {
 import {
   ArrowDown01Icon,
   ArrowRight01Icon,
+  Database01Icon,
   MoreHorizontalIcon,
   RefreshIcon,
   Timer02Icon,
@@ -29,10 +30,11 @@ import {
   McpToolChangesDialog,
   McpToolChangesTag,
 } from '@renderer/features/marketplace/mcp-tool-changes'
-import type { LastRequest } from '@shared/model-requests'
+import { cacheHitShare, type LastRequest } from '@shared/model-requests'
 import {
   authoritativeExpiry,
   cacheHitOf,
+  shownCacheHitShare,
   turnCacheHitOf,
   type CacheExpiry,
   type CacheHit,
@@ -101,6 +103,7 @@ import { limitPercent, shownPercent, type LimitView } from '@renderer/lib/plan-l
 import { menuCollisionPadding } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
+import { rowGlide } from '@renderer/lib/row-glide'
 import { refreshExternalQuotas } from '@renderer/stores/external-quotas'
 import { prefersReducedMotion, useSettingsStore } from '@renderer/stores/settings'
 import { useThreadsStore } from '@renderer/stores/threads'
@@ -125,6 +128,8 @@ import {
   type PlanLimitGroup,
   type PlanLimitItem,
 } from './plan-limit-groups'
+
+const glideServers = rowGlide('.kettu-ctx__mcp-row', ':has(.kettu-ctx__mcp-more[data-popup-open])')
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
@@ -389,9 +394,20 @@ function CachePart({
 /** A usage level's place among the four colors the context ring and the plan bars share. */
 const METER = { low: 'ok', medium: 'mid', high: 'high', critical: 'full' } as const
 
+/** The share `shownCacheHitShare` gives for the session, remembering the one it gave before. */
+function useShownCacheHit(sessionId: string, lastRequest: LastRequest | null | undefined) {
+  const [shown, setShown] = useState<{ sessionId: string; share: number | null }>({
+    sessionId,
+    share: null,
+  })
+  const share = shownCacheHitShare(lastRequest, shown.sessionId === sessionId ? shown.share : null)
+  if (shown.sessionId !== sessionId || shown.share !== share) setShown({ sessionId, share })
+  return share
+}
+
 /**
- * How much of the context is used, as a ring and its percentage, and a plan limit nearing its end
- * before them, on the composer's tray. It opens a compact context usage card with a progress bar
+ * How much of the context is used, as a ring and its percentage, and before them a plan limit
+ * nearing its end and, when chosen, the latest request's cache hit, on the composer's tray. It opens a compact context usage card with a progress bar
  * and optional breakdown, followed by the session's tokens and the plan's limits.
  */
 export function ContextButton({
@@ -407,6 +423,7 @@ export function ContextButton({
   live,
   estimates,
   usage,
+  lastRequest,
   context,
   limits,
   holding,
@@ -434,6 +451,8 @@ export function ContextButton({
   live: boolean
   estimates?: boolean
   usage: SessionUsage | null
+  /** Latest main-thread request, whose cache hit the tray can show. */
+  lastRequest?: LastRequest | null
   context?: ContextReport
   limits: PlanLimit[]
   /** Of `limits`, those that hold this session's model back, which the tray warns about. */
@@ -464,6 +483,9 @@ export function ContextButton({
   // The reset time matters on the tray only once the limit is used up.
   const resetText = activeLimit?.state === 'reached' ? quotaReset : null
   const hasContext = showContext && usage !== null
+  const cacheHit = useShownCacheHit(sessionId, lastRequest)
+  const hasCacheHit = indicators.includes('cacheHit') && cacheHit !== null
+  const cacheHitText = t('usage.lastRequest.cacheHit', { percent: hitPercent(cacheHit) })
   const cached = useUsageStore((s) => s.context[sessionId])
   const sidePanelAvailable = useViewStore(
     (s) => s.main.kind !== 'bot' && !isBotBoardPanel(s, sessionId),
@@ -481,7 +503,7 @@ export function ContextButton({
   useEffect(() => {
     if (readNow && key) loadContext(sessionId, key)
   }, [readNow, sessionId, key])
-  if (!hasContext && !hasQuota) return null
+  if (!hasContext && !hasQuota && !hasCacheHit) return null
   const share = !pending && shown && shown.size > 0 ? shown.used / shown.size : 0
   const tone = pending ? 'low' : contextTone(share)
   const percent = Math.round(share * 100)
@@ -520,6 +542,7 @@ export function ContextButton({
           ].join(' · ')
         : undefined
   const ariaParts: string[] = []
+  if (hasCacheHit) ariaParts.push(cacheHitText)
   if (hasQuota && activeLimit && quotaPercent !== null) {
     ariaParts.push(
       t(limitView === 'left' ? 'usage.limits.left' : 'usage.limits.used', {
@@ -574,6 +597,12 @@ export function ContextButton({
             />
           }
         >
+          {hasCacheHit && (
+            <span className="kettu-tray-hit" title={cacheHitText}>
+              <Glyph icon={Database01Icon} size={13} />
+              <span className="tabular kettu-tray-hit__percent">{hitPercent(cacheHit)}</span>
+            </span>
+          )}
           {hasQuota && activeLimit && quotaPercent !== null && (
             <span
               className="kettu-tray-quota"
@@ -821,7 +850,7 @@ function McpServersPart({
         <Collapsible open={expanded} className="kettu-ctx__mcp-panel">
           <CollapsibleContent className="kettu-ctx__collapse">
             <div className="kettu-ctx__collapse-inner">
-              <ul id={listId} className="kettu-ctx__mcp-list">
+              <ul ref={glideServers} id={listId} className="kettu-ctx__mcp-list">
                 {servers.map((server) => (
                   <McpServerRow
                     key={server.serverId}
@@ -1500,8 +1529,7 @@ function UsageLines({ sessionId, usage }: { sessionId: string; usage: SessionUsa
   const sessionHit =
     totals && totals.cacheRead !== null && sessionInput > 0 ? totals.cacheRead / sessionInput : null
   const lastInput = last ? (last.input ?? 0) + (last.cacheRead ?? 0) + (last.cacheWrite ?? 0) : 0
-  const lastHit =
-    last && last.cacheRead !== null && lastInput > 0 ? last.cacheRead / lastInput : null
+  const lastHit = last ? cacheHitShare(last) : null
   const sessionBlock = session && (
     <UsageBlock
       label={t('usage.context.session')}
@@ -1957,7 +1985,11 @@ function PlanLimits({
           <span className="whitespace-nowrap">{t('usage.limits.title')}</span>
           <PlanViewToggle />
         </span>
-        {plan && <span className="kettu-ctx__tier">{plan}</span>}
+        {plan && (
+          <span className="kettu-ctx__tier" title={plan}>
+            {plan}
+          </span>
+        )}
       </div>
       <PlanLimitGroups limits={limits} holding={holding} />
     </div>
@@ -2185,7 +2217,11 @@ export function PlanPart({
           <span>{t('usage.limits.title')}</span>
           <PlanViewToggle />
         </span>
-        {plan && <span className="kettu-ctx__tier">{plan}</span>}
+        {plan && (
+          <span className="kettu-ctx__tier" title={plan}>
+            {plan}
+          </span>
+        )}
       </div>
       <PlanLimitGroups limits={limits} holding={holding} />
     </div>

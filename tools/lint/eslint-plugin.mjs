@@ -6,6 +6,10 @@
 //    a returned object, array or collection; with useShallow, which compares one level deep with
 //    Object.is, it is a new reference inside the returned object or array.
 // 3. no-hook-as-state: no hook passed where React calls a function as an initializer or updater.
+// 4. no-unguarded-window-contents: no use of a window's webContents in main without checking that
+//    both are alive, which throws "Object has been destroyed" and ends the app.
+// 5. no-raw-error-text: no caught error turned into text by hand in the renderer. A failed host
+//    request rejects with a plain object, which String() shows as "[object Object]".
 import { colorLiteralMessage, findColorLiterals } from './color-literals.mjs'
 
 /** @type {import('eslint').Rule.RuleModule} */
@@ -780,10 +784,162 @@ const noHookAsState = {
   },
 }
 
+// Registering a listener is plain JavaScript, which a destroyed page does not reject.
+const LISTENER_METHODS = new Set(['on', 'once', 'off', 'setWindowOpenHandler'])
+// A view's page, which is not a window's: the browser's tabs and overlay own and check those.
+const VIEW_NAME_RE = /view$/i
+
+/** @type {import('eslint').Rule.RuleModule} */
+const noUnguardedWindowContents = {
+  meta: {
+    type: 'problem',
+    docs: {
+      description: "Disallow using a window's webContents without checking that both are alive",
+    },
+    schema: [],
+    messages: {
+      unguarded:
+        'A window can outlive its webContents, and using either once destroyed throws and ends the app. Read it with liveContents(window) from src/main/live-contents.ts, or keep it in a const as the window is created.',
+    },
+  },
+  create(context) {
+    return {
+      /** @param {any} node */
+      MemberExpression(node) {
+        if (node.computed || node.property.name !== 'webContents') return
+        const owner = unwrapExpression(node.object)
+        const name = owner?.type === 'MemberExpression' ? owner.property.name : owner?.name
+        if (typeof name === 'string' && VIEW_NAME_RE.test(name)) return
+        let child = node
+        let parent = node.parent
+        while (
+          parent.type === 'ChainExpression' ||
+          parent.type === 'TSNonNullExpression' ||
+          parent.type === 'TSAsExpression'
+        ) {
+          child = parent
+          parent = parent.parent
+        }
+        if (parent.type === 'VariableDeclarator' && parent.init === child) return
+        if (
+          parent.type === 'MemberExpression' &&
+          parent.object === child &&
+          !parent.computed &&
+          LISTENER_METHODS.has(parent.property.name)
+        ) {
+          return
+        }
+        context.report({ node, messageId: 'unguarded' })
+      },
+    }
+  },
+}
+
+/**
+ * Whether a name is bound to what was thrown or rejected: a catch clause's parameter, or the first
+ * parameter of a callback given to `.catch()` or as the second argument of `.then()`.
+ * @param {any} variable
+ */
+function isCaught(variable) {
+  const def = variable?.defs[0]
+  if (def?.type === 'CatchClause') return def.node.param === def.name
+  if (def?.type !== 'Parameter' || !isFunction(def.node)) return false
+  if (def.node.params[0] !== def.name) return false
+  const call = def.node.parent
+  if (call?.type !== 'CallExpression') return false
+  const method = memberCall(call)?.method
+  return (
+    (method === 'catch' && call.arguments[0] === def.node) ||
+    (method === 'then' && call.arguments[1] === def.node)
+  )
+}
+
+/**
+ * What an expression turns into text: `x` of `String(x)`, `x.toString()`, `${x}` alone and
+ * `'' + x`, or null for any other expression.
+ * @param {any} raw
+ * @returns {any}
+ */
+function stringified(raw) {
+  const expr = unwrapExpression(raw)
+  if (expr?.type === 'TemplateLiteral') {
+    return expr.expressions.length === 1 ? unwrapExpression(expr.expressions[0]) : null
+  }
+  if (expr?.type === 'BinaryExpression' && expr.operator === '+') {
+    return isStringExpression(expr.left) ? unwrapExpression(expr.right) : null
+  }
+  if (expr?.type !== 'CallExpression') return null
+  const callee = unwrapExpression(expr.callee)
+  if (callee?.type === 'Identifier' && callee.name === 'String') {
+    return unwrapExpression(expr.arguments[0])
+  }
+  const member = memberCall(expr)
+  return member?.method === 'toString' ? member.receiver : null
+}
+
+/** @type {import('eslint').Rule.RuleModule} */
+const noRawErrorText = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Disallow turning a caught error into text without errorMessage' },
+    schema: [],
+    messages: {
+      raw: 'A failed host request rejects with a plain object, which this shows as "[object Object]". Use errorMessage(error) from @renderer/lib/host, errorLogSummary(error) in a log line, or formatPortErrorMessage(error) from @shared/port-rpc on a page that cannot load the window\'s strings.',
+    },
+  },
+  create(context) {
+    const { sourceCode } = context
+    /** Fallbacks reported with the conditional they are in. @type {Set<any>} */
+    const reported = new Set()
+
+    /** @param {any} node @param {any} raw */
+    function checkText(node, raw) {
+      const value = unwrapExpression(raw)
+      if (value?.type !== 'Identifier' || reported.has(value)) return
+      if (!isCaught(findVariable(sourceCode.getScope(value), value.name))) return
+      context.report({ node, messageId: 'raw' })
+    }
+
+    return {
+      // `x instanceof Error ? x.message : String(x)`, whatever x is.
+      /** @param {any} node */
+      ConditionalExpression(node) {
+        const test = unwrapExpression(node.test)
+        if (test.type !== 'BinaryExpression' || test.operator !== 'instanceof') return
+        if (test.right.type !== 'Identifier' || test.right.name !== 'Error') return
+        const subject = sourceCode.getText(unwrapExpression(test.left))
+        let shown = unwrapExpression(node.consequent)
+        if (shown.type === 'LogicalExpression') shown = unwrapExpression(shown.left)
+        if (shown.type !== 'MemberExpression' || shown.property.name !== 'message') return
+        if (sourceCode.getText(unwrapExpression(shown.object)) !== subject) return
+        const fallback = stringified(node.alternate)
+        if (!fallback || sourceCode.getText(fallback) !== subject) return
+        reported.add(fallback)
+        context.report({ node, messageId: 'raw' })
+      },
+      CallExpression(node) {
+        const value = stringified(node)
+        if (value) checkText(node, value)
+      },
+      TemplateLiteral(node) {
+        if (node.parent.type === 'TaggedTemplateExpression') return
+        for (const expression of node.expressions) checkText(expression, expression)
+      },
+      BinaryExpression(node) {
+        if (node.operator !== '+') return
+        if (isStringExpression(node.left)) checkText(node.right, node.right)
+        if (isStringExpression(node.right)) checkText(node.left, node.left)
+      },
+    }
+  },
+}
+
 export const rules = {
   'no-color-literals': noColorLiterals,
   'no-unstable-store-selector': noUnstableStoreSelector,
   'no-hook-as-state': noHookAsState,
+  'no-unguarded-window-contents': noUnguardedWindowContents,
+  'no-raw-error-text': noRawErrorText,
 }
 
 export default { meta: { name: 'kettu' }, rules }

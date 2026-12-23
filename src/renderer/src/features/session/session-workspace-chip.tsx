@@ -59,9 +59,12 @@ import {
 } from '@renderer/lib/workspace-popover'
 import { useProjectsStore } from '@renderer/stores/projects'
 import { runProjectScriptInTerminal, SCRIPT_ICON_GLYPH } from './project-scripts'
+import { rowGlide } from '@renderer/lib/row-glide'
 import { useSessionWorkspaceModel, type SessionWorkspaceModel } from './session-header-hooks'
 import { TurnDots } from './turn-dots'
 import { WORKTREE_ICON } from './worktree/worktree-icon'
+
+const glideTargets = rowGlide('.ks-workspace-open-item')
 
 function ScriptIcon({ icon, size = 14 }: { icon?: ProjectScriptIcon; size?: number }) {
   return (
@@ -361,12 +364,20 @@ export function SessionWorkspacePopoverContent({
     toast(t('session:workspace.scripts.deleted', { name: script.name }), {
       label: t('sidebar:row.undo'),
       onClick: () => {
-        if (model.ownerProjectPath) {
-          void useProjectsStore
-            .getState()
-            .update(model.ownerProjectPath, { scripts: previous })
-            .catch((failure: unknown) => toast(errorMessage(failure)))
-        }
+        const owner = model.ownerProjectPath
+        if (!owner) return
+        // Only this script comes back; the others stay as they are by now.
+        const store = useProjectsStore.getState()
+        const now = store.projects.find((item) => item.path === owner)?.scripts ?? []
+        if (now.some((item) => item.id === script.id)) return
+        const scripts = now.toSpliced(
+          previous.findIndex((item) => item.id === script.id),
+          0,
+          script,
+        )
+        void store
+          .update(owner, { scripts })
+          .catch((failure: unknown) => toast(errorMessage(failure)))
       },
     })
   }
@@ -629,7 +640,7 @@ export function SessionWorkspacePopoverContent({
           </div>
 
           {pickerOpen && (
-            <div className="ks-workspace-open-list" data-workspace-open-list="">
+            <div ref={glideTargets} className="ks-workspace-open-list" data-workspace-open-list="">
               <div className="ks-workspace-open-list__group">
                 <div className="ks-workspace-open-list__label">
                   {t('session:workspace.openIn.groupFileManager')}

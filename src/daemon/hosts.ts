@@ -17,10 +17,6 @@ import type {
 
 import type { HostEvent } from '@shared/agent-host'
 import type { BotRemoteAnswer, BotRemoteCall } from '@shared/bots'
-import type {
-  ArchivedBotWorkPruneOptions,
-  ArchivedBotWorkPruneSummary,
-} from '@shared/storage-cleanup'
 import {
   DEVICE_CALL_TIMEOUT_MS,
   type DeviceCall,
@@ -275,9 +271,11 @@ export interface HostsOptions {
   /** Keeps a Bot webhook entry's secret in the key store, or clears it; null once it holds it. */
   botWebhookSecret?(entryId: unknown, value: unknown): Promise<string | null>
   botChannelSecret?(connectionId: unknown, values: unknown): Promise<string | null>
-  providerKey?(providerId: unknown, value: unknown): Promise<string | null>
+  providerKey?(providerId: unknown, value: unknown, addresses: unknown): Promise<string | null>
   /** The agent host's first start found the programs of these harnesses; the daemon adds their agents. */
   firstStart?(harnesses: unknown): void
+  /** The user started a session with this agent, or switched one to it. */
+  agentUsed?(agentId: unknown): void
   /** The themes plugins bring changed, so the daemon reads them again. */
   pluginThemes?(): void
   /** The host's X25519 private key, in base64, for the remote host alone. */
@@ -476,11 +474,6 @@ export class Hosts {
     (result: { ok: boolean; error?: string }) => void
   >()
   private nextRebuildSearchId = 1
-  private readonly pruneBotWorkRequests = new Map<
-    number,
-    (result: { ok: boolean; summary?: ArchivedBotWorkPruneSummary; error?: string }) => void
-  >()
-  private nextPruneBotWorkId = 1
   private readonly ownRelayCaps: OwnRelayCapabilities
 
   constructor(private readonly options: HostsOptions) {
@@ -1121,41 +1114,6 @@ export class Hosts {
     })
   }
 
-  /** Asks agent-host to prune expired archived `bot_work` history safely beyond retention. */
-  pruneArchivedBotWork(
-    options?: ArchivedBotWorkPruneOptions,
-    timeoutMs = 120_000,
-  ): Promise<ArchivedBotWorkPruneSummary> {
-    if (this.agent.state !== 'ready') {
-      return Promise.reject(new Error('Agent host is not ready'))
-    }
-    const requestId = this.nextPruneBotWorkId++
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pruneBotWorkRequests.delete(requestId)
-        reject(new Error(`Archived bot_work retention prune timed out after ${timeoutMs} ms`))
-      }, timeoutMs)
-      this.pruneBotWorkRequests.set(requestId, (result) => {
-        clearTimeout(timer)
-        if (result.ok && result.summary) resolve(result.summary)
-        else reject(new Error(result.error ?? 'Failed to prune archived bot_work history'))
-      })
-      if (
-        !this.agent.post({
-          type: 'host:storage-prune-bot-work-request',
-          requestId,
-          ...(options ? { options } : {}),
-        })
-      ) {
-        this.pruneBotWorkRequests.get(requestId)?.({
-          ok: false,
-          error: 'Agent host is not ready',
-        })
-        this.pruneBotWorkRequests.delete(requestId)
-      }
-    })
-  }
-
   /** 经 agent-host 调用指定第三方同步后端插件的 `sync.*` 事件处理器。 */
   invokePluginSyncBackend(
     call: PluginSyncBackendCall,
@@ -1455,6 +1413,7 @@ export class Hosts {
       isCustomDir: customDir !== null,
       freeBytes,
       requireConfirm: inbox.requireConfirm,
+      canAsk: false,
       minFreeBytes: inbox.minFreeBytes,
       activeTransfers: 0,
       recent: [...this.recentInboxItems],
@@ -2731,6 +2690,9 @@ export class Hosts {
       case 'host:first-start':
         this.options.firstStart?.(message.harnesses)
         break
+      case 'host:agent-used':
+        this.options.agentUsed?.(message.agentId)
+        break
       case 'host:sessions-ended':
         if (isStringList(message.sessionIds)) {
           this.terminal.post({
@@ -3001,7 +2963,7 @@ export class Hosts {
           const run = this.options.providerKey
           void (
             run
-              ? run(message.providerId, message.value)
+              ? run(message.providerId, message.value, message.addresses)
               : Promise.resolve('The daemon keeps no API keys for model providers.')
           ).then((error) => this.agent.post({ type: 'provider-key-result', callId, error }))
         }
@@ -3159,18 +3121,6 @@ export class Hosts {
         }
         break
       }
-      case 'host:storage-prune-bot-work': {
-        const resolve = this.pruneBotWorkRequests.get(message.requestId)
-        if (resolve) {
-          this.pruneBotWorkRequests.delete(message.requestId)
-          resolve({
-            ok: message.ok,
-            ...(message.summary ? { summary: message.summary } : {}),
-            ...(message.error ? { error: message.error } : {}),
-          })
-        }
-        break
-      }
       default:
         log.warn(`Ignored unknown message "${(message as { type: string }).type}"`)
     }
@@ -3317,10 +3267,6 @@ export class Hosts {
       answer({ ok: false, error: 'Agent host exited' })
     }
     this.rebuildSearchRequests.clear()
-    for (const answer of [...this.pruneBotWorkRequests.values()]) {
-      answer({ ok: false, error: 'Agent host exited' })
-    }
-    this.pruneBotWorkRequests.clear()
     if (this.pluginSyncBackends.length > 0) {
       this.pluginSyncBackends = []
       this.options.pluginSyncBackendsChanged?.()

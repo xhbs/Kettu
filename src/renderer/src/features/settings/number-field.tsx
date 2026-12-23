@@ -12,6 +12,7 @@ import {
 } from '@shared/number-field'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Popover, PopoverContent } from '@renderer/components/ui/popover'
+import { GlideHighlight } from '@renderer/components/glide-highlight'
 import { cn } from '@renderer/lib/utils'
 
 export interface NumberFieldProps {
@@ -97,8 +98,13 @@ export function NumberField({
 
   const toggleMenu = () => {
     if (disabled) return
-    if (open) closeMenu()
-    else openMenu()
+    if (open) {
+      closeMenu()
+      return
+    }
+    // The input's key handler drives the menu, and the arrow button never takes focus.
+    inputRef.current?.focus()
+    openMenu()
   }
 
   const selectPreset = (next: number | null) => {
@@ -294,6 +300,7 @@ export function NumberField({
         >
           <div className="k-numfield-menu__range">{rangeLabel}</div>
           <div id={listboxId} role="listbox" aria-label={label} className="k-numfield-menu__list">
+            <GlideHighlight className="k-numfield-menu__glide" />
             {items.map((item, index) => {
               const selected = item.value === value
               const highlighted = index === activeIndex

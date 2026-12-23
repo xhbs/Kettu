@@ -79,6 +79,8 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 export interface ReadKiloProfileOptions {
   platform?: Platform
   spawn?: VendorSpawnFn
+  /** Picks the port the server is told to listen on; tests pass one already listening. */
+  pickPort?: () => Promise<number>
 }
 
 export async function readKiloProfile(
@@ -87,11 +89,11 @@ export async function readKiloProfile(
   env: NodeJS.ProcessEnv,
   options: ReadKiloProfileOptions = {},
 ): Promise<VendorUsage | null> {
-  const port = await freePort()
+  const port = await (options.pickPort ?? freePort)()
   const {
     file,
     args: spawnArgs,
-    shell,
+    windowsVerbatimArguments,
   } = vendorSpawnSpec(
     command,
     [
@@ -110,7 +112,7 @@ export async function readKiloProfile(
       env,
       stdio: 'ignore',
       windowsHide: true,
-      ...(shell ? { shell: true } : {}),
+      windowsVerbatimArguments,
     })
   } catch (error) {
     throw error instanceof Error ? error : new Error(String(error))
@@ -162,7 +164,7 @@ export async function readKiloProfile(
     stop.abort()
     server.off('exit', onExit)
     if (server.pid !== undefined && server.exitCode === null && server.signalCode === null) {
-      if (shell && process.platform === 'win32' && !options.spawn) {
+      if (windowsVerbatimArguments && process.platform === 'win32' && !options.spawn) {
         // On Windows, killing cmd.exe alone leaves the child `kilo serve` process running.
         void processControl('win32')
           .taskkill([server.pid])

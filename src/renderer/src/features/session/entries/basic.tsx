@@ -22,6 +22,7 @@ import { parseReplyRunNotice } from '@shared/terminal-agent'
 import {
   entryTextLineage,
   isKettuDividerEvent,
+  kettuEventFrom,
   parseAgyInlineWarning,
   sessionReportFrom,
   turnFailedNoticeState,
@@ -148,13 +149,14 @@ export const UserEntry = memo(function UserEntry({
     return <ReportLine from={report} ended={report.ended} end={end} className={animation} />
   }
   // Kettu's own nudge to the agent, such as a work session's request, resume, or retry, is an event.
-  if (entry.from?.event) {
+  const event = kettuEventFrom(entry)
+  if (entry.from && event) {
     return (
       <div className={cn('flex flex-col', animation)}>
-        {isKettuDividerEvent(entry.from.event) ? (
-          <KettuResumeDivider event={entry.from.event} content={entry.content} />
+        {isKettuDividerEvent(event) ? (
+          <KettuResumeDivider event={event} content={entry.content} />
         ) : (
-          <KettuEventLine from={entry.from} event={entry.from.event} />
+          <KettuEventLine from={entry.from} event={event} />
         )}
         {end && <TurnEndTag stopReason={end.stopReason} durationMs={end.durationMs} />}
       </div>
@@ -225,6 +227,7 @@ export const UserEntry = memo(function UserEntry({
         at={entry.at}
         device={entry.device}
         steered={entry.steered}
+        notice={runNotice !== null || genuiNotice !== null}
         end={end}
       />
     </div>
@@ -315,6 +318,7 @@ export const AgentEntry = memo(function AgentEntry({ sessionId, entryId }: Entry
                 markdown={entry.markdown}
                 streaming={entry.streaming}
                 textLineage={entryTextLineage(entry)}
+                bareJson
               />
             </ReplyContext>
           </EntryIdContext>
@@ -490,6 +494,15 @@ export const NoticeEntry = memo(function NoticeEntry({
       />
     )
   }
+  if (entry.restarted) {
+    return (
+      <Marker variant="separator" className={cn('text-xs', animation)}>
+        <MarkerContent>
+          {[entry.title, entry.description].filter(Boolean).join(' \u00b7 ')}
+        </MarkerContent>
+      </Marker>
+    )
+  }
   if (entry.configWarning) {
     return (
       <ConfigWarningEntry
@@ -547,6 +560,20 @@ const COMPACTION_KEY = {
   cancelled: 'cancelled',
 } as const
 
+/** One nobody asked for says so however it goes. */
+const IDLE_COMPACTION_KEY = {
+  in_progress: 'inProgressIdle',
+  completed: 'completedIdle',
+  failed: 'failedIdle',
+  cancelled: 'cancelledIdle',
+} as const
+
+/** A host newer than this client may name a trigger it does not know, which reads as none. */
+function compactionKey(status: keyof typeof COMPACTION_KEY, trigger: string | undefined) {
+  if (trigger === 'idle') return IDLE_COMPACTION_KEY[status]
+  return trigger === 'user' && status === 'completed' ? 'completedByUser' : COMPACTION_KEY[status]
+}
+
 /**
  * A compaction divides the thread: rules on both sides of a pill, which opens the summary when
  * there is one.
@@ -563,17 +590,17 @@ export const CompactionEntry = memo(function CompactionEntry({ sessionId, entryI
     <>
       <MarkerIcon className="grid size-3.5 place-items-center">
         {running ? (
-          <Spinner className="size-3.5 text-info" />
+          <Spinner data-running-mark className="size-3.5 text-info" />
         ) : (
           <HugeiconsIcon icon={Layers01Icon} strokeWidth={1.9} aria-hidden className="size-3.5" />
         )}
       </MarkerIcon>
       <MarkerContent className="ks-compaction-words">
         <span aria-hidden={!running} className={cn(running && 'shimmer')}>
-          {t('compaction.inProgress')}
+          {t(`compaction.${compactionKey('in_progress', entry.trigger)}`)}
         </span>
         <span aria-hidden={running}>
-          {t(`compaction.${COMPACTION_KEY[running ? 'completed' : entry.status]}`)}
+          {t(`compaction.${compactionKey(running ? 'completed' : entry.status, entry.trigger)}`)}
         </span>
       </MarkerContent>
     </>
@@ -602,7 +629,7 @@ export const CompactionEntry = memo(function CompactionEntry({ sessionId, entryI
           className="ks-compaction-summary mx-px mt-1.5 mb-px rounded-xl bg-card px-3.5 py-2.5 text-muted-foreground shadow-card"
           data-selectable=""
         >
-          <div className="mb-1 text-[10px] leading-4 font-medium tracking-[0.5px] uppercase">
+          <div className="mb-1 text-[calc(10px*var(--ui-scale))] leading-4 font-medium tracking-[0.5px] uppercase">
             {t('compaction.summary')}
           </div>
           <Markdown

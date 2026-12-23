@@ -87,6 +87,7 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
       clineHostPath: message.clineHostPath,
       mcpBridgePath: message.mcpBridgePath ?? null,
       mcpCommandPath: message.mcpCommandPath ?? null,
+      appImagePath: message.appImagePath ?? null,
       settings: message.settings,
       baseEnv: process.env,
       // A development run keeps its installs apart from the installed app's.
@@ -165,6 +166,7 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
             message.botChannelSecrets,
             message.providerKeys,
             message.providerKeysPlainText,
+            message.providerKeyAddresses,
           ),
         )
         break
@@ -372,21 +374,6 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
           if (!dispatched) {
             send({
               type: 'host:storage-rebuild-search',
-              requestId: message.requestId,
-              ok: false,
-              error: 'Agent host is not ready',
-            })
-          }
-        }
-        break
-      case 'host:storage-prune-bot-work-request':
-        if (Number.isSafeInteger(message.requestId)) {
-          const dispatched = withHost(
-            (h) => void h.pruneArchivedBotWork(message.requestId, message.options),
-          )
-          if (!dispatched) {
-            send({
-              type: 'host:storage-prune-bot-work',
               requestId: message.requestId,
               ok: false,
               error: 'Agent host is not ready',

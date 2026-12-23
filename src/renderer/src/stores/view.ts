@@ -39,6 +39,7 @@ import {
   reconcileProjectSortPreference,
   type ProjectSortMode,
 } from '@shared/project-sort'
+import { defaultAgentChoice, startingAgent } from '@shared/agent-availability'
 import { DEFAULT_SETTINGS } from '@shared/settings'
 import {
   readActivityViewCollapsed,
@@ -145,13 +146,15 @@ type PageView =
   | { kind: 'session'; sessionId: string }
   // The New session screen; the session is created on the first send. With `noProject`, in a
   // scratch folder of its own rather than the selected project; with `hostId`, on the host chosen
-  // before a project (null being this computer); with `parentId`, as a sub-session of that
+  // before a project (null being this computer); with `scratchFolder`, in that existing scratch
+  // folder instead of one of its own; with `parentId`, as a sub-session of that
   // session, in its project.
   | {
       kind: 'new'
       agentId: AgentId | null
       agentChosen?: boolean
       noProject: boolean
+      scratchFolder?: string
       hostId?: string | null
       parentId?: string
       botId?: string | null
@@ -240,17 +243,17 @@ export const MARKETPLACE_INSTALLED_TABS = [
   'workflows',
   'themes',
   'avatars',
+  'builtin',
 ] as const
 
 /** One kind tab of Installed. */
 export type MarketplaceInstalledTab = (typeof MARKETPLACE_INSTALLED_TABS)[number]
 
 /** Installed tabs of earlier versions that links may still name. */
-export type MarketplaceInstalledTabLink =
-  MarketplaceInstalledTab | 'overview' | 'commands' | 'builtin'
+export type MarketplaceInstalledTabLink = MarketplaceInstalledTab | 'overview' | 'commands'
 
-/** The `item` of Kettu's own tools page (Installed › MCP servers' first row). */
-export const MARKETPLACE_KETTU_TOOLS_ITEM = 'builtin:kettu'
+/** The `item` of the page Kettu's own tools had in earlier versions. */
+const MARKETPLACE_KETTU_TOOLS_ITEM = 'builtin:kettu'
 
 function isInstalledTab(value: unknown): value is MarketplaceInstalledTab {
   return (MARKETPLACE_INSTALLED_TABS as readonly unknown[]).includes(value)
@@ -263,16 +266,16 @@ export function readMarketplaceInstalledTab(value: unknown): MarketplaceInstalle
 
 /**
  * Maps a Marketplace route, old ones included, to the page it opens now: Updates opens Installed,
- * Built into Kettu opens Kettu's tools page from Installed › MCP servers, and an Installed tab
- * that no longer exists opens the last tab the user looked at.
+ * Built into Kettu opens its tab of Installed, and an Installed tab that no longer exists opens the
+ * last tab the user looked at.
  */
 export function resolveMarketplaceRoute(
   tab: MarketplaceTabLink | undefined,
   subtab: MarketplaceInstalledTabLink | undefined,
   lastInstalledTab: MarketplaceInstalledTab,
-): { tab: MarketplaceTab | undefined; subtab?: MarketplaceInstalledTab; item?: string } {
+): { tab: MarketplaceTab | undefined; subtab?: MarketplaceInstalledTab } {
   if (tab === 'builtin' || subtab === 'builtin') {
-    return { tab: 'installed', subtab: 'mcp', item: MARKETPLACE_KETTU_TOOLS_ITEM }
+    return { tab: 'installed', subtab: 'builtin' }
   }
   const next: MarketplaceTab | undefined = tab === 'updates' ? 'installed' : tab
   if (next !== 'installed') return { tab: next }
@@ -297,13 +300,23 @@ export interface SettingsPlace {
   item: string | null
 }
 
-/** What the window showed: Settings' page while it was open, else what the main area showed. */
-export type HistoryPlace = MainView | SettingsPlace
+/** A page of a Bot's settings as a place of the history. */
+export interface BotSettingsPlace {
+  kind: 'bot-settings'
+  botId: string
+  page: BotSettingsPageId
+}
+
+/**
+ * What the window showed: Settings' page while it was open, else a Bot's settings, else what the
+ * main area showed.
+ */
+export type HistoryPlace = MainView | SettingsPlace | BotSettingsPlace
 
 /**
  * A step of the history: what the window showed before a change, as much as the change replaced:
- * the page shown alone, the views of the panes it changed, the pane in focus, and Settings when
- * the change opened, closed or moved it. `place` names what showed, for the history's lists, and
+ * the page shown alone, the settings page a Bot showed on it, the views of the panes it changed,
+ * the pane in focus, and Settings when the change opened, closed or moved it. `place` names what showed, for the history's lists, and
  * `at` is when it was left.
  */
 export interface Step {
@@ -311,6 +324,7 @@ export interface Step {
   panes: { id: string; view: PaneView }[]
   focus: string
   settings?: ViewStore['settings']
+  botManage?: NonNullable<ViewStore['botManage']>
   place: HistoryPlace
   at: number
 }
@@ -431,6 +445,12 @@ export function isSingleTab(pane: SidePane | null | undefined): pane is SingleTa
   return !!pane && SINGLE_TABS.includes(pane)
 }
 
+const SURFACE_PANES: readonly SidePane[] = ['terminal', 'browser', 'devices', 'surfaces']
+
+function isSidePane(pane: SidePane): boolean {
+  return isDocKind(pane) || isSingleTab(pane) || SURFACE_PANES.includes(pane)
+}
+
 // No session id takes these forms, so New session's and task pages' panels have keys of their own.
 const NEW_SESSION_PANEL = DRAFT_BROWSER_PREFIX
 const NEW_SESSION_NO_PROJECT_PANEL = `${NEW_SESSION_PANEL}no-project:`
@@ -438,7 +458,7 @@ const LOCAL_PANEL_HOST = 'local'
 const TASK_PANEL = 'task:'
 const BOT_PANEL = 'bot:'
 
-/** How many sessions' open panes a restart brings back; the most recently changed win. */
+/** How many sessions' open panes a restart brings back; the most recently used win. */
 const REMEMBERED_PANELS = 200
 
 /** Which list fills the sidebar body under the top menu. */
@@ -671,6 +691,8 @@ interface Persisted {
   sideFile?: Record<string, string>
   /** Earlier versions had one artifact tab per panel, which showed this artifact. */
   sideArtifact?: Record<string, string>
+  /** The panels the maps above hold, the most recently used last. */
+  panelOrder?: string[]
   terminalPlacement?: TerminalPlacement
   bottomTerminals?: Record<string, true>
   boardPlacement?: BoardPlacement
@@ -844,13 +866,18 @@ function savedPanels(from: Partial<Persisted>): SidePanels {
   const sideDocs: Record<string, DocTab[]> = {}
   for (const [panel, docs] of Object.entries(from.sideDocs ?? {})) {
     if (!Array.isArray(docs)) continue
-    const kept = docs.filter(validPluginTab)
+    const kept = docs.filter(validDocTab)
     if (kept.length > 0) sideDocs[panel] = kept
   }
-  const sideDoc = { ...from.sideDoc }
-  const sideFile = { ...from.sideFile }
-  const sideOrder = { ...from.sideOrder }
-  for (const [panel, id] of Object.entries(from.sideArtifact ?? {})) {
+  const sideDoc = savedStrings(from.sideDoc)
+  const sideFile = savedStrings(from.sideFile)
+  const sideOrder: Record<string, string[]> = {}
+  for (const [panel, order] of Object.entries(from.sideOrder ?? {})) {
+    if (!Array.isArray(order)) continue
+    const kept = order.filter((key) => typeof key === 'string')
+    if (kept.length > 0) sideOrder[panel] = kept
+  }
+  for (const [panel, id] of Object.entries(savedStrings(from.sideArtifact))) {
     if (sideDocs[panel] || !id) continue
     const tab: DocTab = { kind: 'artifact', id, preview: false }
     sideDocs[panel] = [tab]
@@ -881,7 +908,6 @@ function savedPanels(from: Partial<Persisted>): SidePanels {
   const retired = (pane: string) => RETIRED_PANES.has(pane)
   for (const [panel, order] of Object.entries(sideOrder)) {
     if (
-      Array.isArray(order) &&
       order.some((key) => retired(key) || (isNewSessionPanel(panel) && key.startsWith('browser:')))
     ) {
       const kept = order.filter(
@@ -897,7 +923,7 @@ function savedPanels(from: Partial<Persisted>): SidePanels {
         .map(([panel, pane]) => [panel, migratePane(pane)] as const)
         .filter(
           ([panel, pane]) =>
-            !retired(pane) &&
+            isSidePane(pane) &&
             !(isNewSessionPanel(panel) && pane === 'browser') &&
             held(panel, pane),
         ),
@@ -906,6 +932,7 @@ function savedPanels(from: Partial<Persisted>): SidePanels {
   const sideLast = panes(from.sideLast)
   const sideTabs: Record<string, SingleTab[]> = {}
   for (const [panel, tabs] of Object.entries(from.sideTabs ?? {})) {
+    if (!Array.isArray(tabs)) continue
     const kept = tabs.filter((tab) => isSingleTab(tab))
     if (kept.length > 0) sideTabs[panel] = kept
   }
@@ -975,8 +1002,38 @@ function savedPanels(from: Partial<Persisted>): SidePanels {
   }
 }
 
-/** Whether a saved tab can be one: any tab but a plugin's, which must name a plugin and its view. */
-function validPluginTab(tab: DocTab): boolean {
+/** The entries of a saved map whose value is a string. */
+function savedStrings(value: unknown): Record<string, string> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
+  return Object.fromEntries(
+    Object.entries(value).filter(
+      (entry): entry is [string, string] => typeof entry[1] === 'string',
+    ),
+  )
+}
+
+/**
+ * Whether a saved tab can be one: of a known kind with an id and the text fields its kind reads,
+ * and for a plugin's, naming a plugin and its view.
+ */
+function validDocTab(value: unknown): value is DocTab {
+  if (typeof value !== 'object' || value === null) return false
+  const tab = value as DocTab
+  if (!isDocKind(tab.kind) || typeof tab.id !== 'string') return false
+  const optionalText = (text: unknown) => text == null || typeof text === 'string'
+  if (tab.kind === 'file') {
+    return (
+      optionalText(tab.root) &&
+      optionalText(tab.filePath) &&
+      (tab.agent == null || typeof tab.agent.sessionId === 'string')
+    )
+  }
+  if (tab.kind === 'diff') {
+    return (
+      typeof tab.path === 'string' &&
+      [tab.oldPath, tab.ref, tab.projectFile, tab.repoPath].every(optionalText)
+    )
+  }
   if (tab.kind !== 'plugin') return true
   return (
     PLUGIN_ID.test(String(tab.pluginId)) &&
@@ -1013,9 +1070,82 @@ function savedBooleanMap(value: unknown): Record<string, boolean> {
   return next
 }
 
-function remembered<T>(panels: Record<string, T>): Record<string, T> {
-  return Object.fromEntries(Object.entries(panels).slice(-REMEMBERED_PANELS))
+function remembered<T>(entries: Record<string, T>): Record<string, T> {
+  return Object.fromEntries(Object.entries(entries).slice(-REMEMBERED_PANELS))
 }
+
+/** What the store keeps per panel, the map whose own order says most about recent use last. */
+const PANEL_MAPS = [
+  'bottomTerminalOpen',
+  'floatingBoardOpen',
+  'sideOrder',
+  'sideTabs',
+  'sideDocs',
+  'sideDoc',
+  'sideFile',
+  'sideLast',
+  'sidePane',
+] as const
+
+/** The panels used, the most recently used last. A save without the order has the maps' own. */
+const usedPanels = new Set<string>()
+for (const map of PANEL_MAPS) {
+  for (const panel of Object.keys(useViewStore.getState()[map])) notePanelUse(panel)
+}
+if (Array.isArray(saved.panelOrder)) {
+  for (const panel of saved.panelOrder) if (typeof panel === 'string') notePanelUse(panel)
+}
+
+function notePanelUse(panel: string): void {
+  usedPanels.delete(panel)
+  usedPanels.add(panel)
+}
+
+/** The panels of the split's panes and of a Bot's page, the one in focus last. */
+function panelsInView(state: ViewStore): string[] {
+  const { projects } = useProjectsStore.getState()
+  const focused = focusedPane(state.layout)
+  const panels = [...allPanes(state.layout).filter((pane) => pane.id !== focused.id), focused].map(
+    (pane) => panelOf(pane.view, state.projectPath, projects),
+  )
+  if (state.main.kind === 'bot') panels.push(shownPanel(state))
+  return panels.filter((panel) => panel !== null)
+}
+
+/** The panels a save keeps, the same for every map so that no panel comes back in part. */
+function rememberedPanels(state: ViewStore): string[] {
+  const order = new Set(usedPanels)
+  for (const panel of panelsInView(state)) {
+    order.delete(panel)
+    order.add(panel)
+  }
+  return [...order]
+    .filter((panel) => PANEL_MAPS.some((map) => state[map][panel] !== undefined))
+    .slice(-REMEMBERED_PANELS)
+}
+
+useViewStore.subscribe((state, previous) => {
+  // Docking a pane elsewhere changes every panel at once, which says nothing about their use.
+  if (
+    state.terminalPlacement === previous.terminalPlacement &&
+    state.boardPlacement === previous.boardPlacement
+  ) {
+    for (const map of PANEL_MAPS) {
+      if (state[map] === previous[map]) continue
+      for (const [panel, value] of Object.entries(state[map])) {
+        if (value !== previous[map][panel]) notePanelUse(panel)
+      }
+    }
+  }
+  if (
+    state.main !== previous.main ||
+    state.layout !== previous.layout ||
+    state.projectPath !== previous.projectPath ||
+    state.botPagePanel !== previous.botPagePanel
+  ) {
+    for (const panel of panelsInView(state)) notePanelUse(panel)
+  }
+})
 
 let saveTimer: ReturnType<typeof setTimeout> | undefined
 let lastSavedViewJson = ''
@@ -1024,6 +1154,10 @@ let projectSortChangedLocally = false
 const initialSavedProjectSort = isProjectSortMode(saved.projectSort) ? saved.projectSort : undefined
 
 function serializePersistedView(state: ViewStore): string {
+  const panelOrder = rememberedPanels(state)
+  const kept = new Set(panelOrder)
+  const ofKept = <T>(panels: Record<string, T>): Record<string, T> =>
+    Object.fromEntries(Object.entries(panels).filter(([panel]) => kept.has(panel)))
   const persisted: Persisted = {
     projectPath: state.projectPath,
     lastSessionId: state.main.kind === 'session' ? state.main.sessionId : null,
@@ -1044,19 +1178,20 @@ function serializePersistedView(state: ViewStore): string {
     expandedParents: remembered(state.expandedParents),
     familyFinishedExpanded: remembered(state.familyFinishedExpanded),
     showFinishedSubagents: state.showFinishedSubagents,
-    sidePanes: remembered(state.sidePane),
-    sideLast: remembered(state.sideLast),
-    sideTabs: remembered(state.sideTabs),
-    sideOrder: remembered(state.sideOrder),
-    sideDocs: remembered(state.sideDocs),
-    sideDoc: remembered(state.sideDoc),
-    sideFile: remembered(state.sideFile),
+    sidePanes: ofKept(state.sidePane),
+    sideLast: ofKept(state.sideLast),
+    sideTabs: ofKept(state.sideTabs),
+    sideOrder: ofKept(state.sideOrder),
+    sideDocs: ofKept(state.sideDocs),
+    sideDoc: ofKept(state.sideDoc),
+    sideFile: ofKept(state.sideFile),
+    panelOrder,
     terminalPlacement: state.terminalPlacement,
-    bottomTerminals: remembered(state.bottomTerminalOpen),
+    bottomTerminals: ofKept(state.bottomTerminalOpen),
     boardPlacement: state.boardPlacement,
     newSessionBoardMode: state.newSessionBoardMode,
     boardLastOpen: state.boardLastOpen,
-    floatingBoardOpen: remembered(state.floatingBoardOpen),
+    floatingBoardOpen: ofKept(state.floatingBoardOpen),
     layout: saveLayout(state.layout),
     artifactsDisplay: state.artifactsView,
     marketplaceInstalledTab: state.marketplaceInstalledTab,
@@ -1188,6 +1323,22 @@ useViewStore.subscribe((state, previous) => {
       }
     }
   }
+  if (agentOpenedPanels.size > 0) {
+    if (
+      state.sidePane !== previous.sidePane ||
+      state.bottomTerminalOpen !== previous.bottomTerminalOpen
+    ) {
+      for (const panel of agentOpenedPanels.keys()) {
+        if (state.sidePane[panel] === 'terminal') continue
+        if (state.bottomTerminalOpen[panel]) keepSidePanelOpen(panel)
+        else agentOpenedPanels.delete(panel)
+      }
+    }
+    if (state.sidePaneMaximized && !previous.sidePaneMaximized) {
+      const panel = shownPanel(state)
+      if (panel) keepSidePanelOpen(panel)
+    }
+  }
   if (state.retainedSidePanel === null) return
   if (
     state.sidePane === previous.sidePane &&
@@ -1229,12 +1380,14 @@ useSettingsStore.subscribe((state, previous) => {
       return floatingBoardAutoHidden === s.floatingBoardAutoHidden ? s : { floatingBoardAutoHidden }
     })
   }
+  const starting = startingAgent(state.settings.general)
   if (
     previous.loaded &&
-    (state.settings.general.defaultAgent !== previous.settings.general.defaultAgent ||
-      (state.settings.general.defaultAgent !== null &&
-        state.settings.disabledAgents.includes(state.settings.general.defaultAgent) !==
-          previous.settings.disabledAgents.includes(state.settings.general.defaultAgent)))
+    // A session started elsewhere changes the last used agent, which leaves an open draft alone.
+    (defaultAgentChoice(state.settings.general) !== defaultAgentChoice(previous.settings.general) ||
+      (starting !== null &&
+        state.settings.disabledAgents.includes(starting) !==
+          previous.settings.disabledAgents.includes(starting)))
   ) {
     resetNewSessionDefaultAgent(null)
   }
@@ -1264,6 +1417,7 @@ function mirror(s: ViewStore, layout: Layout): Pick<ViewStore, 'main' | 'project
       agentId: view.agentId,
       ...(view.agentChosen ? { agentChosen: true } : {}),
       noProject: view.noProject,
+      ...(view.scratchFolder ? { scratchFolder: view.scratchFolder } : {}),
       ...(view.hostId !== undefined ? { hostId: view.hostId } : {}),
       ...(view.parentId ? { parentId: view.parentId } : {}),
       ...(view.botId ? { botId: view.botId } : {}),
@@ -1826,6 +1980,15 @@ export function registerOpenSessionHydrator(hydrator: OpenSessionHydrator): void
   openSessionHydrator = hydrator
 }
 
+type OpenAgainListener = (view: { sessionId: string } | { taskId: string }) => void
+
+let openAgainListener: OpenAgainListener | null = null
+
+/** Registers what follows opening a session or task that is in view already, which changes no view. */
+export function registerOpenAgainListener(listener: OpenAgainListener): void {
+  openAgainListener = listener
+}
+
 function guardViewChange(
   proceed: () => void,
   options?: { leavesSettings?: boolean; leavesMain?: boolean },
@@ -1852,6 +2015,7 @@ export function openSession(
     () => {
       openSessionHydrator?.(sessionId, projectPath)
       const current = useViewStore.getState()
+      if (shownLayoutSessions(current).includes(sessionId)) openAgainListener?.({ sessionId })
       if (
         current.sidebarDrawer ||
         current.main.kind !== 'session' ||
@@ -1985,13 +2149,14 @@ export function setPaneView(paneId: string, view: PaneView): void {
 
 /**
  * Closes the pane of a session that left the list, while the split holds others; in the only pane
- * the main view leaves for New session as it did before a split.
+ * the main view leaves for New session as it did before a split. Another page in the main area, such
+ * as the workflow editor, stays there.
  */
 export function closeLayoutSession(sessionId: string): void {
   useViewStore.setState((s) => {
     if (!isSplit(s.layout)) return s
     const pane = paneWithSession(s.layout, sessionId)
-    return pane ? withLayout(s, closePaneInLayout(s.layout, pane.id), true) : s
+    return pane ? withLayout(s, closePaneInLayout(s.layout, pane.id)) : s
   })
 }
 
@@ -2880,9 +3045,14 @@ export function openBotManage(botId: string, page: BotManagePage = 'role'): void
   const leavesMain = before.main.kind !== 'bot' || before.main.botId !== botId
   guardViewChange(
     () => {
-      const { main, settings } = useViewStore.getState()
-      if (main.kind !== 'bot' || main.botId !== botId || settings.open) openBot(botId)
-      useViewStore.setState({ botManage: { botId, page: normalizeBotManagePage(page) } })
+      // One change, so the history gets no step for the Bot's chat, which never showed.
+      useViewStore.setState((s) => ({
+        ...(s.main.kind === 'bot' && s.main.botId === botId
+          ? {}
+          : { main: { kind: 'bot', botId } }),
+        ...(s.settings.open ? { settings: { ...s.settings, open: false } } : {}),
+        botManage: { botId, page: normalizeBotManagePage(page) },
+      }))
     },
     { leavesMain },
   )
@@ -2898,6 +3068,10 @@ export function clearBotAvatarPick(): void {
   useViewStore.setState((s) => (s.botAvatarPick === null ? s : { botAvatarPick: null }))
 }
 
+/**
+ * Back to the Bot's chat from its settings. What opens another page from there leaves this out: the
+ * page takes the settings' place in one step, and Back returns to them.
+ */
 export function closeBotManage(): void {
   useViewStore.setState({ botManage: null })
 }
@@ -3010,12 +3184,13 @@ export function openMarketplace(options?: {
           (options.tab ?? s.main.tab) === 'installed'
             ? s.main.subtab
             : options.subtab
+        const oldTools = options.item === MARKETPLACE_KETTU_TOOLS_ITEM
         const route = resolveMarketplaceRoute(
-          options.tab,
+          oldTools ? 'builtin' : options.tab,
           inheritedSubtab,
           s.marketplaceInstalledTab,
         )
-        const item = options.item ?? route.item
+        const item = oldTools ? undefined : options.item
         const keptHost =
           hostId !== undefined
             ? hostId
@@ -3046,26 +3221,34 @@ export function openMarketplace(options?: {
 
 /** Shows another section of the Marketplace in place, clearing any open item page. */
 export function setMarketplaceTab(tab: MarketplaceTabLink, subtab?: MarketplaceInstalledTab): void {
-  useViewStore.setState((s) => {
-    if (s.main.kind !== 'marketplace') return s
-    const route = resolveMarketplaceRoute(tab, subtab, s.marketplaceInstalledTab)
-    // Navigating between Marketplace sections releases any temporary deep-link host pin.
-    const next = marketplaceView(route.item, route.tab, undefined, route.subtab)
-    return {
-      main: next,
-      lastMarketplaceView: next,
-      ...(route.subtab ? { marketplaceInstalledTab: route.subtab } : {}),
-    }
-  })
+  const { main } = useViewStore.getState()
+  const show = () =>
+    useViewStore.setState((s) => {
+      if (s.main.kind !== 'marketplace') return s
+      const route = resolveMarketplaceRoute(tab, subtab, s.marketplaceInstalledTab)
+      // Navigating between Marketplace sections releases any temporary deep-link host pin.
+      const next = marketplaceView(undefined, route.tab, undefined, route.subtab)
+      return {
+        main: next,
+        lastMarketplaceView: next,
+        ...(route.subtab ? { marketplaceInstalledTab: route.subtab } : {}),
+      }
+    })
+  // Moving between sections is no step of the history, from Built into Kettu either.
+  const from = main.kind === 'marketplace' && main.hostId === undefined ? main.subtab : undefined
+  if (from === 'builtin') inPlace(show)
+  else show()
 }
 
 /** 在 Installed 空间内切换类型页签，保持历史栈不新增条目，并记住这一类供下次打开。 */
 export function setMarketplaceSubtab(subtab: MarketplaceInstalledTab): void {
-  useViewStore.setState((s) => {
-    if (s.main.kind !== 'marketplace' || s.main.item) return s
-    const next = marketplaceView(undefined, 'installed', s.main.hostId, subtab)
-    return { main: next, lastMarketplaceView: next, marketplaceInstalledTab: subtab }
-  })
+  inPlace(() =>
+    useViewStore.setState((s) => {
+      if (s.main.kind !== 'marketplace' || s.main.item) return s
+      const next = marketplaceView(undefined, 'installed', s.main.hostId, subtab)
+      return { main: next, lastMarketplaceView: next, marketplaceInstalledTab: subtab }
+    }),
+  )
 }
 
 /** Clears any deep-linked host pin on the Marketplace view so the global sidebar host switcher takes effect. */
@@ -3123,6 +3306,7 @@ export function openTask(taskId: string, { flow = true }: { flow?: boolean } = {
   const before = useViewStore.getState()
   guardViewChange(
     () => {
+      if (shownTaskId(useViewStore.getState()) === taskId) openAgainListener?.({ taskId })
       useViewStore.setState((s) => ({
         main: flow ? { kind: 'task', taskId, flow: true } : { kind: 'task', taskId },
         settings: { ...s.settings, open: false },
@@ -3422,20 +3606,22 @@ export function closeHiddenArtifacts(hidden: ReadonlySet<string>): void {
 /**
  * The New session screen, in the given project, with No project, or in the selected project; a
  * shown one keeps its agent, and its No project unless given a project. `hostId` targets a host
- * when opening without a project (null for this computer).
+ * when opening without a project (null for this computer). `target` opens it on a Bot, or with No
+ * project in an existing scratch folder.
  */
 export function openNewSession(
   projectPath: string | null,
   agentId: AgentId | null,
   noProject = false,
   hostId?: string | null,
+  target: NewSessionTarget = {},
 ): void {
   guardViewChange(() => {
     let targetPaneId: string | null = null
     useViewStore.setState((s) => {
       const nextLayout = showViewInLayout(
         s.layout,
-        newSessionView(s, projectPath, agentId, noProject, hostId),
+        newSessionView(s, projectPath, agentId, noProject, hostId, target),
       )
       targetPaneId = focusedPane(nextLayout).id
       return {
@@ -3493,6 +3679,11 @@ export function placeNewSession(
   detachPendingPane(targetPaneId)
 }
 
+interface NewSessionTarget {
+  botId?: string
+  scratchFolder?: string
+}
+
 /** The regular draft's choices, with an explicitly requested project taking precedence. */
 function newSessionView(
   s: ViewStore,
@@ -3500,6 +3691,7 @@ function newSessionView(
   agentId: AgentId | null,
   noProject: boolean,
   requestedHostId?: string | null,
+  target: NewSessionTarget = {},
 ): PaneView {
   const draft =
     s.main.kind === 'new' ? { ...s.main, projectPath: s.projectPath } : s.newSessionDraft
@@ -3538,15 +3730,17 @@ function newSessionView(
     nextHost,
     defaultAgentId: agentId,
   })
-  const keepBot =
-    projectPath === null && !noProject && requestedHostId === undefined && !!draft?.botId
+  const keepTarget = projectPath === null && !noProject && requestedHostId === undefined
+  const botId = target.botId ?? (keepTarget ? draft?.botId : undefined)
+  const scratchFolder = target.scratchFolder ?? (keepTarget ? draft?.scratchFolder : undefined)
   return {
     kind: 'new',
     ...resolvedAgent,
     noProject: kept,
     projectPath: nextProjectPath,
     ...(hostId !== undefined ? { hostId } : {}),
-    ...(keepBot && draft?.botId ? { botId: draft.botId } : {}),
+    ...(kept && scratchFolder ? { scratchFolder } : {}),
+    ...(botId ? { botId } : {}),
   }
 }
 
@@ -3571,6 +3765,7 @@ function chooseNewSession(change: {
     }
     if (change.hostId !== prevHost) delete view.agentChosen
     delete view.botId
+    delete view.scratchFolder
     const focused = pane.id === s.layout.focus
     return {
       ...withLayout(s, setPaneViewInLayout(s.layout, pane.id, view)),
@@ -5161,10 +5356,13 @@ export function setBoardPlacement(
     let sideTabs = { ...s.sideTabs }
     let sidePaneMaximized = s.sidePaneMaximized
     for (const [panel, open] of Object.entries(s.floatingBoardOpen)) {
-      if (open !== true || sidePane[panel]) continue
-      sidePane = withPane(sidePane, panel, 'board')
+      if (open !== true) continue
       sideTabs = withTab(sideTabs, panel, 'board')
-      if (focused === panel) sidePaneMaximized = false
+      // A tab already in front stays there, with the board as another tab of its row.
+      const shown = sidePane[panel]
+      if (shown && shown !== 'surfaces') continue
+      sidePane = withPane(sidePane, panel, 'board')
+      if (!shown && focused === panel) sidePaneMaximized = false
     }
 
     return {
@@ -5198,11 +5396,59 @@ export function clearTerminalOpenRequest(panel: string): void {
   explicitTerminalOpenRequests.delete(panel)
 }
 
+// Panels whose terminals an agent's terminal opened, on the side or at the bottom, until they are
+// hidden or the user opens them. True for a side panel that was closed and that the user has not
+// touched since: it closes again with the last such terminal.
+const agentOpenedPanels = new Map<string, boolean>()
+
+/**
+ * Opens `panel` on an agent's terminal, remembering that the user did not, and a closed side panel
+ * to close it again.
+ */
+export function openAgentTerminal(panel: string): void {
+  const before = useViewStore.getState()
+  toggleTerminal(panel, true, { explicit: false })
+  const after = useViewStore.getState()
+  if (after.sidePane[panel] !== before.sidePane[panel]) {
+    agentOpenedPanels.set(panel, !before.sidePane[panel])
+  } else if (after.bottomTerminalOpen[panel] !== before.bottomTerminalOpen[panel]) {
+    agentOpenedPanels.set(panel, false)
+  }
+}
+
+/** Whether an agent, not the user, opened the terminals `panel` shows. */
+export function agentOpenedTerminals(panel: string): boolean {
+  return agentOpenedPanels.has(panel)
+}
+
+/** The user used `panel` or one of its tabs, so it stays open whoever opened it. */
+export function keepSidePanelOpen(panel: string): void {
+  if (agentOpenedPanels.has(panel)) agentOpenedPanels.set(panel, false)
+}
+
+/**
+ * The last of an agent's terminals in `panel` closed: a panel open only for them closes again, its
+ * other tabs and what its button shows as they were before. False when it is not such a panel.
+ */
+export function closeAgentOpenedPanel(panel: string): boolean {
+  if (!agentOpenedPanels.get(panel)) return false
+  useViewStore.setState((s) => {
+    const sidePane = withPane(s.sidePane, panel, null)
+    return {
+      sidePane,
+      ...clearedRetained(s, panel, false),
+      ...withFloatingBoardAutoHide(s, sidePane, { panels: [panel] }),
+    }
+  })
+  return true
+}
+
 export function toggleTerminal(
   panel: string,
   open?: boolean,
   options?: { explicit?: boolean },
 ): void {
+  if (options?.explicit !== false) agentOpenedPanels.delete(panel)
   const state = useViewStore.getState()
   const botPanelActive = state.main.kind === 'bot' || isBotBoardPanel(state, panel)
   if ((state.terminalPlacement === 'bottom' && !isPhoneViewport()) || botPanelActive) {
@@ -5313,7 +5559,9 @@ export function viewKey(view: HistoryView): string {
       return view.deleted ? 'artifacts:deleted' : 'artifacts'
     case 'marketplace': {
       const host = view.hostId === undefined ? '' : `@${view.hostId ?? ''}`
-      return view.item ? `marketplace${host}:${view.item}` : `marketplace${host}`
+      // Links open Built into Kettu from anywhere, so Back must return from it to the page before.
+      const page = view.item ?? (view.subtab === 'builtin' ? 'installed-builtin' : null)
+      return page ? `marketplace${host}:${page}` : `marketplace${host}`
     }
     case 'artifact':
       return `artifact:${view.id}`
@@ -5341,10 +5589,22 @@ function settingsKey(settings: ViewStore['settings']): string | null {
   return settings.open ? `${settings.section ?? 'general'}/${settings.item ?? ''}` : null
 }
 
+/** The settings page the Bot in the main area shows; `botManage` outlasts leaving that Bot. */
+function shownBotManage(s: Pick<ViewStore, 'main' | 'botManage'>): ViewStore['botManage'] {
+  return s.main.kind === 'bot' && s.main.botId === s.botManage?.botId ? s.botManage : null
+}
+
+function botManageKey(s: Pick<ViewStore, 'main' | 'botManage'>): string | null {
+  const shown = shownBotManage(s)
+  return shown && `${shown.botId}/${shown.page}`
+}
+
 /** What the window shows now, as the history names it. */
-export function placeOf(s: Pick<ViewStore, 'main' | 'settings'>): HistoryPlace {
+export function placeOf(s: Pick<ViewStore, 'main' | 'settings' | 'botManage'>): HistoryPlace {
   const { open, section, item } = s.settings
-  return open ? { kind: 'settings', section: section ?? 'general', item } : s.main
+  if (open) return { kind: 'settings', section: section ?? 'general', item }
+  const manage = shownBotManage(s)
+  return manage ? { kind: 'bot-settings', ...manage } : s.main
 }
 
 /** Shows a view in place of the one it replaces, which stays the same step. */
@@ -5359,7 +5619,7 @@ function inPlace(change: () => void): void {
 
 /**
  * The step back from `after` to `before`, left at `at`: the page and the views of the panes there
- * both times that changed, and Settings when its page changed. Null when nothing that shows
+ * both times that changed, and Settings or a Bot's settings when their page changed. Null when nothing that shows
  * changed, as when only the focus moved.
  */
 function stepBetween(before: ViewStore, after: ViewStore, at: number): Step | null {
@@ -5369,12 +5629,21 @@ function stepBetween(before: ViewStore, after: ViewStore, at: number): Step | nu
     return now && viewKey(now.view) !== viewKey(pane.view) ? [{ id: pane.id, view: pane.view }] : []
   })
   const settings = settingsKey(before.settings) !== settingsKey(after.settings)
-  if (!panes.length && !settings && pageKey(page) === pageKey(pageOf(after.main))) return null
+  const botManage = shownBotManage(before)
+  if (
+    !panes.length &&
+    !settings &&
+    botManageKey(before) === botManageKey(after) &&
+    pageKey(page) === pageKey(pageOf(after.main))
+  ) {
+    return null
+  }
   return {
     page,
     panes,
     focus: before.layout.focus,
     ...(settings && { settings: before.settings }),
+    ...(botManage && { botManage }),
     place: placeOf(before),
     at,
   }
@@ -5388,7 +5657,8 @@ useViewStore.subscribe((state, previous) => {
   if (
     state.main === previous.main &&
     state.layout === previous.layout &&
-    state.settings === previous.settings
+    state.settings === previous.settings &&
+    state.botManage === previous.botManage
   ) {
     return
   }
@@ -5424,8 +5694,8 @@ function sameSlotView(a: PaneView, b: PaneView): boolean {
  * are restored from one snapshot so mutual swaps are not skipped as duplicates. A view that is
  * already shown in a pane outside the step's restoration set redirects focus there instead of
  * duplicating it; a closed pane falls back to the focused pane. Focus follows the recorded focus
- * pane (or its fallback/redirect). Settings shows the page it showed then, and closes for a step
- * taken with it closed.
+ * pane (or its fallback/redirect). Settings and a Bot's settings show the page they showed then,
+ * and close for a step taken with them closed.
  */
 function applyStep(s: ViewStore, step: Step): Partial<ViewStore> {
   let layout = s.layout
@@ -5495,6 +5765,7 @@ function applyStep(s: ViewStore, step: Step): Partial<ViewStore> {
   return {
     ...main,
     settings,
+    botManage: step.botManage ?? null,
     ...(settings !== s.settings ? { archivedFilter: null } : {}),
   }
 }
@@ -5527,10 +5798,12 @@ function stepped(
       : null
   }
   const changes = applyStep(s, step)
+  const botManage = shownBotManage(s)
   const undo = stepBetween(s, { ...s, ...changes }, leftAt) ?? {
     page: pageOf(s.main),
     panes: [],
     focus: s.layout.focus,
+    ...(botManage && { botManage }),
     place: placeOf(s),
     at: leftAt,
   }
@@ -5551,7 +5824,8 @@ function historyMoveScopes(s: ViewStore, changes: Partial<ViewStore>): UnsavedGu
   ) {
     scopes.push('settings')
   }
-  if (changes.main && viewKey(changes.main) !== viewKey(s.main)) {
+  const next = { ...s, ...changes }
+  if (viewKey(next.main) !== viewKey(s.main) || botManageKey(next) !== botManageKey(s)) {
     scopes.push('main')
   }
   return scopes
@@ -5586,7 +5860,8 @@ function showAgain(s: ViewStore, changes: Partial<ViewStore>, shown: boolean): v
 }
 
 /**
- * Back to what the window showed before, a page of Settings or what the main area showed. Steps
+ * Back to what the window showed before, a page of Settings, of a Bot's settings or what the main
+ * area showed. Steps
  * whose view can no longer show are skipped.
  */
 export function goBack(canShow: CanShow): void {
@@ -5644,6 +5919,8 @@ export function stepBackTo(view: HistoryView, canShow: CanShow): boolean {
   const s = useViewStore.getState()
   const step = s.history.back.at(-1)
   if (s.settings.open || !step || step.settings?.open || !stepShows(step, canShow)) return false
+  // A Bot's settings are not the chat a page goes back to.
+  if (step.botManage) return false
   if (viewKey(applyStep(s, step).main ?? s.main) !== viewKey(view)) return false
   move('back', canShow)
   return true

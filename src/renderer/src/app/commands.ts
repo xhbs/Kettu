@@ -30,6 +30,7 @@ import { revealMessage } from '@renderer/stores/reveal'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { checkForUpdates } from '@renderer/stores/updates'
+import { showZoomHint } from '@renderer/stores/zoom-hint'
 import {
   openArtifacts,
   openMarketplace,
@@ -47,6 +48,7 @@ import {
   type SettingsSection,
 } from '@renderer/stores/view'
 import { newSession, newSessionNoProject, openProjectDialog } from './actions'
+import { takeAreaCaptures } from './area-capture'
 import { setWindowHidden } from './bootstrap'
 import { closeCurrent } from './close'
 import { navigateHistory, toggleHistory } from './history'
@@ -139,6 +141,7 @@ export function useAppCommands(): void {
           tasksError: tasks.error,
           localHostFailed: connection === 'failed' || connection === 'revoked',
           remoteHostsDisabled: isWeb,
+          selfHostId: hosts.status?.self.hostId ?? null,
           remoteHosts: hosts.status?.hosts ?? null,
           remoteHostsKeyFailed: hosts.status?.keyFailed === true,
           isRemoteHostListed: hostListed,
@@ -294,6 +297,9 @@ export function useAppCommands(): void {
         case 'quit-hint':
           showQuitHint(command.countdown)
           break
+        case 'zoom-hint':
+          showZoomHint(command.zoom)
+          break
         case 'confirm-debug-restart':
           confirmDebugRestart()
           break
@@ -320,6 +326,9 @@ export function useAppCommands(): void {
           toast(i18n.t(key), undefined, { tone: 'warning' })
           break
         }
+        case 'area-captured':
+          void takeAreaCaptures()
+          break
         case 'report-problem':
           void openReport(
             command.span

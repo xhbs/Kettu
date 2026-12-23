@@ -8,6 +8,7 @@ import {
   AgentOptionsStore,
   mergeStartValues,
   parseAgentOptionsFile,
+  stripKettuToolSkills,
   preValidateStartValues,
   sanitizeAgentOptionsEntry,
   wantedStartOptions,
@@ -684,6 +685,19 @@ describe('start option normalization, wanted deduplication, and pre-start valida
     expect(loadedModels?.choices).toEqual(piModels.choices)
   })
 
+  it('keeps which cached commands stack', () => {
+    const plan = { name: 'plan', description: 'Plan', stackable: true }
+    const compact = { name: 'compact', description: 'Compact' }
+    expect(stripKettuToolSkills([plan, compact])).toEqual([plan, compact])
+    const parsed = parseAgentOptionsFile({
+      version: 1,
+      agents: {},
+      commands: { antigravity: { latest: [plan, { ...compact, stackable: 'yes' }] } },
+    })
+    expect(parsed).toMatchObject({ commands: { antigravity: { latest: [plan, compact] } } })
+    expect(JSON.stringify(parsed)).not.toContain('yes')
+  })
+
   it('sanitizes legacy custom:kettu:* and group: "kettu" entries on load and blocks synthetic writes (#8383)', async () => {
     const pollutedEffort: ConfigOption = {
       id: 'reasoning_effort',
@@ -834,5 +848,160 @@ describe('start option normalization, wanted deduplication, and pre-start valida
     expect(Object.keys(kept?.levels ?? {})).toEqual([])
     expect(kept?.recent).toBeUndefined()
     expect(kept?.remembered).toEqual({})
+  })
+
+  it('keeps the cache of a native model that shares its value with a synthetic one (#8461)', async () => {
+    const native = { value: 'gpt-5', name: 'GPT-5', group: 'openai' }
+    const leaked = { value: 'gpt-5', name: 'gpt-5', group: 'kettu' }
+    const model = (choices: NonNullable<ConfigOption['choices']>): ConfigOption => ({
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'gpt-5',
+      choices,
+    })
+    const effort: ConfigOption = {
+      id: 'effort',
+      name: 'Effort',
+      category: 'thought_level',
+      type: 'select',
+      value: 'high',
+      choices: [{ value: 'high', name: 'High' }],
+    }
+    const cached = {
+      agentId: 'hermes' as const,
+      levels: { 'gpt-5': effort },
+      speeds: { 'gpt-5': effort },
+      remembered: { model: 'gpt-5' },
+      defaults: { '/repo': { model: 'gpt-5' } },
+      pinned: ['gpt-5'],
+      recent: ['gpt-5'],
+      observedAt: 100,
+    }
+    expect(sanitizeAgentOptionsEntry({ ...cached, config: [model([leaked, native])] })).toEqual({
+      entry: { ...cached, config: [model([native])] },
+      changed: true,
+    })
+
+    const store = new AgentOptionsStore({
+      file: agentOptionsFile(await tempFolder('kettu-shared-model-value-'), () => {}),
+      changed: () => {},
+    })
+    store.started('hermes', [model([leaked, native]), effort], '/repo')
+    store.chose('hermes', model([leaked, native]), 'gpt-5', [model([leaked, native]), effort])
+    expect(store.get('hermes')).toMatchObject({
+      levels: { 'gpt-5': effort },
+      remembered: { model: 'gpt-5' },
+      recent: ['gpt-5'],
+    })
+  })
+
+  it("keeps Kimi Code's own models when a session runs on a model provider (#8499)", async () => {
+    const models = (...values: string[]): ConfigOption => ({
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: values[0]!,
+      choices: values.map((value) => ({ value, name: value })),
+    })
+    const own = models('kimi-code/k3.1-pro', 'kimi-code/k3')
+
+    // A cache an older version overwrote is read again from the agent instead of staying as it is.
+    const healed = sanitizeAgentOptionsEntry({
+      agentId: 'kimi',
+      config: [models('kettu-model')],
+      levels: {},
+      remembered: { model: 'kettu-model' },
+      observedAt: 100,
+    })
+    expect(healed).toEqual({ entry: null, changed: true })
+
+    const store = new AgentOptionsStore({
+      file: agentOptionsFile(await tempFolder('kettu-kimi-options-'), () => {}),
+      changed: () => {},
+    })
+    store.started('kimi', [own], '/repo')
+    store.started('kimi', [models('kettu-model')], '/repo')
+    store.opened('kimi', [models('kettu-model')])
+    expect(store.get('kimi')?.config).toEqual([own])
+  })
+})
+
+describe('AgentOptionsStore.reorderPinned (#9499)', () => {
+  it('orders only the pins it has, dropping and adding none', async () => {
+    const root = await tempFolder('kettu-agent-options-pins-')
+    const open = () =>
+      new AgentOptionsStore({ file: agentOptionsFile(root, () => {}), changed: () => {} })
+    const store = open()
+    store.reorderPinned('antigravity', ['a'])
+    expect(store.get('antigravity')).toBeNull()
+
+    store.started('antigravity', [AGY_MODEL_OPTION], '/repo')
+    store.setPinned('antigravity', ['a', 'hidden', 'b', 'c'])
+    store.reorderPinned('antigravity', ['b', 'c', 'a'])
+    expect(store.get('antigravity')?.pinned).toEqual(['b', 'hidden', 'c', 'a'])
+
+    // Another window unpinned `c` before an order that still names it arrived.
+    store.pin('antigravity', 'c', false)
+    store.reorderPinned('antigravity', ['a', 'c', 'b'])
+    expect(store.get('antigravity')?.pinned).toEqual(['a', 'hidden', 'b'])
+    store.reorderPinned('antigravity', [])
+    await store.flush()
+
+    const reloaded = open()
+    await reloaded.load()
+    expect(reloaded.get('antigravity')?.pinned).toEqual(['a', 'hidden', 'b'])
+  })
+})
+
+describe('AgentOptionsStore choices without cached options (#9550)', () => {
+  const open = (root: string) =>
+    new AgentOptionsStore({ file: agentOptionsFile(root, () => {}), changed: () => {} })
+
+  it('keeps the favorites of an agent without options over a restart', async () => {
+    const root = await tempFolder('kettu-agent-options-choices-')
+    const store = open(root)
+    store.setPinned('antigravity', ['a', 'b'])
+    await store.flush()
+
+    const reloaded = open(root)
+    await reloaded.load()
+    expect(reloaded.get('antigravity')?.pinned).toEqual(['a', 'b'])
+    // The agent's own options are still to be read.
+    expect(reloaded.known('antigravity')).toBe(false)
+
+    // A resumed session's options stand in, as they do for an agent with no entry.
+    reloaded.opened('antigravity', [MODE_OPTION, AGY_MODEL_OPTION, AGY_EFFORT_OPTION])
+    expect(reloaded.get('antigravity')).toMatchObject({
+      config: [AGY_MODEL_OPTION, AGY_EFFORT_OPTION],
+      pinned: ['a', 'b'],
+      provisional: true,
+    })
+    reloaded.started('antigravity', [MODE_OPTION, AGY_MODEL_OPTION])
+    expect(reloaded.known('antigravity')).toBe(true)
+    expect(reloaded.get('antigravity')?.pinned).toEqual(['a', 'b'])
+  })
+
+  it('keeps what the user chose when the options kept with it are dropped', () => {
+    const synthetic: ConfigOption = {
+      ...AGY_MODEL_OPTION,
+      value: 'kettu-model',
+      choices: [{ value: 'kettu-model', name: 'kettu-model' }],
+    }
+    const parse = (entry: object) =>
+      parseAgentOptionsFile({
+        version: 1,
+        agents: { kimi: { levels: {}, observedAt: 1, ...entry } },
+      })
+    const kept = { remembered: { effort: 'high' }, pinned: ['a'], recent: ['b'] }
+    for (const config of [[], [synthetic], [{ id: 'unreadable' }]]) {
+      expect(parse({ config, ...kept })).toMatchObject({
+        agents: { kimi: { config: [], ...kept, provisional: true } },
+      })
+      expect(parse({ config, remembered: {} })).toMatchObject({ agents: {} })
+      expect(parse({ config, remembered: {} })).not.toHaveProperty('agents.kimi')
+    }
   })
 })

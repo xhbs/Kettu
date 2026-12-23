@@ -48,7 +48,7 @@ import type {
 import type { ControlAgent, ControlOutcome } from './control'
 import type { DebugStatus } from './debug'
 import type { ComputerPermissionKind, ComputerUseStatus } from './computer-use'
-import type { FileAccessStatus } from './file-access'
+import type { FileAccessStatus, StartAccessRecovery } from './file-access'
 import type { EditorApp, EditorList } from './editors'
 import type { AttentionNotice } from './attention'
 import type { BusySession, BusyTerminal } from './host-control'
@@ -80,10 +80,11 @@ import type {
 } from './remote/hosts'
 import type { PairingState } from './remote/pairing'
 import type { RedeemShortPairingResult, ShortPairingCode } from './remote/short-pairing'
+import type { ListenChoice } from './remote/listen'
 import type { DirectAddress } from './remote/protocol'
 import type { RemoteStatus } from './remote/status'
 import type { DiscoveredLoopbackPort, UserForwardsStatus } from './remote/user-forwards'
-import type { HostInboxStatus } from './remote/inbox'
+import type { HostInboxStatus, InboxAsk } from './remote/inbox'
 import type {
   ClientForwardTunnel,
   DownloadRemoteArchiveInput,
@@ -98,7 +99,13 @@ import type {
   OwnRelayInput,
   UpdateOwnRelayInput,
 } from './remote/own-relay'
-import type { AgentColor, RelayRoutingMode, SettingsFile, SettingsPatch } from './settings'
+import type {
+  AgentColor,
+  RelayRoutingMode,
+  SettingsFile,
+  SettingsPatch,
+  ZoomLevel,
+} from './settings'
 import type {
   BroughtSite,
   SignInChoice,
@@ -130,7 +137,8 @@ import type {
   SshTrustHostKeyEntry,
   SshVaultSnapshot,
 } from './ssh-vault'
-import type { ToggleWindowShortcutStatus } from './shortcuts'
+import type { AreaCaptureResult } from './area-capture'
+import type { GlobalShortcutId, GlobalShortcutStatus } from './shortcuts'
 import type {
   CleanableStorageCategoryId,
   StorageCleanResult,
@@ -165,6 +173,7 @@ import type {
   TrayTarget,
   TrayWidgetItem,
 } from './tray'
+import type { WindowMainKind, WindowSideKind } from './window-content'
 import type {
   BetaVerificationSnapshot,
   BetaVoteRequest,
@@ -319,10 +328,14 @@ export type AppCommand =
   | { kind: 'show-history' }
   /** The first Mod+Q (Cmd+Q on macOS, Ctrl+Q on Windows/Linux): say a second one quits. */
   | { kind: 'quit-hint'; countdown: { expiresAt: number; duration: number } | null }
+  /** The zoom the View menu or its keys just chose, for the window they were used in. */
+  | { kind: 'zoom-hint'; zoom: ZoomLevel }
   /** Cmd+W: the page closes the part used last, else the shown session, else the window. */
   | { kind: 'close'; browser?: true }
   /** Report a problem, from the Help menu or the end of a recording, with its span then. */
   | { kind: 'report-problem'; span?: { from: number; to: number } }
+  /** An area capture finished, which `area-capture:take` hands over. */
+  | { kind: 'area-captured' }
   /** 主窗口因关闭隐藏、隐藏、最小化或 macOS 应用隐藏而不可见，当前页会话不计为前台已读。 */
   | { kind: 'window-hidden' }
   /** 主窗口恢复可见，重新上报当前前台会话。 */
@@ -428,6 +441,8 @@ export type AppIconBundleStatus =
 /** Request/response contract of every `ipcRenderer.invoke` channel, keyed by channel name. */
 export interface IpcInvokeContract {
   'app:get-info': { args: []; result: AppInfo }
+  /** Whether the user is at the computer and the calling window is the one they look at. */
+  'app:user-at-window': { args: []; result: boolean }
   'app:default-browser': { args: []; result: DefaultBrowser }
   'app:dock-icon-status': { args: []; result: AppIconDockStatus }
   'app:bundle-icon-status': { args: []; result: AppIconBundleStatus }
@@ -482,6 +497,7 @@ export interface IpcInvokeContract {
   'dialog:choose-scratch-root': { args: [defaultPath: string | null]; result: string | null }
   'dialog:choose-repository': { args: [defaultPath: string | null]; result: string | null }
   'dialog:choose-agent-binary': { args: [harnessId: HarnessId]; result: string | null }
+  'agents:use-found-binary': { args: [harnessId: HarnessId, path: string]; result: void }
   // A folder for an agent to add, which `settings:add-agent` then accepts; null when cancelled.
   'dialog:choose-agent-folder': { args: []; result: string | null }
   'dialog:choose-mcpb-file': { args: []; result: string | null }
@@ -558,6 +574,7 @@ export interface IpcInvokeContract {
   'report:dismiss-crash-notice': { args: []; result: void }
   'shell:show-data-folder': { args: []; result: void }
   'shell:show-item': { args: [path: string, withinRoot?: string]; result: void }
+  'shell:locate-item': { args: [path: string]; result: void }
   'shell:open-file': { args: [path: string, withinRoot?: string]; result: void }
   'editors:list': { args: []; result: EditorList }
   // `editorId`: one `editors:list` gave; `path`: an existing file or folder, absolute.
@@ -611,6 +628,7 @@ export interface IpcInvokeContract {
   'update:restart-when-idle': { args: []; result: void }
   'update:cancel-restart-when-idle': { args: []; result: void }
   'update:dismiss': { args: []; result: void }
+  'update:skip': { args: [version: string | null]; result: UpdateStatus }
   'update:release-notes': {
     args: [version: string, options?: ReleaseNotesRequestOptions]
     result: ReleaseNotes
@@ -785,10 +803,14 @@ export interface IpcInvokeContract {
   // Null once done, else a code the page words in the user's language.
   'remote:rename-device': { args: [id: string, name: string]; result: 'not_renamed' | null }
   'remote:remove-device': { args: [id: string]; result: 'not_removed' | null }
+  // Ends the device's connections; it stays paired and may connect again a little later.
+  'remote:disconnect-device': { args: [id: string]; result: 'not_disconnected' | null }
   'remote:activity': { args: [id: string]; result: DeviceActivity[] }
   'remote:reset': { args: []; result: void }
   // Listens for direct connections again on the same port, as after the port was in use.
   'remote:retry-direct': { args: []; result: void }
+  // This computer's interfaces and addresses, to pick where direct connections listen.
+  'remote:listen-choices': { args: []; result: ListenChoice[] }
   // Tries every relay now, as after a conflict with another copy of Kettu or an error.
   'remote:retry-relay': { args: []; result: void }
   // Measures latency to every official relay region and refreshes host region status.
@@ -809,6 +831,9 @@ export interface IpcInvokeContract {
   'remote:inbox-choose-dir': { args: []; result: HostInboxStatus | null }
   /** 在系统访达/文件管理器中打开当前本机文件收件箱目录。 */
   'remote:inbox-open-dir': { args: []; result: void }
+  // The inbox offers that wait for the user, for a window that opens after they came.
+  'remote:inbox-asks-pending': { args: []; result: InboxAsk[] }
+  'remote:inbox-answer': { args: [askId: string, receive: boolean]; result: void }
   /** 探测当前主机本机回环监听端口列表。 */
   'remote:list-host-ports': { args: []; result: DiscoveredLoopbackPort[] }
   /** 弹出保存对话框并从远端主机流式下载任意文件到本地。 */
@@ -921,6 +946,8 @@ export interface IpcInvokeContract {
   }
   // Forgets the host here; nothing changes on it.
   'hosts:remove': { args: [id: string]; result: 'unknown_host' | null }
+  // Disconnects this computer from the host, and keeps it so until the user reconnects it.
+  'hosts:disconnect': { args: [id: string]; result: 'unknown_host' | null }
   // Tries the hosts not connected now, without waiting for the next try.
   'hosts:retry': { args: []; result: void }
   // Measures latency to all official relay regions and known hosts' own relays on demand.
@@ -950,12 +977,17 @@ export interface IpcInvokeContract {
   'browser:close': { args: [sessionId: string]; result: void }
   /** A blank tab, selected; null when the browser holds all the tabs it may. */
   'browser:new-tab': { args: [sessionId: string]; result: string | null }
+  /** A tab at the address, selected; null when the browser holds all the tabs it may. */
+  'browser:open-tab': { args: [sessionId: string, url: string]; result: string | null }
+  'browser:restore-tab': { args: [sessionId: string, url: string]; result: string | null }
   'browser:select-tab': { args: [sessionId: string, tabId: string]; result: void }
   /** Closing the last tab closes the browser. */
   'browser:close-tab': { args: [sessionId: string, tabId: string]; result: void }
   // Takes back the session's agent the use of a tab the user opened, from the tab's menu.
   'browser:revoke-tab': { args: [sessionId: string, tabId: string]; result: void }
   'browser:bounds': { args: [sessionId: string, bounds: BrowserBounds | null]; result: void }
+  // Whether a divider that moves or resizes the page is dragged.
+  'browser:resizing': { args: [resizing: boolean]; result: void }
   // A URL the renderer normalised; only http(s) ever reaches the page.
   'browser:navigate': { args: [sessionId: string, url: string]; result: void }
   // Opens a session link: activates a matching tab without reloading, else opens a tab.
@@ -1056,6 +1088,10 @@ export interface IpcInvokeContract {
   'computer:app-icon': { args: [path: string]; result: string | null }
   /** Read-only probe of macOS Full Disk Access from a fresh child process. */
   'file-access:status': { args: []; result: FileAccessStatus }
+  /** What fixes a local agent start that failed with this error, when macOS privacy blocked it. */
+  'file-access:start-recovery': { args: [error: string]; result: StartAccessRecovery | null }
+  /** Restarts Kettu to renew its macOS file access, asking first as quitting does. */
+  'file-access:restart': { args: []; result: void }
   /** Opens macOS System Settings › Privacy & Security › Full Disk Access. */
   'file-access:open-settings': { args: []; result: void }
   /** Starts a native drag of the running Kettu.app bundle for dropping into System Settings. */
@@ -1155,10 +1191,14 @@ export interface IpcInvokeContract {
   'tray:switch': { args: [which: TraySwitch, action: TraySwitchAction]; result: void }
   /** Saves the menu bar panel's customized widgets to settings. */
   'tray:save-widgets': { args: [widgets: TrayWidgetItem[]]; result: void }
-  /** Current OS registration status of the desktop global toggle-window shortcut. */
-  'shortcuts:global-status': { args: []; result: ToggleWindowShortcutStatus }
-  /** Retries OS registration of the configured desktop global toggle-window shortcut after a failure. */
-  'shortcuts:retry-global': { args: []; result: ToggleWindowShortcutStatus }
+  /** Current OS registration status of a desktop global shortcut. */
+  'shortcuts:global-status': { args: [id: GlobalShortcutId]; result: GlobalShortcutStatus }
+  /** Retries OS registration of a configured desktop global shortcut after a failure. */
+  'shortcuts:retry-global': { args: [id: GlobalShortcutId]; result: GlobalShortcutStatus }
+  /** Starts the system's area capture; its result waits for `area-capture:take`. macOS only. */
+  'area-capture:start': { args: []; result: void }
+  /** Hands over the oldest finished capture once; null when none waits. */
+  'area-capture:take': { args: []; result: AreaCaptureResult | null }
   /** Of the accounts the panel finds old, the keys it may read now. */
   'tray:limits-due': { args: [keys: string[]]; result: string[] }
 }
@@ -1201,6 +1241,8 @@ export interface IpcEventContract {
   'remote:user-forwards-changed': UserForwardsStatus
   /** 本机流式文件收件箱状态或新文件接收摘要实时更新。 */
   'remote:inbox-changed': HostInboxStatus
+  /** Sent to every window: all inbox offers that wait for the user, the first to answer first. */
+  'remote:inbox-asks': InboxAsk[]
   /** 内置双向文件/目录传输的实时进度与终态推送。 */
   'remote:transfer-event': RemoteTransferItem
   /** 配置 E2EE 云同步状态、待确认门禁、冲突或密钥转交请求实时推送。 */
@@ -1244,8 +1286,8 @@ export interface IpcEventContract {
   'tray:shown': null
   /** To the menu bar panel: it was hidden, so it stops following anything until it shows. */
   'tray:hidden': null
-  /** Desktop global toggle-window shortcut registration status changed. */
-  'shortcuts:global-status-changed': ToggleWindowShortcutStatus
+  /** A desktop global shortcut's registration status changed. */
+  'shortcuts:global-status-changed': { id: GlobalShortcutId; status: GlobalShortcutStatus }
   /** To the menu bar panel: another connected host's agents changed. */
   'tray:host-agents-changed': TrayHostAgents[]
 }
@@ -1288,6 +1330,8 @@ export interface IpcSendContract {
   'app:page-visibility': [hidden: boolean]
   /** Windows 渲染端在主题翻转帧上报生效明暗模式，用于将 titleBarOverlay 符号色与页面过渡对齐。 */
   'window:color-mode': [mode: 'light' | 'dark']
+  /** What the page shows, by kind only, for the log to name when it stops responding. */
+  'window:content': [main: WindowMainKind, side: WindowSideKind | null]
   /** Closes the sender's window, as the menu's Close Window does. */
   'app:close-window': []
   /** Reloads the sender's own main window, allowed even while subframe revocation refuses normal IPC. */
@@ -1369,6 +1413,8 @@ export interface KettuApi {
   systemLocale: Locale
   app: {
     getInfo(): Promise<AppInfo>
+    /** Whether the user is at the computer and this window is the one they look at. */
+    userAtWindow(): Promise<boolean>
     /** The browser links open in outside Kettu, read once per run. */
     defaultBrowser(): Promise<DefaultBrowser>
     /** Read-only check of whether Kettu's macOS Dock pin has `dock-extra` enabled. */
@@ -1385,6 +1431,8 @@ export interface KettuApi {
     setPageVisibility?(hidden: boolean): void
     /** 渲染端在主题翻转帧通知主进程对齐原生窗口主题色（仅 Windows 桌面端生效）。 */
     syncColorMode?(mode: 'light' | 'dark'): void
+    /** Tells main what the page shows, by kind only. */
+    reportContent?(main: WindowMainKind, side: WindowSideKind | null): void
     closeWindow(): void
     /** Reloads the current app window without restarting background hosts. */
     reloadWindow(): void
@@ -1602,12 +1650,19 @@ export interface KettuApi {
     renameDevice(id: string, name: string): Promise<'not_renamed' | null>
     /** Removes the device and ends its sessions at once; null once removed, else why not. */
     removeDevice(id: string): Promise<'not_removed' | null>
+    /**
+     * Ends the device's connections without unpairing it; null once asked, else why not. Only the
+     * app on the host itself may: another computer or the web client is refused.
+     */
+    disconnectDevice(id: string): Promise<'not_disconnected' | null>
     /** The device's activity of the last 30 days, newest first. */
     activity(id: string): Promise<DeviceActivity[]>
     /** Removes every device and gives this computer a new identity. */
     reset(): Promise<void>
     /** Tries the direct connections' port again. */
     retryDirect(): Promise<void>
+    /** This computer's interfaces with the addresses direct connections can listen on. */
+    listenChoices(): Promise<ListenChoice[]>
     /** Tries every relay again. */
     retryRelay(): Promise<void>
     /** Measures latency to every official relay region on the host. */
@@ -1637,6 +1692,10 @@ export interface KettuApi {
     chooseInboxDir(): Promise<HostInboxStatus | null>
     /** 在系统访达/文件管理器中打开本机文件收件箱目录。 */
     openInboxDir(): Promise<void>
+    /** The inbox offers that wait for this computer's user, the first to answer first. */
+    pendingInboxAsks(): Promise<InboxAsk[]>
+    /** Takes or declines an offer; one that was answered or withdrawn meanwhile is left alone. */
+    answerInboxAsk(askId: string, receive: boolean): Promise<void>
     /** 探测当前主机本机活跃回环监听端口。 */
     listHostPorts(): Promise<DiscoveredLoopbackPort[]>
     /** 从远端主机下载任意文件到本地（桌面端弹出保存框；Web 端直接触发浏览器流式下载）。 */
@@ -1658,6 +1717,7 @@ export interface KettuApi {
     onChanged(listener: (status: RemoteStatus) => void): () => void
     onUserForwardsChanged(listener: (status: UserForwardsStatus) => void): () => void
     onInboxChanged(listener: (status: HostInboxStatus) => void): () => void
+    onInboxAsks(listener: (asks: InboxAsk[]) => void): () => void
     onTransferEvent(listener: (item: RemoteTransferItem) => void): () => void
     onPairing(listener: (event: RemotePairingEvent) => void): () => void
   }
@@ -1694,6 +1754,8 @@ export interface KettuApi {
     setRelayRoute(id: string, route: HostRelayRoute): Promise<'unknown_host' | null>
     /** Forgets the host here; nothing changes on it. Null once forgotten, else why not. */
     remove(id: string): Promise<'unknown_host' | null>
+    /** Disconnects from the host until `reconnect` or a restart; null once asked, else why not. */
+    disconnect(id: string): Promise<'unknown_host' | null>
     /** Tries the hosts not connected now, without waiting for the next try. */
     retry(): Promise<void>
     /** Measures latency to all official relay regions and known hosts' own relays. */
@@ -1702,7 +1764,7 @@ export interface KettuApi {
     updateSsh(id: string): Promise<SshManageResult>
     /** Reaches a host added over SSH at another address, once it reaches the same daemon there. */
     changeSsh(id: string, address: SshAddress): Promise<SshManageResult>
-    /** Tries a host added over SSH now; settles once the try did. */
+    /** Tries a host now, one the user disconnected too; settles once the try did. */
     reconnect(id: string): Promise<SshManageResult>
     /** Uninstalls Kettu from a host added over SSH, its data too with `data`, then forgets it. */
     uninstall(id: string, data: boolean): Promise<SshManageResult>
@@ -1755,9 +1817,16 @@ export interface KettuApi {
   }
   /** Desktop global shortcut registration status; web clients return a disabled snapshot. */
   shortcuts: {
-    globalStatus(): Promise<ToggleWindowShortcutStatus>
-    retryGlobal(): Promise<ToggleWindowShortcutStatus>
-    onGlobalStatusChanged(listener: (status: ToggleWindowShortcutStatus) => void): () => void
+    globalStatus(id: GlobalShortcutId): Promise<GlobalShortcutStatus>
+    retryGlobal(id: GlobalShortcutId): Promise<GlobalShortcutStatus>
+    onGlobalStatusChanged(
+      listener: (change: { id: GlobalShortcutId; status: GlobalShortcutStatus }) => void,
+    ): () => void
+  }
+  /** Capturing an area of this Mac's screen for the composer; does nothing elsewhere. */
+  areaCapture: {
+    start(): Promise<void>
+    take(): Promise<AreaCaptureResult | null>
   }
   /** The themes folder, which main reads and checks; the page never names a path. */
   themes: {
@@ -1822,6 +1891,11 @@ export interface KettuApi {
     chooseScratchRoot(defaultPath?: string | null): Promise<string | null>
     chooseRepository(defaultPath?: string | null): Promise<string | null>
     chooseAgentBinary(harnessId: HarnessId): Promise<string | null>
+    /**
+     * Runs the program of the same name found on PATH in place of the picked one that is gone.
+     * `path` is the one the page showed; main takes it only while the agent host names it too.
+     */
+    useFoundBinary(harnessId: HarnessId, path: string): Promise<void>
     /** Picks or creates a configuration folder for an agent to add, which `addAgent` accepts. */
     chooseAgentFolder(): Promise<string | null>
     chooseMcpbFile(): Promise<string | null>
@@ -1895,6 +1969,11 @@ export interface KettuApi {
     showDataFolder(): Promise<void>
     /** Shows a file or folder in the system file manager; optional `withinRoot` enforces canonical containment. */
     showItem(path: string, withinRoot?: string): Promise<void>
+    /**
+     * Selects a file or folder a reply names outside the project in the system file manager, after
+     * checking that it still exists. Never opens it.
+     */
+    locateItem(path: string): Promise<void>
     /** Opens an existing local regular file in the system's default app; optional `withinRoot` enforces canonical containment. */
     openFile(path: string, withinRoot?: string): Promise<void>
   }
@@ -1970,6 +2049,8 @@ export interface KettuApi {
     /** Stops waiting to restart; the update stays ready. */
     cancelRestartWhenIdle(): Promise<void>
     dismiss(): Promise<void>
+    /** Skips a version on this computer, or with null stops skipping. */
+    skip(version: string | null): Promise<UpdateStatus>
     /** Fetches or reads cached Markdown release notes for a specific version. */
     releaseNotes(version: string, options?: ReleaseNotesRequestOptions): Promise<ReleaseNotes>
     /** 聚合获取从当前版本到目标版本区间内的倒序发布说明（支持离线与单版本回退）。 */
@@ -1999,6 +2080,8 @@ export interface KettuApi {
   /** macOS Full Disk Access status, System Settings deep link, and Kettu.app drag helper. */
   fileAccess: {
     status(): Promise<FileAccessStatus>
+    startRecovery(error: string): Promise<StartAccessRecovery | null>
+    restart(): Promise<void>
     openSettings(): Promise<void>
     startAppDrag(): Promise<boolean>
   }
@@ -2012,6 +2095,16 @@ export interface KettuApi {
     close(sessionId: string): Promise<void>
     /** Opens a blank tab and selects it; null when the browser holds all the tabs it may. */
     newTab(sessionId: string): Promise<string | null>
+    /**
+     * Opens the address in a new tab and selects it, in one step so that it never loads in another
+     * tab; null when the browser holds all the tabs it may.
+     */
+    openTab(sessionId: string, url: string): Promise<string | null>
+    /**
+     * Opens a page an earlier run left in a tab of its own, leaving the selected tab as it is; null
+     * when the browser takes no tab now.
+     */
+    restoreTab(sessionId: string, url: string): Promise<string | null>
     /** Shows another tab; the agent keeps its own. */
     selectTab(sessionId: string, tabId: string): Promise<void>
     /** Closes a tab; closing the last one closes the browser. */
@@ -2019,6 +2112,8 @@ export interface KettuApi {
     revokeTab(sessionId: string, tabId: string): Promise<void>
     /** Where the pane's page sits, in device-independent pixels; null while it is not shown. */
     setBounds(sessionId: string, bounds: BrowserBounds | null): Promise<void>
+    /** Whether a divider that moves or resizes the page is dragged, which simplifies its light. */
+    setResizing(resizing: boolean): Promise<void>
     navigate(sessionId: string, url: string): Promise<void>
     /** Opens a link in the session's active browser (built-in or connected external), falling back to the system browser when external is offline. */
     openLink(sessionId: string, url: string): Promise<BrowserOpenLinkResult>

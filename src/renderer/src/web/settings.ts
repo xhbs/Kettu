@@ -23,6 +23,7 @@ import {
   migrateCodeSize,
   normalizeAppIcon,
   normalizeTextSize,
+  normalizeUiSize,
   normalizeTrayIconColor,
   normalizeTrayIconStyle,
   normalizeToolbarSettings,
@@ -292,6 +293,7 @@ function merge(settings: SettingsFile, patch: SettingsPatch): SettingsFile {
     effortStyle: isEffortStyle(next.appearance.effortStyle)
       ? next.appearance.effortStyle
       : DEFAULT_SETTINGS.appearance.effortStyle,
+    uiSize: normalizeUiSize(next.appearance.uiSize) ?? DEFAULT_SETTINGS.appearance.uiSize,
     textSize:
       normalizeTextSize(
         rawAppearance && 'textSize' in rawAppearance
@@ -362,6 +364,9 @@ function merge(settings: SettingsFile, patch: SettingsPatch): SettingsFile {
   next.shortcuts = {
     overrides: sanitizeShortcutOverrides(givenOverrides),
     toggleWindow: sanitizeToggleWindowShortcut(givenToggleWindow),
+    // A browser captures no screen, so these stay as they are.
+    captureArea: settings.shortcuts.captureArea,
+    captureAreaGlobal: settings.shortcuts.captureAreaGlobal,
   }
   next.hostWorkspaces = sanitizeHostWorkspaces(
     patch.hostWorkspaces !== undefined ? patch.hostWorkspaces : settings.hostWorkspaces,

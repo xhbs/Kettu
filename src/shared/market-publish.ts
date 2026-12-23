@@ -121,6 +121,58 @@ export interface ListingSource {
   repository?: string
   folder?: string
   private?: true
+  /** What brings new versions, for a listing published through Kettu's GitHub App. */
+  follow?: SourceFollow
+  /** `revoked` once the App may no longer read the repository. */
+  authorization?: 'revoked'
+}
+
+/** Whether new versions come with the repository's releases, or from a branch when asked for. */
+export type SourceFollow = 'release' | 'branch'
+
+/** Whether a listing follows `folder` of the GitHub repository `repository`, an `owner/repo`. */
+export function isSourcedFrom(
+  { source }: Pick<MineListing, 'source'>,
+  repository: string,
+  folder: string,
+): boolean {
+  return (
+    source?.follow !== undefined &&
+    source.repository?.toLowerCase() === `https://github.com/${repository}`.toLowerCase() &&
+    (source.folder ?? '') === folder
+  )
+}
+
+/** A version waiting for its publisher: of a new release, or of a branch when they asked for it. */
+export interface SourceDraft {
+  id: string
+  reason: 'release' | 'request'
+  tag?: string
+  commit?: string
+  notes?: string
+  createdAt: string
+}
+
+/** What a version is published from, for the service to read by itself at the commit in `ref`. */
+export interface GithubSource {
+  /** `owner/repo`, or the address of the release whose version it is. */
+  repository: string
+  folder?: string
+  ref: string
+  follow?: SourceFollow
+  branch?: string
+}
+
+/** A listing's field that can follow its repository, such as `locales.zh-CN.description`. */
+export const PIN_PATH =
+  /^(?:name|description|readme|examples|category|tags|homepage|license|screenshots|locales\.[A-Za-z0-9-]{2,35}\.(?:name|description|examples|readme))$/
+
+/** What a version was read from on GitHub; a private repository's name only its publisher gets. */
+export interface VersionSource {
+  repository?: string
+  folder: string
+  tag?: string
+  commit: string
 }
 
 /** A listing's name and one line in one language, as the service takes them. */
@@ -196,7 +248,7 @@ export interface PublishManifest {
   tags?: string[]
   /** The language `name` and `description` are written in, a BCP 47 tag. */
   language?: string
-  locales?: Record<string, { name?: string; description?: string }>
+  locales?: Record<string, { name?: string; description?: string; readme?: string }>
   examples?: Record<string, string[]>
   homepage?: string
   license?: string
@@ -257,6 +309,8 @@ export interface MineVersion {
   findings?: VersionFinding[]
   /** Why a `refused` version was not approved, and when. */
   refusal?: { reason: string; at: string; field?: string }
+  /** The repository and commit it was published from, if any. */
+  source?: VersionSource
   publishedAt: string
 }
 
@@ -308,6 +362,12 @@ export interface MineListing {
   license?: string | null
   source?: ListingSource | null
   screenshots?: ListingScreenshot[]
+  /**
+   * Only for a listing published through Kettu's GitHub App: the fields (`PIN_PATH`) its publisher
+   * changed, which no longer follow the repository, and the versions waiting for them.
+   */
+  pins?: string[]
+  drafts?: SourceDraft[]
   /** Why the newest version was refused, and the block (a field path) it is about, if any. */
   refusal?: { version: string; reason: string; at: string; field?: string }
   visibility: ListingVisibility
@@ -330,7 +390,12 @@ export interface MineListing {
 }
 
 /** What a publish answers: the listing, and the version held for review when it is not listed yet. */
-export type PublishResult = MineListing & { held?: string; holdReason?: VersionHoldReason }
+export type PublishResult = MineListing & {
+  held?: string
+  holdReason?: VersionHoldReason
+  /** Why the text changed on the publish page is not on the listing, though the version is out. */
+  textError?: string
+}
 
 /**
  * The versions of a listing that wait for review or were not approved, which its publisher still
@@ -521,6 +586,23 @@ export interface MarketFailure {
   problems?: MarketProblem[]
   bytes?: number
   limit?: number
+  /** Where the publisher lets Kettu's GitHub App read the repository. */
+  installUrl?: string
+  /** What the publisher's GitHub account may do in the repository. */
+  role?: string
+  /** The publisher's own listing of the same repository folder. */
+  listing?: string
+  /** Someone else's listing of it, which who manages the repository can claim. */
+  claim?: { listing: string; handle: string; slug: string }
+}
+
+/**
+ * What stands between the account and publishing a repository through Kettu's GitHub App.
+ * `unsupported` is a service without the App, where a repository is published as any folder is.
+ */
+export interface GithubAccess {
+  state: 'ok' | 'install' | 'connect' | 'only-you' | 'unsupported' | 'unknown'
+  installUrl?: string
 }
 
 /** A file of a version to publish, base64 since a forked host's messages are JSON. */
@@ -535,6 +617,13 @@ export type MarketCall =
   | { kind: 'set-publisher'; handle: string }
   | { kind: 'mine' }
   | { kind: 'publish'; manifest: PublishManifest; files: PublishFileData[] }
+  | { kind: 'publish-github'; manifest: PublishManifest; source: GithubSource }
+  | { kind: 'github-access'; repository: string }
+  | { kind: 'claim'; id: string }
+  | { kind: 'create-draft'; id: string }
+  | { kind: 'publish-draft'; id: string; draft: string; manifest: PublishManifest }
+  | { kind: 'dismiss-draft'; id: string; draft: string }
+  | { kind: 'unpin'; id: string; path: string }
   | { kind: 'update'; id: string; change: ListingChange }
   | { kind: 'withdraw'; id: string; version: string }
   | { kind: 'delete'; id: string }
@@ -565,6 +654,13 @@ export interface MarketResults {
   'set-publisher': MarketPublisher
   mine: MarketMine
   publish: PublishResult
+  'publish-github': PublishResult
+  'github-access': GithubAccess
+  claim: MineListing
+  'create-draft': SourceDraft[]
+  'publish-draft': PublishResult
+  'dismiss-draft': SourceDraft[]
+  unpin: MineListing
   update: MineListing
   withdraw: MineListing
   delete: null
@@ -706,7 +802,29 @@ export interface PublishDraftEdits {
   examples?: string[] | null
   homepage?: string | null
   license?: string | null
+  /**
+   * On a new version of a listing, what was changed and is not on the listing yet: the page saves
+   * a listing's text to it at once, and takes each change out here when that worked. Absent from
+   * drafts of older versions, whose other fields may be on the listing already.
+   */
+  unsaved?: UnsavedListing
   updatedAt: number
+}
+
+/** Changes to an existing listing that it does not have yet; a field left out has none. */
+export interface UnsavedListing {
+  name?: string
+  description?: string
+  about?: string
+  categories?: string[]
+  examples?: string[]
+  /** Null takes it off the listing. */
+  homepage?: string | null
+  license?: string | null
+  /** The name and one line in languages other than the original. */
+  locales?: Record<string, { name: string; description: string }>
+  /** The README in languages other than the original. */
+  readmes?: Record<string, string>
 }
 
 /** A version the user put off, or the service refused, kept on the host to publish later. */
@@ -733,6 +851,67 @@ const DRAFT_LINE_CHARS = 1000
 /** The most a draft keeps of a README, as long as the service takes one. */
 export const DRAFT_ABOUT_CHARS = 20_000
 
+/** `now` with `change` added: its fields in place of the same ones, language by language. */
+export function addUnsaved(now: UnsavedListing, change: UnsavedListing): UnsavedListing {
+  return {
+    ...now,
+    ...change,
+    ...(change.locales ? { locales: { ...now.locales, ...change.locales } } : {}),
+    ...(change.readmes ? { readmes: { ...now.readmes, ...change.readmes } } : {}),
+  }
+}
+
+/** A field's value to compare, without the spaces around text, which a save takes off. */
+function savedForm(value: unknown): string {
+  return JSON.stringify(value, (_, item: unknown) =>
+    typeof item === 'string' ? item.trim() : item,
+  )
+}
+
+function withoutSaved<T extends object>(now: T, saved: object): T {
+  const values = saved as Record<string, unknown>
+  return Object.fromEntries(
+    Object.entries(now).filter(
+      ([key, value]) => !(key in values) || savedForm(value) !== savedForm(values[key]),
+    ),
+  ) as T
+}
+
+/** `now` without what `saved` put on the listing; a field changed again since then stays. */
+export function clearUnsaved(now: UnsavedListing, saved: UnsavedListing): UnsavedListing {
+  const { locales, readmes, ...fields } = now
+  const { locales: savedLocales = {}, readmes: savedReadmes = {}, ...savedFields } = saved
+  const leftLocales = withoutSaved(locales ?? {}, savedLocales)
+  const leftReadmes = withoutSaved(readmes ?? {}, savedReadmes)
+  return {
+    ...withoutSaved(fields, savedFields),
+    ...(Object.keys(leftLocales).length > 0 ? { locales: leftLocales } : {}),
+    ...(Object.keys(leftReadmes).length > 0 ? { readmes: leftReadmes } : {}),
+  }
+}
+
+/** Whether a service keeps a listing's text with the listing, so that an edit saves at once. */
+export function savesListingText(mine: MarketMine | null | undefined): boolean {
+  return Boolean(mine?.listings.some((item) => Array.isArray(item.categories)))
+}
+
+/**
+ * Whether the publish page made a draft only to keep edits of an existing listing, and none of
+ * them waits to be published: they are on the listing already. Such a draft needs no attention.
+ */
+export function isSpentDraft(draft: PublishDraft, mine: MarketMine | null): boolean {
+  const { edits, listingId } = draft
+  if (!edits || listingId === null) return false
+  if (draft.sessionId !== null || draft.agentId !== null || draft.error !== null) return false
+  if (edits.notes?.trim()) return false
+  if (edits.unsaved) return Object.keys(edits.unsaved).length === 0
+  // Older versions kept what was saved to the listing too. While the listings cannot be read,
+  // it is taken for that.
+  return (
+    mine === null || (savesListingText(mine) && mine.listings.some((item) => item.id === listingId))
+  )
+}
+
 /**
  * A publish page's edits as stored or sent, which are untrusted: null when they are not edits at
  * all, and otherwise only what fits, so one bad field never loses the rest.
@@ -747,23 +926,65 @@ export function parseDraftEdits(value: unknown): PublishDraftEdits | null {
   const name = line(o.name)
   const description = line(o.description)
   if (language === null || name === null || description === null) return null
-  const locales: PublishDraftEdits['locales'] = {}
-  if (typeof o.locales === 'object' && o.locales !== null && !Array.isArray(o.locales)) {
-    for (const [code, text] of Object.entries(o.locales).slice(0, LISTING_LOCALES_MAX)) {
+  const localesIn = (item: unknown): PublishDraftEdits['locales'] => {
+    const locales: PublishDraftEdits['locales'] = {}
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) return locales
+    for (const [code, text] of Object.entries(item).slice(0, LISTING_LOCALES_MAX)) {
       const t = text as Record<string, unknown> | null
       const n = line(t?.name)
       const d = line(t?.description)
       if (LOCALE_CODE.test(code) && n !== null && d !== null)
         locales[code] = { name: n, description: d }
     }
+    return locales
   }
   const long = (item: unknown, max: number): string | null =>
     typeof item === 'string' && item.length <= max ? item : null
-  const categories = Array.isArray(o.categories)
-    ? o.categories
-        .filter((item): item is string => typeof item === 'string' && CATEGORY_SLUG.test(item))
-        .slice(0, LISTING_CATEGORIES_MAX)
-    : null
+  const categoriesIn = (item: unknown): string[] | null =>
+    Array.isArray(item)
+      ? item
+          .filter((each): each is string => typeof each === 'string' && CATEGORY_SLUG.test(each))
+          .slice(0, LISTING_CATEGORIES_MAX)
+      : null
+  const examplesIn = (item: unknown): string[] | null =>
+    Array.isArray(item)
+      ? item
+          .filter((each): each is string => typeof each === 'string' && each.length <= 240)
+          .slice(0, LISTING_EXAMPLES_MAX)
+      : null
+  const homepageIn = (item: unknown): string | null =>
+    typeof item === 'string' && /^https:\/\/\S+$/.test(item) && item.length <= 2048 ? item : null
+  const licenseIn = (item: unknown): string | null =>
+    typeof item === 'string' && LICENSE_ID.test(item) ? item : null
+  const unsavedIn = (item: object): UnsavedListing => {
+    const u = item as Record<string, unknown>
+    const out: UnsavedListing = {}
+    const ownName = line(u.name)
+    const ownLine = line(u.description)
+    const about = long(u.about, DRAFT_ABOUT_CHARS)
+    const picked = categoriesIn(u.categories)
+    const examples = examplesIn(u.examples)
+    const homepage = homepageIn(u.homepage)
+    const license = licenseIn(u.license)
+    const locales = localesIn(u.locales)
+    const readmes: Record<string, string> = {}
+    if (typeof u.readmes === 'object' && u.readmes !== null && !Array.isArray(u.readmes)) {
+      for (const [code, text] of Object.entries(u.readmes).slice(0, LISTING_LOCALES_MAX)) {
+        const readme = long(text, DRAFT_ABOUT_CHARS)
+        if (LOCALE_CODE.test(code) && readme !== null) readmes[code] = readme
+      }
+    }
+    if (ownName !== null) out.name = ownName
+    if (ownLine !== null) out.description = ownLine
+    if (about !== null) out.about = about
+    if (picked) out.categories = picked
+    if (examples) out.examples = examples
+    if (homepage !== null || u.homepage === null) out.homepage = homepage
+    if (license !== null || u.license === null) out.license = license
+    if (Object.keys(locales).length > 0) out.locales = locales
+    if (Object.keys(readmes).length > 0) out.readmes = readmes
+    return out
+  }
   const visibility = PUBLISH_VISIBILITIES.includes(o.visibility as PublishVisibility)
     ? (o.visibility as PublishVisibility)
     : null
@@ -771,23 +992,17 @@ export function parseDraftEdits(value: unknown): PublishDraftEdits | null {
     language,
     name,
     description,
-    locales,
+    locales: localesIn(o.locales),
     about: long(o.about, DRAFT_ABOUT_CHARS),
-    categories,
+    categories: categoriesIn(o.categories),
     notes: long(o.notes, LISTING_NOTES_CHARS),
     visibility,
-    examples: Array.isArray(o.examples)
-      ? o.examples
-          .filter((item): item is string => typeof item === 'string' && item.length <= 240)
-          .slice(0, LISTING_EXAMPLES_MAX)
-      : null,
-    homepage:
-      typeof o.homepage === 'string' &&
-      /^https:\/\/\S+$/.test(o.homepage) &&
-      o.homepage.length <= 2048
-        ? o.homepage
-        : null,
-    license: typeof o.license === 'string' && LICENSE_ID.test(o.license) ? o.license : null,
+    examples: examplesIn(o.examples),
+    homepage: homepageIn(o.homepage),
+    license: licenseIn(o.license),
+    ...(typeof o.unsaved === 'object' && o.unsaved !== null && !Array.isArray(o.unsaved)
+      ? { unsaved: unsavedIn(o.unsaved) }
+      : {}),
     updatedAt: typeof o.updatedAt === 'number' && Number.isFinite(o.updatedAt) ? o.updatedAt : 0,
   }
 }

@@ -34,6 +34,7 @@ import { parsePluginSyncBackendId } from '@shared/plugin-sync'
 import { PLUGIN_THEMES_FILE } from '@shared/plugin-themes'
 import { addressKey, MAX_OWN_ADDRESSES, parsePort } from '@shared/remote/address'
 import { deviceId } from '@shared/remote/device'
+import { parseListenWords, type DirectListen } from '@shared/remote/listen'
 import { normalizeHostDisplayName } from '@shared/remote/hosts'
 import { PUSH_URL, PUSH_URL_ENV, pushUrlFrom } from '@shared/remote/push'
 import {
@@ -146,7 +147,8 @@ import { keyPath, logFolderPath } from './paths'
 import { clearRuntimeDaemonRecord, writeRuntimeDaemonRecord } from './runtime'
 import { clearReports, daemonReport, reportsFolder, submitBundle } from './problem-report'
 import { RESUME_CACHE_DIR_NAME } from './package-download'
-import { DaemonUpdater, detectContainerEnvironment } from './remote-updater'
+import { DaemonUpdater, runsFromDockerImage } from './remote-updater'
+import { readSkippedUpdate, writeSkippedUpdate } from './skipped-update'
 import { readSshPort, writeSshPort } from './ssh-port'
 import { installedVersions } from './update'
 import { createStorageCleanupService, type StorageCleanupOptions } from '../main/storage-cleanup'
@@ -158,6 +160,17 @@ export const SERVICE_ENV = 'KETTU_DAEMON_SERVICE'
 
 /** Names the direct connections' port at every start, in place of the one picked on the first. */
 export const DIRECT_PORT_ENV = 'KETTU_DIRECT_PORT'
+
+/** Names where direct connections listen at every start: `all`, or interfaces and addresses. */
+export const DIRECT_LISTEN_ENV = 'KETTU_DIRECT_LISTEN'
+
+/**
+ * Reads `KETTU_DIRECT_LISTEN`; null when it is not as it should be. Someone meant to restrict it
+ * then, so the daemon listens nowhere rather than everywhere.
+ */
+export function parseListenEnv(text: string): { listen: DirectListen } | null {
+  return parseListenWords(text.split(',').filter((word) => word.trim() !== ''))
+}
 
 /** Opts in to letting paired web clients manage relays, discovery, and device pairing at start. */
 export const WEB_REMOTE_ADMIN_ENV = 'KETTU_WEB_REMOTE_ADMIN'
@@ -212,7 +225,6 @@ export interface DaemonStorageCleanupOptions {
   bundleDir: string
   isUpdateBusy: () => boolean
   rebuildSearchIndex: () => Promise<void>
-  pruneArchivedBotWork?: StorageCleanupOptions['pruneArchivedBotWork']
   logsDir?: () => string | null
   platform?: StorageCleanupOptions['platform']
   daemonTmpDir?: string | null
@@ -242,7 +254,6 @@ export function createDaemonStorageCleanup(options: DaemonStorageCleanupOptions)
     ...(options.now ? { now: options.now } : {}),
     isUpdateBusy: options.isUpdateBusy,
     rebuildSearchIndex: options.rebuildSearchIndex,
-    ...(options.pruneArchivedBotWork ? { pruneArchivedBotWork: options.pruneArchivedBotWork } : {}),
     log: options.log ?? createLogger('storage-cleanup'),
   })
 }
@@ -531,6 +542,16 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         throw new ControlError('not_found', 'This address is not in the list')
       }
       changeSettings({ remote: { direct: { addresses: kept } } })
+      return directReport()
+    },
+    'direct.listen': async ({ listen }) => {
+      const running = starting()
+      const before = running.directStatus()
+      const now = settings.get().remote.direct.listen ?? null
+      if (JSON.stringify(listen) !== JSON.stringify(now)) {
+        changeSettings({ remote: { direct: { listen } } })
+        await running.directSettled(before)
+      }
       return directReport()
     },
     'direct.web': async ({ enabled }) => {
@@ -859,6 +880,17 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         settings.update({ remote: { direct: { port } } })
       }
     }
+    const wantedListen = options.env[DIRECT_LISTEN_ENV]?.trim()
+    if (wantedListen) {
+      const parsed = parseListenEnv(wantedListen)
+      if (!parsed) {
+        log.error(
+          `${DIRECT_LISTEN_ENV} must be all, or names of interfaces and IP addresses separated ` +
+            'by commas; direct connections do not listen until it is',
+        )
+      }
+      settings.update({ remote: { direct: { listen: parsed ? parsed.listen : [] } } })
+    }
     const wantedWebAdmin = options.env[WEB_REMOTE_ADMIN_ENV]?.trim()
     if (wantedWebAdmin) {
       const enabled = parseWebAdminEnv(wantedWebAdmin)
@@ -879,6 +911,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       }
     }
     sshPort = await readSshPort(options.dataPath)
+    const skippedUpdate = await readSkippedUpdate(options.dataPath)
     // The daemon always serves devices; the first run picks the direct connections' port, which
     // hold on while the relay is not in use.
     if (!settings.get().remote.enabled) settings.update({ remote: { enabled: true } })
@@ -1166,12 +1199,13 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
           () => null,
           (error: unknown) => (error as Error).message,
         ),
-      providerKey: (providerId, value) =>
-        marketKeys.setProviderKey(providerId, value).then(
+      providerKey: (providerId, value, addresses) =>
+        marketKeys.setProviderKey(providerId, value, addresses).then(
           () => null,
           (error: unknown) => (error as Error).message,
         ),
       firstStart: (harnesses) => settings.firstStart(harnesses),
+      agentUsed: (agentId) => settings.agentUsed(agentId),
       pluginThemes: () => admin?.refreshThemes(),
       privateKey: identity.privateKey,
       deviceKey: deviceKey?.privateKey ?? null,
@@ -1588,12 +1622,11 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     void configSync.start().catch((error: unknown) => {
       configSyncLog.warn(`Daemon config sync init failed: ${String(error)}`)
     })
-    const inContainer = await detectContainerEnvironment({ env: options.env })
     const updater = new DaemonUpdater({
       version: options.version,
       bundleDir: options.bundleDir,
       service: options.env[SERVICE_ENV] === '1',
-      container: inContainer,
+      container: runsFromDockerImage(options.env),
       env: options.env,
       proxy: () => settings.get().proxy,
       ownRelayUrl: () => ownRelayBypassUrls(settings.get()),
@@ -1611,6 +1644,12 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       busyWork: (timeoutMs) => collectBusyWork(timeoutMs),
       isInitiatorOnline: (deviceId) => running.remoteAccess().online.includes(deviceId),
       onChanged: (next) => admin?.updatesChanged(next),
+      skipped: skippedUpdate,
+      saveSkipped: (version) => {
+        writeSkippedUpdate(options.dataPath, version).catch((error: unknown) => {
+          log.warn(`Could not keep the skipped update: ${String(error)}`)
+        })
+      },
     })
     updaterRef = updater
     running.onBusyChanged(() => updater.notifyBusyChanged())
@@ -1636,7 +1675,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         )
       },
       rebuildSearchIndex: () => running.rebuildSearchIndex(),
-      pruneArchivedBotWork: (pruneOptions) => running.pruneArchivedBotWork(pruneOptions),
     })
     admin = await startDaemonAdmin({
       dataPath: options.dataPath,
@@ -1766,7 +1804,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         return
       }
       const result = await useOwn({ url: parsed.url, key: parsed.key, pin: parsed.pin })
-      if (result.ok) log.info(`Using the relay at ${parsed.url}`)
+      if (result.ok) log.info(`Using the relay in ${RELAY_LINK_ENV}`)
       else log.error(`The relay in ${RELAY_LINK_ENV} did not pass its check: ${result.problem}`)
     }
 
@@ -1775,7 +1813,9 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         .split(/[\r\n,]+/)
         .map((item) => item.trim())
         .filter((item) => item.length > 0)
-      for (const item of items) {
+      // The log names a relay by its place in the variable, since its address is the owner's own.
+      for (const [index, item] of items.entries()) {
+        const which = `relay ${index + 1} in ${RELAY_LINKS_ENV}`
         const parsed = parseRelayLink(item)
         if (!parsed?.key) {
           log.error(`${RELAY_LINKS_ENV} contains an invalid relay link (missing key or URL)`)
@@ -1797,17 +1837,13 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
             pin: parsed.pin,
             enabled: true,
           })
-          if (updated.ok) log.info(`Updated relay at ${parsed.url}`)
-          else
-            log.error(
-              `The relay ${parsed.url} in ${RELAY_LINKS_ENV} failed check: ${updated.problem}`,
-            )
+          if (updated.ok) log.info(`Updated ${which}`)
+          else log.error(`The ${which} failed its check: ${updated.problem}`)
           continue
         }
         const added = await addOwn({ url: parsed.url, key: parsed.key, pin: parsed.pin })
-        if (added.ok) log.info(`Added relay at ${parsed.url}`)
-        else
-          log.error(`The relay ${parsed.url} in ${RELAY_LINKS_ENV} failed check: ${added.problem}`)
+        if (added.ok) log.info(`Added ${which}`)
+        else log.error(`The ${which} failed its check: ${added.problem}`)
       }
     }
     log.info(
@@ -1942,8 +1978,8 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   }
 
   function directReport(): DirectReport {
-    const { port, web, addresses } = settings.get().remote.direct
-    return { port, web, own: addresses, status: starting().directStatus() }
+    const { port, web, addresses, listen = null } = settings.get().remote.direct
+    return { port, web, own: addresses, listen, status: starting().directStatus() }
   }
 
   function proxyReport(): ProxyReport {

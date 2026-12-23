@@ -1,4 +1,12 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
+import {
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+} from 'react'
 import {
   Alert02Icon,
   ArrowRight01Icon,
@@ -72,7 +80,9 @@ import { TrayStyles } from '@renderer/features/session/composer/affect-styles'
 import { ThreadSkeleton } from '@renderer/features/session/session-states'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { useNarrowWindow } from '@renderer/features/shell/narrow'
+import { RowEndContext } from '@renderer/features/shell/corner'
 import { SHEET, SHEET_PANEL } from '@renderer/features/shell/sheet'
+import { TITLE_FIELD, TITLE_NAME } from '@renderer/features/shell/title-name'
 import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
 import { useRenaming } from '@renderer/features/sidebar/use-renaming'
 import { errorMessage, host, hostAt, taskHost } from '@renderer/lib/host'
@@ -134,9 +144,9 @@ function defaultStepOf(view: TaskView): string {
 
 /**
  * Plan A native dual-sheet Task workbench:
- * - Left independent SHEET: 52px top bar (TaskRing, title, workflow chip, Flowchart | Timeline
+ * - Left independent SHEET: top bar (TaskRing, title, workflow chip, Flowchart | Timeline
  *   switch, inspector toggle), top-down vertical flowchart or timeline, and bottom NotesComposer.
- * - Right independent SHEET: flush 52px TaskInspector with Step / Needs / Deliverables / Host & Pin.
+ * - Right independent SHEET: TaskInspector with Step / Needs / Deliverables / Host & Pin.
  */
 export default function TaskPage({ taskId, flow }: { taskId: string; flow: boolean }) {
   const { t } = useTranslation('tasks')
@@ -153,6 +163,7 @@ export default function TaskPage({ taskId, flow }: { taskId: string; flow: boole
   useTaskSessions(taskId, missing, !!task && !away)
 
   const narrow = useNarrowWindow()
+  const end = useContext(RowEndContext)
   const [inspectorPref, setInspectorPref] = useState<boolean | null>(null)
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null)
   const [userTab, setUserTab] = useState<TaskInspectorTab | null>(null)
@@ -225,8 +236,8 @@ export default function TaskPage({ taskId, flow }: { taskId: string; flow: boole
     if (ready && element) element.scrollTop = element.scrollHeight
   }, [ready, flow])
 
-  // Shown, it counts as read.
-  const unread = task?.unread === true
+  // Shown, it counts as read, but for the user's own mark, which opening it took back already.
+  const unread = task?.unread === true && !task.manualUnread
   useEffect(() => {
     if (unread) void updateTask(taskId, { unread: false }).catch(() => {})
   }, [unread, taskId])
@@ -323,6 +334,7 @@ export default function TaskPage({ taskId, flow }: { taskId: string; flow: boole
     workbenchLayout.showInspector && view ? (
       <div className={cn(SHEET, 'flex h-full min-h-0 min-w-0 flex-1 flex-col')}>
         <TaskInspector
+          overlay={workbenchLayout.showNarrowInspector}
           view={view}
           selectedStepId={effectiveStepId}
           tab={inspectorTab}
@@ -353,7 +365,9 @@ export default function TaskPage({ taskId, flow }: { taskId: string; flow: boole
           style={SHEET_PANEL}
           className="flex min-w-0 flex-col"
         >
-          {leftSheet}
+          <RowEndContext value={end && !(workbenchLayout.showWideInspector && rightSheet)}>
+            {leftSheet}
+          </RowEndContext>
         </ResizablePanel>
         {workbenchLayout.showWideInspector && rightSheet && (
           <>
@@ -424,6 +438,7 @@ function TaskBar({
   const titleRef = useRef<HTMLButtonElement>(null)
   const rename = useRenaming(() => titleRef.current)
   const [width, setWidth] = useState(0)
+  const measure = () => setWidth(titleRef.current?.getBoundingClientRect().width ?? 0)
   const [moreOpen, setMoreOpen] = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const [deleting, setDeleting] = useState(false)
@@ -437,19 +452,20 @@ function TaskBar({
         {rename.renaming ? (
           <TaskTitleField
             task={task}
+            caretAt={rename.caretAt}
             onDone={rename.finish}
-            style={{ minWidth: Math.max(width - 5, 0) }}
-            className="ks-title mx-[2.5px] field-sizing-content h-[23px] rounded-sm bg-transparent px-[1.5px] py-0 font-sans text-label font-medium outline-[1.5px] outline-offset-1 outline-edit-ring outline-solid selection:bg-edit-selection aria-invalid:outline-danger"
+            style={{ minWidth: width }}
+            className={TITLE_FIELD}
           />
         ) : (
           <Button
             ref={titleRef}
             variant="ghost"
             title={task.title}
-            className="ks-title -mx-1 h-7 min-w-16 shrink-10 rounded-md px-1 font-sans text-label font-medium focus-visible:outline-[1.5px] focus-visible:-outline-offset-[1.5px] focus-visible:outline-edit-ring focus-visible:outline-solid active:not-aria-[haspopup]:translate-y-0"
-            onClick={() => {
-              setWidth(titleRef.current?.offsetWidth ?? 0)
-              rename.start()
+            className={cn(TITLE_NAME, 'min-w-16')}
+            onClick={(event) => {
+              measure()
+              rename.start(event)
             }}
           >
             <span className="truncate">{task.title}</span>
@@ -478,7 +494,7 @@ function TaskBar({
               task={task}
               place="page"
               onRename={() => {
-                setWidth(titleRef.current?.offsetWidth ?? 0)
+                measure()
                 rename.menu.onRename()
               }}
               onCancel={() => setCancelling(true)}
@@ -918,13 +934,14 @@ function StepActionComposer({
           }
           readyAttachments = prepared.attachments
         }
-        const next = await hostAt(targetHostId, 'tasks.retriggerStep', {
-          taskId: targetTaskId,
-          stepId: targetStepId,
-          ...(trimmed ? { text: trimmed } : {}),
-          ...(readyAttachments.length > 0 ? { attachments: readyAttachments } : {}),
-        })
-        useTasksStore.getState().receive(next, targetHostId)
+        await useTasksStore.getState().request(targetHostId, () =>
+          hostAt(targetHostId, 'tasks.retriggerStep', {
+            taskId: targetTaskId,
+            stepId: targetStepId,
+            ...(trimmed ? { text: trimmed } : {}),
+            ...(readyAttachments.length > 0 ? { attachments: readyAttachments } : {}),
+          }),
+        )
         useTasksStore.getState().clearStepDraft(targetTaskId, targetStepId, {
           mode: 'all',
           onlyIfTextEquals: sentText,
@@ -965,7 +982,7 @@ function StepActionComposer({
               key={item.id}
               title={item.error}
               className={cn(
-                'inline-flex max-w-full items-center gap-1 rounded-md px-2 py-0.5 text-[11px]',
+                'inline-flex max-w-full items-center gap-1 rounded-md px-2 py-0.5 text-[calc(11px*var(--ui-scale))]',
                 item.error
                   ? 'border border-danger/40 bg-(--danger-tint) text-danger'
                   : 'bg-subtle text-primary',

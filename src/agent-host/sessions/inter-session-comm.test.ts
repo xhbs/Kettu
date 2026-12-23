@@ -27,12 +27,11 @@ import {
 import { Diagnostics } from '../diagnostics'
 import type { HostedContext } from '../driver'
 import { Projects } from '../projects'
-import { combineReportTexts, SessionTools, type SessionToolsDeps } from '../session-tools'
-import {
-  SessionManager,
-  shouldDisableDefaultModeRequestUserInput,
-  type SessionEvents,
-} from '../sessions'
+import { SessionTools } from '../session-tools'
+import { combineReportTexts } from '../session-tools/reports'
+import type { SessionToolsDeps } from '../session-tools/types'
+import { SessionManager, shouldDisableDefaultModeRequestUserInput } from '../sessions'
+import type { SessionEvents } from './deps'
 import { returnedFile, sessionsFile } from '../storage'
 import type { ScratchFolders } from '../scratch'
 import { FakeChild, FakeClaudeSdk, type FakeQuery } from '../testing/fake-claude-sdk'
@@ -453,7 +452,7 @@ describe('independent inter-session communication channel', () => {
 
     await vi.waitFor(() => expect(fake.steers).toHaveLength(1))
     expect(fake.steers[0]!.text).toContain(childId)
-    expect(sessions.pendingInterSessionOf(caller.id)).toEqual([])
+    await vi.waitFor(() => expect(sessions.pendingInterSessionOf(caller.id)).toEqual([]))
     fake.prompts[0]!.done.resolve({ stopReason: 'end_turn' })
   })
 
@@ -639,6 +638,83 @@ describe('independent inter-session communication channel', () => {
     // User's queued message stays safely in session.queue without being lost or overwritten.
     expect((await sessions.open(childId)).session.queue).toHaveLength(1)
     fake.prompts[1]!.done.resolve({ stopReason: 'end_turn' })
+  })
+
+  describe('an OMP caller idle on background work (#8510)', () => {
+    async function waitingCaller(agentId: 'omp' | 'codex' = 'omp') {
+      const host = setup(true)
+      const { sessions, fake } = host
+      await sessions.load()
+      const caller = await sessions.create({ agentId, projectPath: '/repo' })
+      await sessions.prompt(caller.id, [{ type: 'text', text: 'Run a long build' }])
+      await vi.waitFor(() => expect(fake.prompts).toHaveLength(1))
+      // OMP takes no steer while it only waits, though `session/prompt` is still open.
+      fake.setSteerOutcome('promptRequired')
+      const setWaiting = (waiting: boolean): void =>
+        fake.targets.get(fake.prompts[0]!.acpSessionId)!.apply({
+          patches: [],
+          effects: [{ kind: 'waitingBackground', waiting }],
+        })
+      const report = () =>
+        sessions.deliverBotReport(caller.id, 'Child finished', {
+          sessionId: 'child-1',
+          title: 'Child',
+          ended: { agent: 'Codex', stopReason: 'end_turn', completedAt: 1 },
+        })
+      return { ...host, caller, setWaiting, report }
+    }
+
+    it('wakes the caller with a child report instead of holding it', async () => {
+      const { sessions, fake, caller, setWaiting, report } = await waitingCaller()
+      setWaiting(true)
+      await report()
+
+      await vi.waitFor(() => expect(fake.prompts).toHaveLength(2))
+      expect(fake.cancels).toHaveLength(1)
+      expect(fake.prompts[1]!.text).toContain('Child finished')
+      expect(sessions.pendingInterSessionOf(caller.id)).toEqual([])
+      const { session, entries } = await sessions.open(caller.id)
+      expect(session.queuePaused).toBe(false)
+      // The caller had finished its reply, so its turn does not read as stopped.
+      expect(entries.filter((e) => e.kind === 'turn_end').map((e) => e.stopReason)).not.toContain(
+        'cancelled',
+      )
+      fake.prompts[1]!.done.resolve({ stopReason: 'end_turn' })
+    })
+
+    it('leaves a caller that still works alone until it starts waiting', async () => {
+      const { sessions, fake, caller, setWaiting, report } = await waitingCaller()
+      await report()
+      await vi.waitFor(() => expect(fake.steers).toHaveLength(1))
+      await new Promise((resolve) => setTimeout(resolve, 120))
+      expect(fake.cancels).toEqual([])
+      expect(sessions.pendingInterSessionOf(caller.id)).toHaveLength(1)
+
+      setWaiting(true)
+      await vi.waitFor(() => expect(fake.prompts).toHaveLength(2))
+      expect(fake.prompts[1]!.text).toContain('Child finished')
+      fake.prompts[1]!.done.resolve({ stopReason: 'end_turn' })
+    })
+
+    it('delivers a plain session message the same way', async () => {
+      const { sessions, fake, caller, setWaiting } = await waitingCaller()
+      setWaiting(true)
+      const from = { sessionId: 'child-1', title: 'Child' }
+      await sessions.sendFromTool(caller.id, 'A question', from, false)
+      await vi.waitFor(() => expect(fake.prompts).toHaveLength(2))
+      expect(fake.prompts[1]!.text).toBe('A question')
+      fake.prompts[1]!.done.resolve({ stopReason: 'end_turn' })
+    })
+
+    it('never stops another agent, whose refusal means its turn is ending', async () => {
+      const { fake, setWaiting, report } = await waitingCaller('codex')
+      setWaiting(true)
+      await report()
+      await vi.waitFor(() => expect(fake.steers).toHaveLength(1))
+      await new Promise((resolve) => setTimeout(resolve, 120))
+      expect(fake.cancels).toEqual([])
+      fake.prompts[0]!.done.resolve({ stopReason: 'end_turn' })
+    })
   })
 
   it('never marks human user prompts or user steers as interSession', async () => {
@@ -2281,7 +2357,7 @@ describe('running sub-session follow-up and steering stall guards (#7651)', () =
     await permPromise
     await vi.waitFor(() => expect(fake.steers).toHaveLength(1))
     expect(fake.steers[0]!.text).toBe('Parent follow-up after withdrawal')
-    expect(sessions.pendingInterSessionOf(childId)).toEqual([])
+    await vi.waitFor(() => expect(sessions.pendingInterSessionOf(childId)).toEqual([]))
 
     fake.prompts[0]!.done.resolve({ stopReason: 'end_turn' })
   })

@@ -8,6 +8,7 @@ import {
   estimateAxisTextWidth,
   placeNowLabel,
   placePeakLabel,
+  placeTrendLabels,
 } from '@shared/usage-trend-layout'
 import { useTokenUnit } from '@renderer/hooks/use-token-unit'
 import { useClock } from '@renderer/lib/use-now'
@@ -57,6 +58,12 @@ const TITLE = {
 
 const PAD_TOP = 22
 const PAD_BOTTOM = 20
+/** The baseline of the now line's label. */
+const NOW_LABEL_Y = PAD_TOP + 2
+/** The height of a line of the plot's text until it is measured. */
+const TEXT_HEIGHT = 14
+/** Up to this many hours, as in a short plan window, the axis names each when there is room. */
+const FEW_HOURS = 12
 /** The least room between two of the axis's dates. */
 const LABEL_GAP = 52
 /** How far apart the segments of a stacked bar sit. */
@@ -84,11 +91,11 @@ export function TrendCard({
 }: {
   unit: TrendUnit
   bars: TrendBar[]
-  /** The end of the hour under way for a one-day range; null for a range of days. */
+  /** The end of the period under way when some are still to come; null for a range of days. */
   begun: number | null
   zoned: boolean
   kind: MetricKind
-  /** For today, each local hour's daily average over the last 30 days. */
+  /** For a trend by hour, each local hour's daily average over the last 30 days. */
   hourAverage: readonly number[] | null
   tokensUsed: boolean
   today: number
@@ -183,7 +190,8 @@ export function TrendCard({
     tickMax: number
     peak: number
     now: number
-  }>({ key: '', tickMax: 0, peak: 0, now: 0 })
+    textHeight: number
+  }>({ key: '', tickMax: 0, peak: 0, now: 0, textHeight: 0 })
 
   useLayoutEffect(() => {
     const svg = plot.current?.querySelector('svg')
@@ -198,15 +206,19 @@ export function TrendCard({
       const w = textWidth(el)
       if (w > tickMax) tickMax = w
     }
-    const peakWidth = textWidth(svg.querySelector<SVGTextElement>('.k-u-plot__peak'))
+    const peakEl = svg.querySelector<SVGTextElement>('.k-u-plot__peak')
+    const peakWidth = textWidth(peakEl)
+    const textHeight =
+      peakEl && typeof peakEl.getBBox === 'function' ? Math.ceil(peakEl.getBBox().height) : 0
     const nowWidth = textWidth(svg.querySelector<SVGTextElement>('.k-u-plot__now text'))
     setMeasured((prev) =>
       prev.key === measureKey &&
       prev.tickMax === tickMax &&
       prev.peak === peakWidth &&
-      prev.now === nowWidth
+      prev.now === nowWidth &&
+      prev.textHeight === textHeight
         ? prev
-        : { key: measureKey, tickMax, peak: peakWidth, now: nowWidth },
+        : { key: measureKey, tickMax, peak: peakWidth, now: nowWidth, textHeight },
     )
   }, [plot, measureKey, width, height])
 
@@ -261,24 +273,30 @@ export function TrendCard({
       ? null
       : xOf(nowIndex) +
         slot * ((now - bars[nowIndex]!.from) / (bars[nowIndex]!.to - bars[nowIndex]!.from))
+  const nowWidth = activeMeasured?.now || estimateAxisTextWidth(nowText)
+  const peakWidth = activeMeasured?.peak || estimateAxisTextWidth(peakText)
+  const peakX = xOf(peak) + slot / 2
+  const peakY = peak >= 0 ? y(stackTop(bars[peak]!)) - 7 : 0
+  const plotRange = { minX: padLeft, maxX: width }
+  const placed =
+    nowX !== null && peak >= 0
+      ? placeTrendLabels({
+          peak: { centerX: peakX, labelWidth: peakWidth, y: peakY },
+          now: { x: nowX, labelWidth: nowWidth, y: NOW_LABEL_Y },
+          textHeight: activeMeasured?.textHeight || TEXT_HEIGHT,
+          ...plotRange,
+        })
+      : null
   const nowPos =
-    nowX !== null
-      ? placeNowLabel({
-          nowX,
-          labelWidth: activeMeasured?.now || estimateAxisTextWidth(nowText),
-          minX: padLeft,
-          maxX: width,
-        })
-      : null
+    nowX === null
+      ? null
+      : (placed?.now ?? placeNowLabel({ nowX, labelWidth: nowWidth, ...plotRange }))
+  // Hidden rather than left out, since its width is measured from the page.
+  const nowHidden = placed !== null && placed.now === null
   const peakPos =
-    peak >= 0
-      ? placePeakLabel({
-          centerX: xOf(peak) + slot / 2,
-          labelWidth: activeMeasured?.peak || estimateAxisTextWidth(peakText),
-          minX: padLeft,
-          maxX: width,
-        })
-      : null
+    peak < 0
+      ? null
+      : (placed?.peak ?? placePeakLabel({ centerX: peakX, labelWidth: peakWidth, ...plotRange }))
   const title = t(TITLE[kind][unit])
   const chosenBar = chosen === null ? null : bars[chosen]
 
@@ -465,7 +483,12 @@ export function TrendCard({
               {nowX !== null && nowPos && (
                 <g className="k-u-plot__now">
                   <line x1={nowX} x2={nowX} y1={PAD_TOP - 4} y2={y(0)} />
-                  <text x={nowPos.x} y={PAD_TOP + 2} textAnchor={nowPos.textAnchor}>
+                  <text
+                    x={nowPos.x}
+                    y={NOW_LABEL_Y}
+                    textAnchor={nowPos.textAnchor}
+                    visibility={nowHidden ? 'hidden' : undefined}
+                  >
                     {nowText}
                   </text>
                 </g>
@@ -474,7 +497,7 @@ export function TrendCard({
                 <text
                   className="k-u-plot__peak"
                   x={peakPos.x}
-                  y={y(stackTop(bars[peak]!)) - 7}
+                  y={peakY}
                   textAnchor={peakPos.textAnchor}
                 >
                   {peakText}
@@ -594,7 +617,7 @@ export function TrendCard({
 }
 
 /**
- * The axis's dates: every third hour of a day; for days, each week's first and today, or every
+ * The axis's dates: every third hour of a day, or each of a few; for days, each week's first and today, or every
  * day when there is room; for weeks the first of each month; for months each. Any that would
  * crowd the one before is left out.
  */
@@ -612,9 +635,8 @@ function axisLabels(
   for (let i = 0; i < n; i++) {
     const at = day(i)
     if (unit === 'hour') {
-      if (at.getHours() % (slot * 3 >= LABEL_GAP ? 3 : 6) === 0 && at.getMinutes() === 0) {
-        candidates.push(i)
-      }
+      const every = n <= FEW_HOURS && slot >= LABEL_GAP ? 1 : slot * 3 >= LABEL_GAP ? 3 : 6
+      if (at.getHours() % every === 0 && (every === 1 || at.getMinutes() === 0)) candidates.push(i)
     } else if (unit === 'day') {
       if (slot >= LABEL_GAP || at.getDay() === firstDay || i === 0) candidates.push(i)
     } else if (unit === 'week') {

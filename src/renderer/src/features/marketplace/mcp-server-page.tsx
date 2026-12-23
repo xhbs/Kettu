@@ -19,6 +19,7 @@ import { useTranslation } from 'react-i18next'
 import type { AgentId } from '@shared/agents'
 import { formatMcpCommand, splitCommand } from '@shared/mcp-command'
 import { submitMcpServerEndpoint } from '@shared/mcp-server-edit'
+import { authorLinks } from '@shared/listing-links'
 import { listingIdOf } from '@shared/market-community'
 import {
   specInputs,
@@ -63,7 +64,9 @@ import {
 } from './hooks'
 import { cleanItemCopy } from '@shared/marketplace-item'
 import { formatCatalogPublisher } from '@shared/marketplace-discover'
-import { InstalledStatePill } from './item-page-parts'
+import { linkFacts, listingLinks } from './item-page-facts'
+import { InstalledStatePill, ItemFactsStrip } from './item-page-parts'
+import { glideListRows } from './list-glide'
 import { VerifiedBadge } from './market-card'
 import { McpConnectionStage } from './mcp-connection-stage'
 import { McpSignIn } from './mcp-sign-in'
@@ -468,6 +471,10 @@ export function McpInstalledPage({
         ? 'warn'
         : 'ok'
   const cleanDesc = cleanItemCopy(listing.description)
+  const links =
+    communityListingPage?.state === 'listed'
+      ? listingLinks(communityListingPage.listing)
+      : authorLinks({ homepage: listing.website, repository: listing.repository })
 
   return (
     <div className="mx-installed-page">
@@ -530,6 +537,8 @@ export function McpInstalledPage({
         </div>
       </header>
 
+      <ItemFactsStrip facts={linkFacts(links, t)} />
+
       {showProminentOAuth && (
         <section className="mx-group">
           <h3>{t('marketplace:redesign.mcpPage.account')}</h3>
@@ -539,7 +548,7 @@ export function McpInstalledPage({
 
       <section className="mx-group">
         <h3>{t('marketplace:redesign.mcpPage.whoCanUse')}</h3>
-        <div className="mx-list">
+        <div ref={glideListRows} className="mx-list">
           <div className="mx-row" data-plain="">
             <div className="mx-row__text">
               <b>{t('marketplace:redesign.mcpPage.allAgents')}</b>
@@ -619,7 +628,7 @@ export function McpInstalledPage({
             </small>
           )}
         </h3>
-        <div className="mx-list">
+        <div ref={glideListRows} className="mx-list">
           {changes && (
             <div className="mx-row mx-row--banner" data-plain="">
               <McpToolChangesBanner changes={changes} review={() => setReviewingTools(true)} />
@@ -714,7 +723,7 @@ export function McpInstalledPage({
       {showAccountCard && (
         <section className="mx-group">
           <h3>{t('marketplace:redesign.mcpPage.account')}</h3>
-          <div className="mx-list">
+          <div ref={glideListRows} className="mx-list">
             {hasOAuth && !showProminentOAuth && (
               <McpConnectionStage server={server} compactConnected />
             )}
@@ -741,7 +750,7 @@ export function McpInstalledPage({
       )}
 
       <section className="mx-group">
-        <div className="mx-list">
+        <div ref={glideListRows} className="mx-list">
           <div className="mx-row" data-plain="">
             <div className="mx-row__text">
               <b>

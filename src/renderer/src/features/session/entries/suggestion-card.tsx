@@ -87,7 +87,7 @@ import { usePane } from '@renderer/features/split/pane-context'
 import { chartShown, chartToTask, holdChart } from '@renderer/features/tasks/chart-morph'
 import { WorkflowChart } from '@renderer/features/tasks/workflow-chart'
 import { count, runningFor } from '@renderer/lib/format'
-import { errorMessage, host, hostAt, sessionHost } from '@renderer/lib/host'
+import { errorMessage, hostAt, sessionHost } from '@renderer/lib/host'
 import { cn } from '@renderer/lib/utils'
 import {
   optionsOn,
@@ -110,6 +110,7 @@ import {
   keepWorktreeSettings,
   useWorktreeChoice,
 } from '@renderer/stores/worktree-choice'
+import { readWorktreeSettings } from '@renderer/stores/worktree-settings'
 import { MODE_GLYPH, modeLook } from '../composer/modes'
 import { AgentMenu } from '../new-session/agent-menu'
 import { openTask, openWorkflowMarketplace } from '../new-session/open-task'
@@ -512,7 +513,7 @@ function Pending({ card, agent }: { card: WorkflowSuggestion; agent: string }) {
   useEffect(() => {
     if (save || !multiRepo || !ownerProjectPath || away) return
     let live = true
-    host('projects.worktreeSettings', { path: ownerProjectPath })
+    readWorktreeSettings(ownerProjectPath)
       .then((settings) => {
         if (!live) return
         keepWorktreeSettings(ownerProjectPath, settings)
@@ -1008,7 +1009,7 @@ function Facts({
           <Glyph icon={SlidersHorizontalIcon} size={11} className="shrink-0" />
           <span>{t('newSession.workflow.executionSettings')}</span>
           {customCount > 0 && (
-            <span className="inline-flex size-3.75 items-center justify-center rounded-full bg-[color-mix(in_srgb,var(--control-on)_18%,transparent)] text-[10px] tabular-nums">
+            <span className="inline-flex size-3.75 items-center justify-center rounded-full bg-[color-mix(in_srgb,var(--control-on)_18%,transparent)] text-[calc(10px*var(--ui-scale))] tabular-nums">
               {customCount}
             </span>
           )}

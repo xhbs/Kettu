@@ -19,6 +19,7 @@ import {
   MAX_ENABLED_OWN_RELAYS,
   MAX_OWN_RELAY_NAME_CHARS,
   MAX_SAVED_OWN_RELAYS,
+  relaysTurnedOn,
   type OwnRelayConfig,
 } from '@shared/settings'
 import { parseRelayLink, type OwnRelayCheck, type OwnRelayProblem } from '@shared/remote/own-relay'
@@ -901,7 +902,9 @@ function RelayChainRow({
                   : `#${entry.rank}`}
             </span>
           )}
-          <span className="k-name">{title}</span>
+          <span className="k-name" title={title}>
+            {title}
+          </span>
           {entry.kind === 'official' && (
             <Pill className="ks-badge-pro">{t('remote.relay.combo.proBadge')}</Pill>
           )}
@@ -915,9 +918,9 @@ function RelayChainRow({
               )}
             </Pill>
           )}
-          <RelayEntryStatusPill entry={entry} />
         </b>
         <small className="k-relay-chain-row__meta">
+          <RelayEntryStatusPill entry={entry} />
           <RelayEntrySubtitle entry={entry} />
         </small>
       </span>
@@ -1114,7 +1117,7 @@ function RelayEntrySubtitle({ entry }: { entry: RelayChainEntry }) {
   }
   const keyEnd = entry.ownReport?.keyEnd ?? null
   return (
-    <span className="k-relay-own-meta">
+    <>
       {entry.url && (
         <span data-selectable="" className="k-mono">
           {relayHostLabel(entry.url)}
@@ -1122,13 +1125,13 @@ function RelayEntrySubtitle({ entry }: { entry: RelayChainEntry }) {
       )}
       {keyEnd && (
         <>
-          <span aria-hidden>·</span>
+          <span aria-hidden> · </span>
           <span className="k-mono">krk_••••{keyEnd}</span>
         </>
       )}
-      <span aria-hidden>·</span>
+      <span aria-hidden> · </span>
       <span>{t('remote.relay.combo.supportsRd')}</span>
-    </span>
+    </>
   )
 }
 
@@ -1356,8 +1359,32 @@ function MultiOwnRelayForm({
 /** What shows under the group: what switching does, what stays, or what Local mode keeps. */
 export function RelayNote({ enabled = true }: { enabled?: boolean }) {
   const text = useRelayNote()
+  const turnedOn = useRelaysTurnedOn()
   if (!enabled) return null
-  return <GroupNote>{text}</GroupNote>
+  return (
+    <GroupNote>
+      {turnedOn} {text}
+    </GroupNote>
+  )
+}
+
+/** Which relays are switched on by name, or that devices only connect directly. */
+function useRelaysTurnedOn(): string {
+  const { t, i18n } = useTranslation('settings')
+  const { useSettingsStore } = useHostScope()
+  const remote = useSettingsStore((s) => s.settings.remote)
+  const relays = relaysTurnedOn(remote, !useCloudOffHere())
+  if (relays.length === 0) return t('remote.relay.directOnly')
+  const names = relays.map((relay) =>
+    relay === 'official'
+      ? t('remote.relay.combo.officialName')
+      : relay === 'community'
+        ? t('remote.relay.combo.communityName')
+        : relay.name?.trim() || relayHostName(relay.url),
+  )
+  return t('remote.relay.turnedOn', {
+    relays: new Intl.ListFormat(i18n.language, { type: 'conjunction' }).format(names),
+  })
 }
 
 function useRelayNote(): string {

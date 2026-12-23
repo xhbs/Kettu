@@ -79,6 +79,7 @@ function tableEnvSignature(): string {
   if (typeof document === 'undefined') return ''
   const root = document.documentElement
   return [
+    root.dataset.uiSize ?? '',
     root.dataset.textSize ?? '',
     root.dataset.codeSize ?? '',
     root.style.getPropertyValue('--zoom'),
@@ -678,6 +679,21 @@ export function MarkdownTable({ node, children, className }: ComponentProps<'tab
                       ? headerCell
                       : cloneElement(headerCell, { scope: 'col' })
                   })}
+                </tr>
+                <tr data-subrow-detail="">
+                  <td colSpan={subrow.mainIndices.length} data-subrow-cell="">
+                    <div data-subrow-legend="">
+                      {subrow.demotedIndices.map((colIdx) => {
+                        const label = hastData?.headers[colIdx] ?? ''
+                        return label === '' ? null : (
+                          <span key={colIdx} data-subrow-label="">
+                            {label}
+                          </span>
+                        )
+                      })}
+                      <span>{t('block.foldedColumns')}</span>
+                    </div>
+                  </td>
                 </tr>
               </thead>
               {decomposed.bodyRows.map((row, rowIndex) => {

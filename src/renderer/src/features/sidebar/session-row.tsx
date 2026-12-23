@@ -1,6 +1,7 @@
 import {
   memo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -37,6 +38,7 @@ import {
   usesInlineChildToggle,
   type SidebarTreeBranch,
 } from '@shared/sidebar-tree'
+import { modelWaitKind } from '@shared/turn-phase'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
 import { openBotChat } from '@renderer/features/bots/open-bot-chat'
@@ -85,12 +87,19 @@ import { firstWaiting } from '@renderer/features/session/waiting-card'
 import { shownBotChatSessionId } from './activity-sessions'
 import { useArchivePending } from './archive-confirm-model'
 import { quickArchiveSession } from './archive-with-undo'
+import { CompletedPickMark } from './completed-pick'
+import {
+  ActivityOrderContext,
+  useCompletedPick,
+  type CompletedPickKey,
+} from './completed-pick-model'
 import { RemoteHostPill } from './host-pill'
 import { resolveRemoteHostPill } from './host-pill-model'
 import { RenameHints } from './rename-hints'
 import { useRenameHints } from './rename-scope'
 import { isReturning, rowVariants } from './row-exit'
 import { badgeInUse } from './row-badges'
+import { RowToolTooltip } from './row-tool-tooltip'
 import { hasSessionIndicator, rowStatus, type RowStatus } from './row-status'
 import { cacheGone, useGoneLabel, useSessionCache } from './session-cache'
 import { SessionCard } from './session-card'
@@ -164,6 +173,7 @@ export const SessionRow = memo(function SessionRow({
   asBot = false,
   sortGroupKey,
   pastLimit = false,
+  pickKey,
 }: {
   node: SessionNode
   /** Prevents this duplicate row (e.g. Needs you) from claiming the list's single Tab stop. */
@@ -192,6 +202,8 @@ export const SessionRow = memo(function SessionRow({
   sortGroupKey?: string
   /** True when rendered past a collapsed group's 5-row limit (excluded from drag shifts). */
   pastLimit?: boolean
+  /** The row's key in Completed's selection, where a click picks it while selecting. */
+  pickKey?: CompletedPickKey
 }) {
   const { t } = useTranslation('sidebar')
   const { summary, children } = node
@@ -229,12 +241,21 @@ export const SessionRow = memo(function SessionRow({
   const hasChildren = children.length > 0 || hasSwarmRows
   const swarmActive = swarmMembers.some((member) => member.working || member.needsYou)
   const childActive = children.some((c) => c.running || c.permissionCount > 0)
-  const { expanded, shouldLatch } = resolveParentRowExpansion({
+  const {
+    selecting,
+    pickable,
+    picked: completedPicked,
+    pick: pickCompleted,
+  } = useCompletedPick(pickKey)
+  const activityOrder = useContext(ActivityOrderContext)
+  const { expanded: unfolded, shouldLatch } = resolveParentRowExpansion({
     hasChildren,
     userExpanded,
     childActive,
     swarmActive,
   })
+  // Sub-sessions archive with their parent, so one row stands for them all.
+  const expanded = unfolded && !selecting
   const nestedCount = children.length + swarmMembers.length
   // A sub-agent has no row, so its parent's stands for it while it shows; expanded Swarm member
   // rows highlight themselves instead of their coordinator.
@@ -274,7 +295,7 @@ export const SessionRow = memo(function SessionRow({
   const tabStop = useIsSessionTabStop(summary.id, !tabStopDisabled)
   const picked = useSessionSelection((s) => selectionFor(summary.id, s.ids))
   // A row picked alone shows it, though its menu still acts on it alone.
-  const marked = useSessionSelection((s) => s.ids.includes(summary.id))
+  const marked = useSessionSelection((s) => s.ids.includes(summary.id)) || completedPicked
 
   // A parent expands by itself the first time a sub-session or Swarm member becomes active,
   // then stays as left instead of flickering as members alternate between working and idle.
@@ -626,6 +647,7 @@ export const SessionRow = memo(function SessionRow({
   // Mod-click and Shift-click pick rows for a menu that acts on all of them; a plain click opens
   // the session and lets go of the picked ones.
   const pick = (event: React.MouseEvent): boolean => {
+    if (pickCompleted(event)) return true
     const currentId = useViewStore.getState().main
     const current = currentId.kind === 'session' ? currentId.sessionId : null
     if (isMod(event) && !event.shiftKey && !event.altKey) {
@@ -633,6 +655,10 @@ export const SessionRow = memo(function SessionRow({
       return true
     }
     if (event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      if (activityOrder) {
+        selectRange(summary.id, current, activityOrder())
+        return true
+      }
       const view = useViewStore.getState()
       const projectsState = useProjectsStore.getState()
       const order = visibleOrder(
@@ -751,11 +777,13 @@ export const SessionRow = memo(function SessionRow({
           aria-label={expanded ? t('row.collapse') : t('row.expand')}
           onMouseDown={(event) => event.preventDefault()}
           onClick={(event) => {
+            // While selecting, a click anywhere on the row picks it.
+            if (selecting) return
             event.stopPropagation()
             setExpanded(!expanded)
           }}
           onDoubleClick={(event) => event.stopPropagation()}
-          className="kettu-row-fold-toggle inline-flex shrink-0 items-center gap-0.5 rounded px-1 text-[11.5px] font-normal text-(--faint) tabular-nums outline-none hover:bg-(--hover) hover:text-(--ink)"
+          className="kettu-row-fold-toggle inline-flex shrink-0 items-center gap-0.5 rounded px-1 text-[calc(11.5px*var(--ui-scale))] font-normal text-(--faint) tabular-nums outline-none hover:bg-(--hover) hover:text-(--ink)"
         >
           <span>{nestedCount}</span>
           <Glyph icon={expanded ? ArrowDown01Icon : ArrowRight01Icon} size={11} />
@@ -765,7 +793,7 @@ export const SessionRow = memo(function SessionRow({
         !expanded && (
           <span
             aria-label={t('row.subSessions', { count: nestedCount })}
-            className="shrink-0 text-[12px] font-normal text-(--faint) tabular-nums"
+            className="shrink-0 text-[calc(12px*var(--ui-scale))] font-normal text-(--faint) tabular-nums"
           >
             {nestedCount}
           </span>
@@ -861,7 +889,11 @@ export const SessionRow = memo(function SessionRow({
               status.running && node.summary.phase === 'waiting_model'
                 ? node.summary.modelWait?.attempt !== undefined
                   ? t('indicator.retryingModel', { attempt: node.summary.modelWait.attempt })
-                  : t('indicator.waitingModel')
+                  : t(
+                      modelWaitKind(node.summary.modelWait) === 'preparing'
+                        ? 'indicator.preparingNext'
+                        : 'indicator.waitingModel',
+                    )
                 : undefined
             }
             collapseEmpty
@@ -872,6 +904,41 @@ export const SessionRow = memo(function SessionRow({
       </RowEnd>
     </RowBody>
   )
+
+  // The second line of an activity row.
+  const contextLine = context ? (
+    <span
+      className={cn(
+        'kettu-activity-row__context pl-6 text-[calc(11.5px*var(--ui-scale))] leading-4 text-(--faint)',
+        contextIcon ? 'kettu-activity-row__context--rich' : 'truncate',
+      )}
+      title={context}
+    >
+      {contextIcon ? (
+        <>
+          <span className="kettu-activity-row__context-icon" aria-hidden>
+            {contextIcon}
+          </span>
+          <span className="truncate">{context}</span>
+        </>
+      ) : (
+        context
+      )}
+    </span>
+  ) : null
+
+  const renameLine = rename.renaming ? (
+    <>
+      {caret}
+      {mark}
+      <SessionTitleField
+        summary={summary}
+        caretAt={rename.caretAt}
+        onDone={rename.finish}
+        className="min-w-0 flex-1 bg-transparent outline-none selection:bg-edit-selection aria-invalid:text-danger"
+      />
+    </>
+  ) : null
 
   const button = (
     <button
@@ -890,8 +957,12 @@ export const SessionRow = memo(function SessionRow({
       data-session-id={summary.id}
       data-popup-open={menuOpen || cardOpen ? '' : undefined}
       tabIndex={tabStop ? 0 : -1}
+      role={selecting ? 'treeitem' : undefined}
+      aria-selected={pickable ? completedPicked : undefined}
+      aria-disabled={selecting && !pickable ? true : undefined}
+      data-completed-picked={completedPicked ? '' : undefined}
       aria-current={current ? 'page' : undefined}
-      aria-expanded={hasChildren ? expanded : undefined}
+      aria-expanded={hasChildren && !selecting ? expanded : undefined}
       data-multi-selected={marked ? '' : undefined}
       onPointerEnter={(event) => {
         outputsPrefetch.onPointerEnter(event)
@@ -983,7 +1054,9 @@ export const SessionRow = memo(function SessionRow({
         onOpen?.(summary)
       }}
       onDoubleClick={
-        summary.origin === 'bot_work' || summary.origin === 'bot_main' ? undefined : rename.start
+        selecting || summary.origin === 'bot_work' || summary.origin === 'bot_main'
+          ? undefined
+          : rename.start
       }
       onKeyDown={(event) => {
         if (event.key === 'Escape') {
@@ -1001,12 +1074,12 @@ export const SessionRow = memo(function SessionRow({
           return
         }
         if (event.key === 'F2') {
-          if (summary.origin === 'bot_work' || summary.origin === 'bot_main') return
+          if (selecting || summary.origin === 'bot_work' || summary.origin === 'bot_main') return
           event.preventDefault()
           rename.start()
           return
         }
-        if (!hasChildren) return
+        if (!hasChildren || selecting) return
         if (event.key === 'ArrowRight' && !expanded) {
           event.preventDefault()
           setExpanded(true)
@@ -1023,24 +1096,7 @@ export const SessionRow = memo(function SessionRow({
             {caret}
             {rowBody}
           </span>
-          <span
-            className={cn(
-              'kettu-activity-row__context pl-6 text-[11.5px] leading-4 text-(--faint)',
-              contextIcon ? 'kettu-activity-row__context--rich' : 'truncate',
-            )}
-            title={context}
-          >
-            {contextIcon ? (
-              <>
-                <span className="kettu-activity-row__context-icon" aria-hidden>
-                  {contextIcon}
-                </span>
-                <span className="truncate">{context}</span>
-              </>
-            ) : (
-              context
-            )}
-          </span>
+          {contextLine}
         </span>
       ) : (
         <>
@@ -1048,6 +1104,7 @@ export const SessionRow = memo(function SessionRow({
           {rowBody}
         </>
       )}
+      {completedPicked && <CompletedPickMark />}
     </button>
   )
 
@@ -1072,7 +1129,7 @@ export const SessionRow = memo(function SessionRow({
     ) : null
 
   // A row on a computer that is away keeps only More.
-  const archiveTool = canQuickArchive && !away
+  const archiveTool = canQuickArchive && !away && !selecting
   const isPresent = useIsPresent()
   const returning = isReturning(summary.id)
   const layoutActive =
@@ -1106,6 +1163,7 @@ export const SessionRow = memo(function SessionRow({
 
   return (
     <motion.li
+      role={selecting ? 'presentation' : undefined}
       className={cn(
         'relative flex shrink-0 flex-col',
         reorderGroup && 'kettu-sort-row',
@@ -1146,8 +1204,9 @@ export const SessionRow = memo(function SessionRow({
         className="ui-as-chat-row"
         data-indent={indent || undefined}
         data-menu={menuOpen || moreOpen || undefined}
+        data-selecting={selecting ? (pickable ? '' : 'off') : undefined}
         data-has-tools={sidebarRowToolCount({
-          renaming: rename.renaming,
+          renaming: rename.renaming || selecting,
           canArchive: archiveTool,
         })}
         data-has-badges={
@@ -1166,7 +1225,10 @@ export const SessionRow = memo(function SessionRow({
           <>
             {/* A field cannot sit inside the row's button, so the row is a plain box while renaming. */}
             <div
-              className="ui-as-chat-row__rename flex items-center gap-2"
+              className={cn(
+                'ui-as-chat-row__rename flex',
+                context ? 'kettu-activity-row__rename' : 'items-center gap-2',
+              )}
               style={
                 treeBase !== null
                   ? {
@@ -1174,18 +1236,19 @@ export const SessionRow = memo(function SessionRow({
                       // line and the parent's indent stay uncovered; the title does not move.
                       marginLeft: treeBase + TREE_TICK_END,
                       width: `calc(100% - ${treeBase + TREE_TICK_END}px)`,
-                      paddingLeft: NESTED_STEP - TREE_TICK_END - 1,
+                      paddingLeft: NESTED_STEP - TREE_TICK_END,
                     }
-                  : { paddingLeft: pad - 1 }
+                  : { paddingLeft: pad }
               }
             >
-              {caret}
-              {mark}
-              <SessionTitleField
-                summary={summary}
-                onDone={rename.finish}
-                className="h-full min-w-0 flex-1 bg-transparent outline-none selection:bg-edit-selection aria-invalid:text-danger"
-              />
+              {context ? (
+                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span className="flex min-h-[1lh] min-w-0 items-center gap-2">{renameLine}</span>
+                  {contextLine}
+                </span>
+              ) : (
+                renameLine
+              )}
             </div>
             {ownHints && <RenameHints />}
           </>
@@ -1213,7 +1276,7 @@ export const SessionRow = memo(function SessionRow({
                   alignOffset={-4}
                   onPointerEnter={cancelCardClose}
                   onPointerLeave={scheduleCardClose}
-                  className="w-[340px] p-0"
+                  className="w-[calc(340px*var(--ui-scale))] p-0"
                 >
                   <SessionCard
                     summary={summary}
@@ -1254,36 +1317,37 @@ export const SessionRow = memo(function SessionRow({
             )}
             {/* The row's hover tools: More, which is the right-click menu, then Archive. */}
             <span className="ui-as-chat-row__tools">
-              <button
-                ref={moreButtonRef}
-                type="button"
-                tabIndex={-1}
-                aria-label={t('row.moreFor', { title })}
-                aria-haspopup="menu"
-                aria-expanded={moreOpen}
-                data-popup-open={moreOpen ? '' : undefined}
-                title={t('row.more')}
-                className="ui-as-chat-row__tool"
-                onPointerDown={() => {
-                  moreOpenOnDownRef.current = moreOpen
-                }}
-                onClick={() => {
-                  if (moreOpenOnDownRef.current) {
-                    moreOpenOnDownRef.current = false
-                    return
-                  }
-                  outputsPrefetch.cancel()
-                  cancelCardTimers()
-                  setCardOpen(false)
-                  setMoreOpen(true)
-                }}
-              >
-                {archivePending && !archiveTool ? (
-                  <RingSpinner aria-hidden />
-                ) : (
-                  <Glyph icon={MoreHorizontalIcon} size={15} />
-                )}
-              </button>
+              <RowToolTooltip label={t('row.more')}>
+                <button
+                  ref={moreButtonRef}
+                  type="button"
+                  tabIndex={-1}
+                  aria-label={t('row.moreFor', { title })}
+                  aria-haspopup="menu"
+                  aria-expanded={moreOpen}
+                  data-popup-open={moreOpen ? '' : undefined}
+                  className="ui-as-chat-row__tool"
+                  onPointerDown={() => {
+                    moreOpenOnDownRef.current = moreOpen
+                  }}
+                  onClick={() => {
+                    if (moreOpenOnDownRef.current) {
+                      moreOpenOnDownRef.current = false
+                      return
+                    }
+                    outputsPrefetch.cancel()
+                    cancelCardTimers()
+                    setCardOpen(false)
+                    setMoreOpen(true)
+                  }}
+                >
+                  {archivePending && !archiveTool ? (
+                    <RingSpinner aria-hidden />
+                  ) : (
+                    <Glyph icon={MoreHorizontalIcon} size={15} />
+                  )}
+                </button>
+              </RowToolTooltip>
               {moreMounted && (
                 <DropdownMenu
                   open={moreOpen}
@@ -1307,26 +1371,27 @@ export const SessionRow = memo(function SessionRow({
                 </DropdownMenu>
               )}
               {archiveTool && (
-                <button
-                  type="button"
-                  // One stop per row for the keyboard: archiving is also in the More menu.
-                  tabIndex={-1}
-                  aria-label={t('row.archive')}
-                  title={t('row.archive')}
-                  onClick={() => {
-                    outputsPrefetch.cancel()
-                    cancelCardTimers()
-                    setCardOpen(false)
-                    quickArchiveSession(summary)
-                  }}
-                  className="ui-as-chat-row__tool ui-as-chat-row__archive"
-                >
-                  {archivePending ? (
-                    <RingSpinner aria-hidden />
-                  ) : (
-                    <Glyph icon={Archive01Icon} size={14} />
-                  )}
-                </button>
+                <RowToolTooltip label={t('row.archive')}>
+                  <button
+                    type="button"
+                    // One stop per row for the keyboard: archiving is also in the More menu.
+                    tabIndex={-1}
+                    aria-label={t('row.archive')}
+                    onClick={() => {
+                      outputsPrefetch.cancel()
+                      cancelCardTimers()
+                      setCardOpen(false)
+                      quickArchiveSession(summary)
+                    }}
+                    className="ui-as-chat-row__tool ui-as-chat-row__archive"
+                  >
+                    {archivePending ? (
+                      <RingSpinner aria-hidden />
+                    ) : (
+                      <Glyph icon={Archive01Icon} size={14} />
+                    )}
+                  </button>
+                </RowToolTooltip>
               )}
             </span>
           </>

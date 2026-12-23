@@ -575,6 +575,41 @@ describe('mergeProviderToolOptions (#6793)', () => {
     expect(unbound?.config.map((o) => o.id)).toEqual(['edit_approval_policy'])
   })
 
+  it('keeps the levels of a native model that shares its value with a leaked one (#8461)', () => {
+    const native = { value: 'gpt-5', name: 'GPT-5', group: 'openai' }
+    const effort: ConfigOption = {
+      id: 'effort',
+      name: 'Effort',
+      category: 'thought_level',
+      type: 'select',
+      value: 'high',
+      choices: [{ value: 'high', name: 'High' }],
+    }
+    const merged = mergeProviderToolOptions({
+      agentId: 'hermes',
+      cached: {
+        agentId: 'hermes',
+        config: [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            value: 'gpt-5',
+            choices: [native, { value: 'gpt-5', name: 'gpt-5', group: 'kettu' }],
+          },
+        ],
+        levels: { 'gpt-5': effort },
+        remembered: {},
+        observedAt: 100,
+      },
+      config: { bindings: [], officialDisabled: false },
+      providers: [],
+    })
+    expect(merged?.config[0]?.choices).toEqual([native])
+    expect(merged?.levels).toEqual({ 'gpt-5': effort })
+  })
+
   it('exposes catalog thinking levels and thought_level option id for Antigravity custom provider models without leaking official cache (#8546)', () => {
     const relayProvider = makeProvider({
       id: 'prov-relay',
@@ -709,5 +744,38 @@ describe('mergeProviderToolOptions (#6793)', () => {
     ).toEqual({
       options: { model: neonEncoded, thought_level: 'xhigh' },
     })
+  })
+
+  it('offers nothing of a provider whose models were all unticked (#6990)', () => {
+    const base = makeProvider()
+    const unticked = base.models.map((m) => ({ ...m, enabled: false }))
+    const cleared = makeProvider({ models: unticked, modelsPicked: true })
+    const untouched = makeProvider({ id: 'prov-new', name: 'New', models: unticked })
+    const values = (config: AgentProvidersConfig, providers: ModelProvider[]) => {
+      const option = mergeProviderToolOptions({
+        agentId: 'pi',
+        cached: null,
+        config,
+        providers,
+        officialSignedOut: true,
+      })?.config.find((o) => o.category === 'model')
+      return option && { value: option.value, choices: option.choices?.map((c) => c.value) }
+    }
+    const binding = { providerId: cleared.id, mainModel: 'MiniMax-M4' }
+
+    expect(values({ bindings: [binding], officialDisabled: true }, [cleared])).toBeUndefined()
+    expect(hasUsableBoundProvider('pi', { bindings: [binding] }, [cleared])).toBe(false)
+
+    // A new provider with nothing ticked yet still offers its models, and takes over the default.
+    const newChoices = unticked.map((m) => encodeProviderModelChoice('prov-new', m.id))
+    expect(
+      values(
+        {
+          bindings: [binding, { providerId: 'prov-new' }],
+          defaultSelection: { kind: 'provider', providerId: cleared.id, model: 'MiniMax-M4' },
+        },
+        [cleared, untouched],
+      ),
+    ).toEqual({ value: newChoices[0], choices: newChoices })
   })
 })

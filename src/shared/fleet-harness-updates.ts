@@ -1,8 +1,8 @@
 // Pure multi-host harness update aggregation, deduplication, cross-host version drift detection,
 // and per-host serialized / cross-host parallel idle-aware queue orchestration.
 
-import type { AgentStatus, AgentTask } from './agent-host'
-import { updateOffer, type AgentUpdateOffer } from './agent-update-offer'
+import type { AgentCliManual, AgentStatus, AgentTask } from './agent-host'
+import { listsUpdate, updateOffer, type AgentUpdateOffer } from './agent-update-offer'
 import { browserExtensionDismissId } from './browser-extension-updates'
 import type { Platform } from './platform'
 import { harnessOf, isDefaultAgent, type AgentId, type HarnessId } from './thread'
@@ -108,6 +108,8 @@ export interface FleetHarnessItem {
   command: string | null
   requiresConfirm: boolean
   phase: FleetHarnessPhase
+  /** Why a `manual` one has no update command; absent for the others and from older hosts. */
+  manual?: AgentCliManual
   running: number
   agents: number
   skipped: boolean
@@ -200,6 +202,8 @@ export interface FleetCardGroups {
   kettuTriggerableNodes: FleetNodeSnapshot[]
   /** Non-skipped harness items across this computer and online remote hosts. */
   harnessItems: FleetHarnessItem[]
+  /** Harness versions skipped on their own computers: listed apart, and never counted as updates. */
+  skippedHarnessItems: FleetHarnessItem[]
   /** Triggerable harness items eligible for group-level "Update all Harnesses". */
   harnessTriggerableItems: FleetHarnessItem[]
   /** Whether the card header should show the top "Update all" button. */
@@ -358,12 +362,14 @@ export function deriveFleetCardGroups(
   })
   const kettuTriggerableNodes = kettuNodes.filter((node) => node.canTrigger)
   const harnessItems = harnesses.items.filter((item) => !item.skipped)
+  const skippedHarnessItems = harnesses.items.filter((item) => item.skipped)
   const harnessTriggerableItems = harnesses.triggerableItems
 
   return {
     kettuNodes,
     kettuTriggerableNodes,
     harnessItems,
+    skippedHarnessItems,
     harnessTriggerableItems,
     showTopUpdateAll: options.canUpdateAll && options.cardState !== 'updating',
     showCheckUpdates: true,
@@ -577,6 +583,11 @@ export function deriveFleetHarnessSummary(input: FleetHarnessSummaryInput): Flee
     for (const status of defaultById.values()) {
       const key = fleetHarnessKey(host.hostId, status.id)
       const batchEntry = batchByKey.get(key) ?? null
+      const requested = installingSet.has(key) || waitingSet.has(key) || queuedSet.has(key)
+      if (!listsUpdate(status, requested)) {
+        handledKeys.add(key)
+        continue
+      }
       const offer = updateOffer(status)
       const manualNewer = !offer ? (status.cli?.newerVersion ?? null) : null
       const task = status.task
@@ -676,6 +687,7 @@ export function deriveFleetHarnessSummary(input: FleetHarnessSummaryInput): Flee
         command,
         requiresConfirm: command !== null,
         phase,
+        ...(phase === 'manual' && status.cli?.manual ? { manual: status.cli.manual } : {}),
         running,
         agents,
         skipped: phase === 'skipped',

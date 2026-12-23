@@ -30,6 +30,7 @@ import {
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { ChangeBadge } from '@renderer/features/files/change-badge'
+import { EncodingSubmenu } from '@renderer/features/files/encoding-menu'
 import { VirtualRows } from '@renderer/features/files/virtual-rows'
 import { Diff } from '@renderer/features/session/markdown'
 import { Glyph } from '@renderer/features/shell/glyph'
@@ -47,7 +48,7 @@ import { openChangeDiff, repoFileInProject } from '../open-change-diff'
 import { ErrorRow, LineBar, LineCounts, PartHead, Count } from '../rows'
 import { lastLine, projectRelative } from '../sync'
 import { sameRepoPath } from '@renderer/stores/project-repos'
-import { type Loaded, useFileDiff } from '../use-git-data'
+import { type Loaded, peekFileDiff, useFileDiff } from '../use-git-data'
 import {
   committable,
   isFileLeftOut,
@@ -57,6 +58,12 @@ import {
   type TickState,
 } from './commit-selection'
 import { prepareInlineDiff, pruneExpandedPaths, toggleExpandedPath } from './inline-diff-model'
+import { rowGlide, virtualGaps } from '@renderer/lib/row-glide'
+
+const FILE_ROW = '[data-file-entry]'
+const OWN_FILL = '[data-expanded], [aria-current], :has(:focus-visible)'
+const FILES_GLIDE = rowGlide(FILE_ROW, OWN_FILL)
+const VIRTUAL_FILES_GLIDE = rowGlide(FILE_ROW, OWN_FILL, virtualGaps)
 
 const NO_PATHS: readonly string[] = []
 const EMPTY_OPEN: ReadonlySet<string> = new Set()
@@ -197,6 +204,15 @@ export function ChangesPage({
     }
   }, [useSplitScroll, useVirtual])
 
+  const setPlainList = useCallback((list: HTMLDivElement | null) => {
+    plainListRef.current = list
+    const detach = FILES_GLIDE(list)
+    return () => {
+      plainListRef.current = null
+      detach?.()
+    }
+  }, [])
+
   const handleVirtualScroll = useCallback((top: number) => {
     cleanScrollRef.current = top
   }, [])
@@ -258,7 +274,14 @@ export function ChangesPage({
       : t('pane.changes.discardTicked')
 
   return (
-    <div className={cn('flex flex-col gap-0.5', useSplitScroll && 'min-h-0 flex-1')}>
+    <div
+      // A list that scrolls on its own has its own fill.
+      ref={useSplitScroll ? undefined : FILES_GLIDE}
+      className={cn(
+        'relative isolate [--glide-fill-bg:var(--bg-hover)] flex flex-col gap-0.5',
+        useSplitScroll && 'min-h-0 flex-1',
+      )}
+    >
       {display.error !== null && (
         <div className="shrink-0 px-1 pb-1">
           <ErrorRow message={display.error} />
@@ -361,7 +384,8 @@ export function ChangesPage({
               rowHeight={FILE_ROW_HEIGHT}
               initialScroll={savedScroll}
               onScrollTop={handleVirtualScroll}
-              className="flex-1"
+              glide={VIRTUAL_FILES_GLIDE}
+              className="flex-1 [--glide-fill-bg:var(--bg-hover)]"
             >
               {(index) => {
                 const file = clean[index]!
@@ -386,9 +410,9 @@ export function ChangesPage({
             </VirtualRows>
           ) : useSplitScroll ? (
             <div
-              ref={plainListRef}
+              ref={setPlainList}
               onScroll={handlePlainScroll}
-              className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto overscroll-contain"
+              className="relative isolate [--glide-fill-bg:var(--bg-hover)] flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto overscroll-contain"
             >
               {clean.map((file) => {
                 const entryKey = changeEntryKey(file)
@@ -519,6 +543,9 @@ const FileEntry = memo(function FileEntry({
     if (!actionsMounted) setActionsMounted(true)
   }
 
+  // Known once the change was read, as when the row was expanded.
+  const encoding = menuMounted ? peekFileDiff(status.projectPath, file)?.encoding : undefined
+
   return (
     <div
       data-kettu-slot="git-change-row"
@@ -547,7 +574,7 @@ const FileEntry = memo(function FileEntry({
         }}
         className={cn(
           'flex h-8 items-center gap-2 rounded-xl px-2 transition-colors select-none',
-          !expanded && 'focus-within:bg-hover hover:bg-hover',
+          !expanded && 'has-[:focus-visible]:bg-hover',
           shown && !expanded && 'bg-selected',
         )}
       >
@@ -655,6 +682,12 @@ const FileEntry = memo(function FileEntry({
                 <Glyph icon={File01Icon} size={14} />
                 {t('pane.changes.openInFiles')}
               </DropdownMenuItem>
+            )}
+            {encoding && (
+              <EncodingSubmenu
+                target={{ projectPath: status.projectPath, path: file.path, repository: true }}
+                shown={encoding}
+              />
             )}
             {!conflicted && (
               <>

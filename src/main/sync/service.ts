@@ -1617,6 +1617,7 @@ export class ConfigSyncService {
       id: c.id,
       domain: c.domain,
       itemId: c.itemId,
+      ...(c.entry ? { entry: c.entry } : {}),
       title: conflictTitleOf(c),
       detectedAt: c.detectedAt,
       localUpdatedAt: c.localUpdatedAt,
@@ -1698,6 +1699,9 @@ export class ConfigSyncService {
         summary?.error ??
         backupListError ??
         null,
+      ...(derivedStatus === 'error' && backendUnavailableError === null && summary?.errorCode
+        ? { errorCode: summary.errorCode }
+        : {}),
     }
   }
 

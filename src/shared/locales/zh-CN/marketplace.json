@@ -45,7 +45,9 @@
   "sections": {
     "featured": "精选",
     "development": "开发工具",
+    "cloud": "云和监控",
     "data": "数据",
+    "search": "搜索和网页",
     "productivity": "效率",
     "design": "设计",
     "other": "更多服务器",
@@ -96,6 +98,9 @@
   "search": {
     "noneTitle": "没有找到",
     "none": "没有结果匹配“{{query}}”。",
+    "searchedRegistry": "没有结果匹配“{{query}}”。已搜索市场和 MCP Registry。",
+    "searchedShort": "没有结果匹配“{{query}}”。只搜索了市场，输入至少 3 个字符才会搜索 MCP Registry。",
+    "searchedFailed": "没有结果匹配“{{query}}”。只搜索了市场，MCP Registry 没有响应。",
     "noneLoadedYetTitle": "已加载结果中暂无匹配项",
     "noneLoadedYet": "目前已加载的结果中没有匹配“{{query}}”的{{kind}}，可继续加载后续结果。",
     "noneLoadedYetAll": "目前已加载的结果中没有匹配“{{query}}”的条目，可继续加载后续结果。",
@@ -426,11 +431,15 @@
     "categoriesLabel": "按用途筛选 MCP 服务器",
     "categories": {
       "development": "开发",
+      "cloud": "云和监控",
       "design": "设计",
       "data": "文档与数据",
+      "search": "搜索和网页",
       "productivity": "效率工具",
       "bots": "Bot 与通知"
-    }
+    },
+    "searchRegistry": "没找到？搜索 MCP Registry 里的全部服务器",
+    "searchRegistryAction": "搜索"
   },
   "kindIntro": {
     "plugins": "为你的所有智能体增加消息频道、工具与集成能力的扩展。",
@@ -446,6 +455,7 @@
     "communityMore": "没能读到 Kettu 市场后面的内容：{{error}}",
     "skillRepository": "无法读取 {{repository}}：{{error}}",
     "skillRepositoryStale": "无法重新读取 {{repository}}，下面的可能不是最新的：{{error}}",
+    "skillRepositories_other": "有 {{count}} 个技能仓库没能读到，部分技能可能缺失或不是最新的：{{error}}",
     "harnessPlugins": "Claude Code 和 Codex 的插件现在由 Claude Code 和 Codex 自己管理，已安装的插件在那里照常可用。Kettu 插件在每个智能体上都能用。",
     "harnessPluginsDismiss": "知道了",
     "plugins": "无法读取插件：{{error}}"
@@ -821,6 +831,7 @@
     "howItWorks": "智能体只在任务需要时才读取技能，在那之前几乎不占用上下文。",
     "side": {
       "path": "文件夹",
+      "knownAs": "智能体看到的标识是 {{name}}",
       "folder": "复制自",
       "license": "许可证"
     },
@@ -962,6 +973,8 @@
       "check": "检查更新",
       "checking": "正在检查…",
       "changed": "{{name}} 有新版本等你批准，批准前照常用已批准的那一版",
+      "edited": "你改过「{{name}}」，上游也有新版本。到它的页面选择用哪一版。",
+      "kept": "「{{name}}」保留着你的版本，上游没有更新的版本",
       "same": "{{name}} 已是最新",
       "failed": "无法检查 {{name}} 的更新：{{error}}",
       "noListing": "这个工作流没有关联市场发布条目。",
@@ -1133,7 +1146,23 @@
       "hideFile": "收起文件改动",
       "unreadable": "新版本读不出来。再检查一次更新，重新下载它。",
       "waitingToast": "「{{name}}」{{version}} 已经可以对比，你批准后才会用。",
-      "approvedToast": "已批准「{{name}}」的新版本"
+      "approvedToast": "已批准「{{name}}」的新版本",
+      "replacesEdits": "你改过这个工作流，批准会替换你的修改。",
+      "mayReplaceEdits": "如果你改过这个工作流，批准会替换你的修改。",
+      "copyKept": "已先为你那一版保存了副本。",
+      "editedTitle": "你改过这个工作流，上游也有新版本",
+      "mayEditedTitle": "你可能改过这个工作流，上游也有新版本",
+      "editedText": "你的文件没有动，需求照常用它。对比之后，可以用上游的，也可以保留自己的。",
+      "editedTextUnapproved": "你的文件没有动。对比之后，可以用上游的，也可以保留自己的；保留的话，还要你批准才能用来做需求。",
+      "yours": "你的版本",
+      "useNew": "用上游的",
+      "useNewNote": "会先为你那一版留一份副本，可以撤销。",
+      "keepMine": "保留自己的",
+      "keptToast": "「{{name}}」保留了你的版本",
+      "keptNote": "这个新版本不会再提示，出了更新的才会。",
+      "keepFailed": "没能保留你的版本：{{error}}",
+      "undoneToast": "「{{name}}」已恢复成你那一版",
+      "undoFailed": "没能撤销：{{error}}"
     }
   },
   "community": {
@@ -2097,12 +2126,40 @@
     "updateNow": "更新",
     "reload": "重载",
     "reloaded": "已重新加载 {{name}}。",
+    "source": {
+      "changed": "本地来源有改动",
+      "blocked": "本地来源暂时不能同步",
+      "missing": "找不到本地来源",
+      "unreadable": "读不了本地来源",
+      "changedNote": "这个文件夹里的文件有改动。同步之前，智能体仍使用原来的版本。",
+      "blockedNote": "这个文件夹里的文件有改动，但暂时不能同步。智能体仍使用原来的版本。原因：{{reason}}",
+      "missingNote": "找不到这个文件夹。技能照常可用，用的是 Kettu 保存的那一份。",
+      "unreadableNote": "读不了这个文件夹。技能照常可用，用的是 Kettu 保存的那一份。原因：{{reason}}",
+      "sync": "同步",
+      "syncAll": "全部同步",
+      "hintLead_other": "{{count}} 个技能的本地来源有改动。",
+      "hintBody": "同步后使用新的文件，哪些智能体能用保持不变。",
+      "synced": "已从本地来源同步 {{name}}。",
+      "syncedAll_other": "已从本地来源同步 {{count}} 个技能。",
+      "same": "{{name}} 和本地来源一致。",
+      "sameAll": "这些技能都和本地来源一致。",
+      "syncFailed": "没能同步 {{name}}，仍使用原来的版本：{{error}}",
+      "syncAllFailed": "没能从本地来源同步：{{error}}",
+      "askTitle": "允许使用更多工具？",
+      "askBody": "新版本允许智能体不询问你就使用这些工具。同步之前，仍使用原来的版本。"
+    },
     "checkUpdates": "检查更新",
     "rescan": "重新扫描",
     "importToKettu": "导入到 Kettu",
     "localPreview": {
       "title": "从文件夹添加技能",
       "checking": "正在预检目录与 SKILL.md…",
+      "installsAs": "将以 {{name}} 安装",
+      "nameLabel": "安装时使用的标识",
+      "nameEmpty": "从文件夹名和 SKILL.md 都得不出可用的标识，请填写一个：只用小写字母、数字和连字符。",
+      "nameLength": "标识最多 64 个字符。",
+      "nameCharacters": "只能用小写字母、数字和连字符，且不能以连字符开头或结尾。",
+      "nameReserved": "这是 Windows 的保留名，请换一个。",
       "files": "待复制文件（{{count}}）",
       "batchTitle": "从文件夹批量添加 {{count}} 个技能",
       "batchSubtitle": "复制到 Kettu 托管库前，请先确认以下所选本地技能。",
@@ -3444,6 +3501,7 @@
         "languages": "语言",
         "license": "许可证",
         "homepage": "主页",
+        "feedback": "反馈问题",
         "steps": "步骤",
         "runsOn": "运行在",
         "files": "{{size}} · {{count}} 个文件",
@@ -3471,7 +3529,8 @@
         "showOriginal": "看原文",
         "showTranslation": "看译文",
         "language": "说明的语言",
-        "translateFailed": "没能翻译：{{reason}}"
+        "translateFailed": "没能翻译：{{reason}}",
+        "chooseModel": "去设置里选择模型"
       }
     }
   },
@@ -3492,6 +3551,7 @@
     "kettuKeepsSignIn": "登录态由 Kettu 保管，智能体无法看到令牌。",
     "keysGoToKeychain": "密钥保存在系统钥匙串中，绝不会传给智能体。",
     "optionalTag": "可选",
+    "moreOptions": "更多选项",
     "placeholderSecret": "粘贴你的{{label}}",
     "placeholderValue": "输入你的{{label}}",
     "requiredError": "请输入{{label}}以继续安装。{{service}} 需要它才能访问你的账号。",
@@ -3643,21 +3703,6 @@
     }
   },
   "builtinPage": {
-    "title": "Kettu 工具",
-    "updatesWithKettu": "随 Kettu 更新",
-    "summary": "让你的智能体直接操作 Kettu 本身：发起和读取会话、创建产物，以及使用浏览器、终端和手机设备。",
-    "onForAllAgents": "已对所有智能体开启",
-    "onForSomeAgents": "已对 {{on}} / {{total}} 个智能体开启",
-    "offForAllAgents": "已对所有智能体关闭",
-    "facts": {
-      "turnedOn": "已开启",
-      "groupsOfTotal": "{{on}} / {{total}} 组",
-      "upFront": "首屏加载",
-      "aboutTokens": "约 {{tokens}} tokens",
-      "insideKettu": "在 Kettu 内运行",
-      "insideKettuOn": "在 {{host}} 的 Kettu 内运行",
-      "kettuVersion": "Kettu {{version}}"
-    },
     "whatAgentsCanDo": "智能体可以做什么",
     "presetLabel": "预设",
     "presets": {
@@ -3683,7 +3728,33 @@
     "letOtherAppsDesc": "开启后，Claude Desktop、Cursor 等本机 MCP 客户端即可驱动你的会话与产物。",
     "connectionDetails": "连接详情",
     "connectionDetailsTitle": "本机其他应用接入",
-    "turnAllOn": "开启全部能力组",
+    "commandLine": {
+      "title": "命令行",
+      "desc": "开启后，本机的脚本和其他工具可以用命令在你的项目里新建会话。",
+      "missing": "这个版本的 Kettu 不带命令行。",
+      "prompt": "在这里写要做的事",
+      "more": "更多命令",
+      "copyFor": {
+        "powershell": "复制 PowerShell 命令",
+        "cmd": "复制命令提示符命令"
+      },
+      "dialogDesc": "Kettu 运行时，把命令粘贴到终端，或在你自己的工具里调用。",
+      "examples": {
+        "run": {
+          "title": "新建会话",
+          "desc": "把项目、智能体和提示词换成你自己的，命令会输出新会话的 ID。"
+        },
+        "list": {
+          "title": "列出智能体",
+          "desc": "可以使用的智能体，以及它们的模型和权限模式。"
+        },
+        "help": {
+          "title": "查看全部命令",
+          "desc": "继续发消息、等待回复、读取历史等。"
+        }
+      },
+      "boundary": "命令只能操作由命令行新建的会话，碰不到你的其他会话，也不能使用完全访问。关闭后命令立刻不可用。Kettu 不会改动系统 PATH 或 shell 配置。"
+    },
     "openGuide": "查看说明",
     "groupNames": {
       "sessions": "会话",
@@ -4022,7 +4093,6 @@
       "githubPlaceholder": "粘贴 GitHub 仓库、子目录或标签地址",
       "fetch": "拉取并检查",
       "foundIn": "在 {{source}} 中找到 {{count}} 个包",
-      "pickOne": "选择一个",
       "manifests": "Kettu 通过清单文件识别类型：SKILL.md、plugin.json、theme.json、workflow.yaml 或 server.json。",
       "formatGuide": "格式说明",
       "noUpload": "点击发布前不会上传任何文件。",
@@ -4031,8 +4101,13 @@
         "zip": "无法读取该压缩包",
         "nothing": "未找到可发布的内容",
         "nothingText": "请确认仓库或文件夹中包含有效的清单文件。",
-        "again": "重试"
-      }
+        "again": "重试",
+        "item": "{{name}} 没法发布"
+      },
+      "pickSome": "选择要发布的，每一项各开一个发布页",
+      "pinned": "只拉一次，固定在 {{commit}}",
+      "review_other": "继续发布 {{count}} 项",
+      "pickOne": "选择一个"
     },
     "review": {
       "back": "你的发布",
@@ -4117,7 +4192,8 @@
       "body": "版本 {{version}} 已上架到市场“{{section}}”分区，所有登录 Kettu 的用户都可以安装。",
       "privateBody": "版本 {{version}} 已就绪，可在登录你账号的电脑上安装。",
       "heldTitle": "{{name}} 正在审核中",
-      "heldBody": "版本 {{version}} 被安全扫描标记，正在等待人工审核，通常一天内完成。"
+      "heldBody": "版本 {{version}} 被安全扫描标记，正在等待人工审核，通常一天内完成。",
+      "next": "下一项"
     }
   },
   "appearance": {
@@ -4563,7 +4639,8 @@
       "auto": "任务需要时自动读取"
     },
     "toast": {
-      "sent": "{{name}} 交出去了，结果写在会话里的卡片上"
+      "sent": "{{name}} 交出去了，结果写在会话里的卡片上",
+      "textKept": "{{name}} 发布了，但你改过的文字还没写上去：{{reason}}"
     },
     "bar": {
       "first": "第一次发布",
@@ -4573,7 +4650,8 @@
       "reason": "原因：{{reason}}",
       "from": "从 {{source}} 读到",
       "previewTitle": "预览：别人看到的就是这样",
-      "previewSub": "去掉了虚线框和来源标签，最上面加上发现页里的那一行"
+      "previewSub": "去掉了虚线框和来源标签，最上面加上发现页里的那一行",
+      "waiting_other": "后面还有 {{count}} 项"
     },
     "resubmit": "重新提交",
     "install": "安装",
@@ -4607,7 +4685,12 @@
       "confirmed": "你确认过",
       "computed": "按文件算出来，这里改不了",
       "computedFrom": "按 {{file}} 算出来，这里改不了",
-      "auto": "自动生成"
+      "auto": "自动生成",
+      "repositoryFile": "仓库 · {{file}}",
+      "repositoryInfo": "GitHub · 仓库信息",
+      "release": "GitHub · release {{tag}}",
+      "pinned": "在 Kettu 里改过 · 不再跟仓库",
+      "unpin": "改回跟仓库"
     },
     "readme": {
       "notAdopted": "根据包里的文件写的，还没采用",
@@ -4643,7 +4726,15 @@
       "textKept": "沿用你在市场里改过的，不会被包里的盖掉",
       "reviewRow": "审核",
       "reviewPrivate": "只有你能看到，不用审核",
-      "reviewPublic": "自动检查过了就上架"
+      "reviewPublic": "自动检查过了就上架",
+      "sourceRow": "来源",
+      "sourceRelease": "GitHub release {{tag}} · {{commit}}",
+      "sourceCommit": "GitHub commit {{commit}}",
+      "permissionsRow": "权限",
+      "permissionsSame": "没有变化",
+      "permissionsAdded": "多了 {{list}}",
+      "permissionsRemoved": "少了 {{list}}",
+      "textFollows": "跟着仓库走，你在 Kettu 里改过的除外"
     },
     "panel": {
       "title": "发布 {{name}}",
@@ -4709,15 +4800,17 @@
       },
       "tabs": {
         "themes": "主题",
-        "avatars": "头像包"
+        "avatars": "头像包",
+        "builtin": "Kettu 自带"
       },
       "intro": {
         "plugins": "给 Kettu 本身加的功能：Bot 渠道、通知、菜单栏上的小工具。",
-        "mcp": "智能体能调用的外部工具。Kettu 自带的排第一，不能卸载。",
+        "mcp": "智能体能调用的外部工具。",
         "skills": "智能体按需读取的做事方法，可以只给部分智能体用。",
         "workflows": "新建需求时能选的流程。",
         "themes": "整个 App 的颜色、字体和背景。",
-        "avatars": "给 Bot 用的头像。给 Bot 换头像在 Bot 设置里，这里只管装和卸载。"
+        "avatars": "给 Bot 用的头像。给 Bot 换头像在 Bot 设置里，这里只管装和卸载。",
+        "builtin": "智能体用 Kettu 本身能做的事。随 App 自带，不能卸载。"
       },
       "needsYou": {
         "title": "要你处理",
@@ -4732,11 +4825,6 @@
         "status": "状态"
       },
       "allAgents": "所有智能体",
-      "kettuTools": {
-        "name": "Kettu 工具",
-        "author": "Kettu 自带 · 不能卸载",
-        "toolsOn_other": "{{count}} 个工具开着"
-      },
       "updateTo": "{{version}} 可以更新",
       "updateAvailable": "可以更新",
       "ok": "正常",
@@ -4768,6 +4856,43 @@
         "goToBot": "去 Bot 设置换上",
         "changeInBot": "给 Bot 换头像在 Bot 设置的头像选择里。"
       }
+    }
+  },
+  "githubSource": {
+    "title": "来源",
+    "install": "安装 GitHub App",
+    "connect": "连接 GitHub",
+    "onlyYou": "改成只发给自己",
+    "openListing": "打开那个条目",
+    "claim": "认领",
+    "claimed": "{{name}} 归你了，安装数也一起转过来了",
+    "reauthorize": "重新授权",
+    "revokedTitle": "GitHub 授权已撤销。",
+    "revokedText": "已经发布的版本照常在架，只是不再从仓库出新版本。",
+    "upToDate": "{{name}} 已经是分支上最新的 commit",
+    "update": "从 GitHub 更新",
+    "waiting": "等你发布",
+    "fromRelease": "新 release",
+    "fromBranch": "从 GitHub 更新",
+    "dismiss": "不发这个",
+    "privateDraft": "这台电脑还读不到私有仓库",
+    "privateRepository": "私有仓库",
+    "follows": {
+      "release": "跟着 release：每发一个，这里就等你发布一个新版本",
+      "branch": "跟着分支：要出新版本时点「从 GitHub 更新」"
+    },
+    "follow": {
+      "label": "新版本",
+      "release": "跟着 release",
+      "branch": "跟着分支",
+      "releaseLine": "仓库每发一个 release，就备好一个新版本等你发布。这次是 {{tag}}。",
+      "branchLine": "有新提交不会自动出；点「从 GitHub 更新」才备好新版本。"
+    },
+    "access": {
+      "ok": "你能管理这个仓库，可以发给所有人。",
+      "install": "Kettu 的 GitHub App 还读不到这个仓库。先在仓库里装上它，再拉取一次。",
+      "connect": "要发给别人，先把 GitHub 连到你的 Kettu 账号；不连也能只发给自己。",
+      "only-you": "你不能管理或维护这个仓库，所以只能发给自己。"
     }
   }
 }

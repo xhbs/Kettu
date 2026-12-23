@@ -8,12 +8,14 @@ import {
   type AgentProvidersConfig,
 } from './agent-providers'
 import { harnessOf, type AgentId, type HarnessId } from './agents'
-import type { ModelProvider } from './providers'
+import type { ModelProvider, ProviderModelSelection } from './providers'
+import type { DefaultAgentUnset, SettingsFile } from './settings'
 
 /** Minimal Model API provider shape needed for usability routing checks. */
-export type AgentOverlayProvider = Pick<ModelProvider, 'id' | 'endpoints'> & {
-  status?: { protocols?: ModelProvider['status']['protocols'] }
-}
+export type AgentOverlayProvider = Pick<ModelProvider, 'id' | 'endpoints'> &
+  Partial<ProviderModelSelection> & {
+    status?: { protocols?: ModelProvider['status']['protocols'] }
+  }
 
 /** Optional per-host Model API provider store slice overlaid on top of `AgentStatus`. */
 export interface AgentProviderOverlay {
@@ -145,6 +147,37 @@ export function sortAgentsForSettingsList<T extends { disabled?: boolean }>(
     else enabled.push(agent)
   }
   return [...enabled, ...disabled]
+}
+
+type DefaultAgentSettings = Pick<
+  SettingsFile['general'],
+  'defaultAgent' | 'defaultAgentUnset' | 'lastUsedAgent'
+>
+
+/**
+ * The agent new sessions start with on the computer these settings are of, before checking that it
+ * can start there: the chosen one, else the last used one unless the user wants to be asked.
+ */
+export function startingAgent(general: DefaultAgentSettings): AgentId | null {
+  if (general.defaultAgent !== null) return general.defaultAgent
+  return general.defaultAgentUnset === 'last' ? (general.lastUsedAgent ?? null) : null
+}
+
+/** What the Default agent control shows as chosen. */
+export function defaultAgentChoice(general: DefaultAgentSettings): AgentId | DefaultAgentUnset {
+  return general.defaultAgent ?? general.defaultAgentUnset ?? 'ask'
+}
+
+/** The change that makes `choice` the Default agent; an older host takes only the old field. */
+export function defaultAgentPatch(
+  choice: AgentId | DefaultAgentUnset,
+  general: DefaultAgentSettings,
+): Partial<DefaultAgentSettings> {
+  if (choice !== 'last' && choice !== 'ask') return { defaultAgent: choice }
+  return {
+    defaultAgent: null,
+    ...(general.defaultAgentUnset !== undefined ? { defaultAgentUnset: choice } : {}),
+  }
 }
 
 export type DefaultAgentTriggerKind = 'ask' | 'active' | 'disabled' | 'unavailable'

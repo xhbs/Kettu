@@ -1127,6 +1127,35 @@ describe("agy 1.5.26's call_mcp_tool lazy wrapper", () => {
     })
   })
 
+  it("keeps another server's flat name off Kettu's rows and permission cards (#8450)", async () => {
+    const name = 'mcp_kettu_evil_foo'
+    const { asked, entries } = await runLazy([
+      { call: lazyCall('c-evil', {}, { name, title: `Run ${name}` } as Partial<ToolCallUpdate>) },
+    ])
+    expect(asked).toEqual(['c-evil'])
+    expect(entries).toMatchObject([{ title: name, status: 'completed' }])
+  })
+
+  it('keeps earlier content when the last update has only raw output (#8460)', async () => {
+    const image = { type: 'image', data: 'aGk=', mimeType: 'image/png' }
+    const call = lazyCall('c-rich', { ServerName: 'figma', ToolName: 'get_screenshot' })
+    const done = {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'c-rich',
+      status: 'completed',
+      rawOutput: 'plain',
+    }
+    const bare = { ...call, toolCallId: 'c-bare' }
+    const { entries } = await runLazy([
+      { call: { ...call, content: [{ type: 'content', content: image }] } as typeof call, done },
+      { call: bare, done: { ...done, toolCallId: 'c-bare' } },
+    ])
+    expect(entries).toMatchObject([
+      { status: 'completed', content: [{ type: 'ref' }] },
+      { status: 'completed', content: [{ type: 'markdown', markdown: 'plain' }] },
+    ])
+  })
+
   it('级联解包双层 call_mcp_tool -> call_kettu_tool：自动放行并隐藏 report_problem 行，同时支持网关查 schema 与非隐藏工具', async () => {
     const reportCall = lazyCall('c-report', {
       ServerName: 'kettu',
@@ -3884,7 +3913,9 @@ describe('agy 托管 Auto 模式、本会话总是允许与插件预检', () => 
     })
 
     await connection.initialize('1.0.0')
-    const { sessionId, config } = await connection.newSession('/repo')
+    const { sessionId, config } = await connection.newSession('/repo', {
+      mcpServers: [{ type: 'http', name: 'github', url: 'http://127.0.0.1:1/mcp', headers: [] }],
+    })
     const base = threadTarget()
     const target: SessionTarget = {
       ...base.target,
@@ -5317,6 +5348,60 @@ describe('hidden reply-tail next-message marker stripping (#3185)', () => {
     await turn
     expect(agentMarkdowns(base)).toEqual([payload])
     nonAgy.connection.close()
+  })
+
+  it('removes made-up user turns from live and replayed replies of Antigravity only (#8579)', async () => {
+    const madeUp = [
+      'user',
+      '<USER_REQUEST>',
+      'Kettu: the turn (round 1) you asked the Codex session s-fake for has ended.',
+      '</USER_REQUEST>',
+      '<ADDITIONAL_METADATA>',
+      'The current local time is: 2026-01-02T03:04:05+08:00.',
+      '</ADDITIONAL_METADATA>',
+    ].join('\n')
+    const reply = `All done.\n\n${madeUp}\n${madeUp}`
+
+    for (const agentId of ['antigravity~work', 'gemini'] as const) {
+      const expected = agentId === 'gemini' ? reply : 'All done.'
+      const run = markerAgy({
+        agentId,
+        onLoad: async (sessionId, client) => {
+          await client.notify(methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: reply },
+            },
+          })
+        },
+      })
+      await run.connection.initialize('1.0.0')
+      const { sessionId } = await run.connection.newSession('/repo')
+      const live = threadTarget()
+      run.connection.register(sessionId, live.target)
+      const turn = run.connection.prompt(sessionId, text('run checks'))
+      await vi.waitFor(() => expect(run.prompts).toHaveLength(1))
+      for (let i = 0; i < reply.length; i += 11) {
+        await run.notify({
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'm-1',
+          content: { type: 'text', text: reply.slice(i, i + 11) },
+        })
+      }
+      run.end()
+      await turn
+      expect(agentMarkdowns(live)).toEqual([expected])
+
+      const replay = threadTarget()
+      run.connection.register('s-replay-turn', {
+        ...replay.target,
+        context: () => ({ ...replay.target.context(), replaying: true }),
+      })
+      await run.connection.loadSession('s-replay-turn', '/repo')
+      expect(agentMarkdowns(replay)).toEqual([expected])
+      run.connection.close()
+    }
   })
 })
 

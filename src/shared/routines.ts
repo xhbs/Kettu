@@ -105,6 +105,8 @@ export interface Routine {
   timeLimitMinutes: TimeLimitMinutes
   keptRunSessions: KeptRunSessions // the latest runs whose sessions it keeps
   enabled: boolean
+  /** A session that came through a channel made or changed it, which its runs keep. */
+  startedOutside?: true
   createdAt: number
   updatedAt: number
   checkedThrough: number // every scheduled time up to here has run, been skipped or caught up
@@ -136,7 +138,7 @@ export const ROUTINE_ID = /^r-[0-9a-f]{12}$/
 /** A new routine, as the renderer asks for one; the host adds the rest. */
 export type RoutineDraft = Omit<
   Routine,
-  'id' | 'createdAt' | 'updatedAt' | 'checkedThrough' | 'enabled'
+  'id' | 'createdAt' | 'updatedAt' | 'checkedThrough' | 'enabled' | 'startedOutside'
 > & {
   /** Optional initial enabled state (defaults to true; external migrations pass false). */
   enabled?: boolean
@@ -441,6 +443,19 @@ export function isRoutineRun(value: unknown): value is RoutineRun {
     run.changedFiles.every((path) => typeof path === 'string') &&
     typeof run.seen === 'boolean'
   )
+}
+
+/** The `updatedAt` of a change to `routine`: later than its last even if the clock is not. */
+export function revisedAt(routine: Pick<Routine, 'updatedAt'>, now: number): number {
+  return Math.max(now, routine.updatedAt + 1)
+}
+
+/** Whether `incoming` was read before the change `held` already shows, so it arrived late. */
+export function isOutdatedRoutine(
+  held: Pick<Routine, 'updatedAt'> | undefined,
+  incoming: Pick<Routine, 'updatedAt'>,
+): boolean {
+  return held !== undefined && incoming.updatedAt < held.updatedAt
 }
 
 /** Ownership filter on the global Routines overview page. */

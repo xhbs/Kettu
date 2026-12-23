@@ -1,10 +1,13 @@
 import { useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
+import { lazyPart } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import {
   FILE_ACCESS_TOOL,
   type FileAccessCopiedFile,
   type FileAccessOutcome,
 } from '@shared/file-access'
+import { singleLineCommandPreview } from '@shared/command-preview'
 import { KETTU_SERVER, mcpCallsOf } from '@shared/mcp-call'
 import {
   isMemoryStep,
@@ -24,12 +27,14 @@ import {
   useThoughtTranslationsStore,
 } from '@renderer/stores/thought-translations'
 import { isFresh, useThreadsStore } from '@renderer/stores/threads'
+import { sshExecOfCall } from '../thread-items'
 import { FileAccessDoneBadge } from './file-access-entry'
 import { GeneratedImageGallery } from './generated-images'
 import { thoughtTitle, toolLabel } from './helpers'
 import { MemoryStep } from './memory-entry'
 import { entryPictures, isCompletedImageGenerationTool } from './row-pictures'
 import { RowThumbs } from './row-thumbs'
+import { sshNote, sshStepFacts } from './ssh-call'
 import { ThoughtTranslationHeaderAction } from './thought-translation'
 import { ThoughtBody, ToolBody, ToolSummary } from './tool-call-parts'
 import { toolHasBody, type StepFacts } from './tool-call-model'
@@ -39,6 +44,11 @@ import {
   useAutoExpand,
   useThreadExpandPrefs,
 } from './use-opened'
+
+// Kept with the SSH cards, which few threads need.
+const SshExecDetails = lazyPart(() =>
+  import('./ssh-exec-entry').then((m) => ({ default: m.SshExecDetails })),
+)
 
 /**
  * Stands in for a step's card while its group is folded. The group's line reads the icon, status
@@ -195,10 +205,10 @@ export function StepCard({
   labels,
   note,
   rail = false,
-  status,
+  status: ownStatus,
   startedAt,
-  duration,
-  time,
+  duration: ownDuration,
+  time: ownTime,
   icon,
   late = false,
 }: Omit<StepFacts, 'glyph'> & {
@@ -213,6 +223,9 @@ export function StepCard({
   late?: boolean
 }) {
   const { t } = useTranslation('session')
+  const ssh = useThreadsStore((s) => sshExecOfCall(s.replicas[sessionId]?.state, entry.id))
+  const own = { status: ownStatus, startedAt, duration: ownDuration, time: ownTime }
+  const { status, duration, time } = ssh ? sshStepFacts(own, ssh) : own
   // A step that arrived while shown draws its part of a run's timeline in (session.css).
   const [fresh] = useState(() => isFresh(sessionId, entry.id))
   const prefs = useThreadExpandPrefs()
@@ -249,6 +262,37 @@ export function StepCard({
       cn(fresh && 'ks-step-new', opening && 'ks-step-opening', late && 'ks-step-late') || undefined,
     shine: true,
     onOpenChange,
+  }
+  if (entry.kind === 'tool' && ssh) {
+    const ended = sshNote(t, ssh, entry)
+    const ran = ssh.outcome !== null && 'nodes' in ssh.outcome
+    return (
+      <ToolCallCard
+        {...facts}
+        open={open}
+        openOnError={openOnError}
+        name={t('kettuTool.ssh_exec')}
+        summary={
+          <span className="flex min-w-0 items-baseline" title={ssh.command}>
+            <span className="ks-tool-target min-w-0 truncate" data-search-body="">
+              {singleLineCommandPreview(ssh.command)}
+            </span>
+            {ended && <span className="ks-tool-note shrink-0 whitespace-pre"> · {ended}</span>}
+          </span>
+        }
+      >
+        {opened ? (
+          <>
+            <PartBoundary>
+              <SshExecDetails entry={ssh} />
+            </PartBoundary>
+            {!ran && toolHasBody(entry, projectPath) && (
+              <ToolBody sessionId={sessionId} entryId={entry.id} projectPath={projectPath} />
+            )}
+          </>
+        ) : null}
+      </ToolCallCard>
+    )
   }
   if (entry.kind === 'tool') {
     const label = toolLabel(entry, projectPath, entry.status === 'completed')

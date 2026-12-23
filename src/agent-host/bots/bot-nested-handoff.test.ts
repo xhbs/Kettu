@@ -11,7 +11,8 @@ import type { AgentId } from '@shared/agents'
 import type { ModeRank } from '@shared/permission-modes'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import type { FromSession, UserContent } from '@shared/thread'
-import { BotManager, type BotManagerDeps, type BotSessionBridge } from './manager'
+import { BotManager } from './manager'
+import type { BotManagerDeps, BotSessionBridge } from './manager-deps'
 
 function makeHostSettings(): HostSettings {
   return {
@@ -202,6 +203,20 @@ describe('Nested handoff_to_bot chain lifecycle (#7473)', () => {
     })
     managers.push(manager)
     return manager
+  }
+
+  /**
+   * Loads a manager after a restart and waits for the recovery `load()` leaves running: it settles
+   * hand-offs too, so a turn ending meanwhile could return before its report was delivered.
+   */
+  async function loadAndRecover(manager: BotManager) {
+    const recovery = vi.spyOn(
+      manager as unknown as { runStartupRecovery(): Promise<void> },
+      'runStartupRecovery',
+    )
+    await manager.load()
+    expect(recovery).toHaveBeenCalledTimes(1)
+    await recovery.mock.results[0]!.value
   }
 
   async function startTurn(manager: BotManager, sessionId: string) {
@@ -871,8 +886,7 @@ describe('Nested handoff_to_bot chain lifecycle (#7473)', () => {
     // Reload host while W_A is ready and W_B is still running.
     clock += 5_000
     const second = makeManager()
-    await second.load()
-    await new Promise((resolve) => setTimeout(resolve, 30))
+    await loadAndRecover(second)
 
     expect((await second.workOf(botA.id)).find((r) => r.id === h1.requestId)?.status).toBe(
       'running',
@@ -921,8 +935,7 @@ describe('Nested handoff_to_bot chain lifecycle (#7473)', () => {
       interrupted: { at: clock, reason: 'restart', waitingForUser: true, waitingBackground: false },
     })
     const third = makeManager()
-    await third.load()
-    await new Promise((resolve) => setTimeout(resolve, 30))
+    await loadAndRecover(third)
 
     expect((await third.workOf(botB.id)).find((r) => r.id === hIntChild.requestId)?.status).toBe(
       'waiting_user',
@@ -1078,6 +1091,50 @@ describe('Nested handoff_to_bot chain lifecycle (#7473)', () => {
       result: 'Bot B located the failure: NullPointerException in AuthFilter.java:88.',
     })
   })
+
+  it.each([true, false])(
+    'keeps on work whether a channel asked for it once the hand-off has ended (%s)',
+    async (channel) => {
+      const manager = makeManager()
+      await manager.load()
+      const botA = await createBot(manager, 'Bot A', 'bot-a', 'full')
+      const botB = await createBot(manager, 'Bot B', 'bot-b', 'full')
+      const came = (id: string): boolean => {
+        if (id === 'user-session') return channel
+        const start = manager.sessionStart(id)
+        return start.channel || start.from.some(came)
+      }
+      fake.bridge.cameThroughChannel = came
+      fake.starterRanks.set('user-session', 4)
+      const h1 = await manager.handoff({
+        byUser: true,
+        botId: botA.id,
+        sessionId: 'user-session',
+        text: 'Look into it',
+        title: 'Look',
+      })
+      const mainA = h1.botSessionId!
+      fake.starterRanks.set(mainA, 4)
+      const h2 = await manager.handoff({
+        botId: botB.id,
+        sessionId: mainA,
+        text: 'Read the log',
+        title: 'Read',
+      })
+      expect(came(h2.botSessionId!)).toBe(channel)
+
+      await manager.onLocalSessionUpdate({ sessionId: mainA, status: 'ready', permissionCount: 0 })
+      await finishTurn(manager, h2.botSessionId!, 'Found it.')
+      await manager.onLocalSessionUpdate({ sessionId: mainA, status: 'ready', permissionCount: 0 })
+      expect(fake.handoffEntries.find((e) => e.entryId === h1.entryId)?.status).toBe('completed')
+      expect(came(mainA)).toBe(false)
+      expect(came(h2.botSessionId!)).toBe(channel)
+
+      const again = makeManager()
+      await again.load()
+      expect(again.sessionStart(h2.botSessionId!).channel).toBe(channel)
+    },
+  )
 
   it('preserves permission ceilings, loop guard, external-origin refusal, and single-hop parity', async () => {
     const manager = makeManager()

@@ -10,6 +10,8 @@ import { randomBytes, randomInt } from 'node:crypto'
 import { mkdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
+  BOT_CHAT_TITLE_CHARS,
+  BOT_MAX_CHATS,
   DEFAULT_BOT_CHANNEL_CONFIG,
   isBotPrivate,
   normalizeBotChannelConfig,
@@ -26,6 +28,7 @@ import {
   type BotPairingCode,
   type BotRequest,
 } from '@shared/bots'
+import { startsWithPromptHeader, stripPromptHeaders } from '@shared/prompt-headers'
 import type { PluginHookReply } from '@shared/plugin-host'
 import {
   botChannelKey,
@@ -129,6 +132,20 @@ export interface StoredConnection {
   updatedAt: number
 }
 
+/** Who a private chat is with. */
+interface DmPeer {
+  chatId: string
+  id: string
+  label: string
+}
+
+/** The latest private chat with an owner, and who each private chat of the connection is with. */
+interface OwnerDmChat {
+  channelKey: string
+  chatId: string
+  peers?: DmPeer[]
+}
+
 interface PersistedChannelStore {
   version: 3
   /** Shared-app channels' configuration, and the pre-connection configuration of chat channels. */
@@ -140,7 +157,7 @@ interface PersistedChannelStore {
   migrated: Record<string, { at: number; botId: string | null }>
   dedup: Record<string, number>
   /** Owner private chats, by connection id or a shared channel's key, so alerts reach the owner. */
-  ownerDmChats: Record<string, { channelKey: string; chatId: string }>
+  ownerDmChats: Record<string, OwnerDmChat>
   /** Bounded secret-free audit log of proactive outbound push attempts. */
   outboundAudit?: ChannelOutboundAuditEntry[]
 }
@@ -235,6 +252,33 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function shortString(value: unknown, max: number): string | null {
   return typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : null
+}
+
+const PRIVATE_TITLE_SCAN_CHARS = 2_000
+const TITLE_BREAKS = /[\s\p{Cc}]+/gu
+// Direction marks and overrides, zero-width characters but the joiner emoji need, lone surrogates.
+const TITLE_HIDDEN = /[\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff\p{Cs}]/gu
+
+/**
+ * The title a plugin gives a private chat, as one line safe to show: whole characters only, up to
+ * the length a chat's title keeps; null when nothing readable is left.
+ */
+function privateChatTitle(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const line = stripPromptHeaders(value.slice(0, PRIVATE_TITLE_SCAN_CHARS))
+    .replace(TITLE_HIDDEN, '')
+    .replace(TITLE_BREAKS, ' ')
+    .trim()
+  if (startsWithPromptHeader(line)) return null
+  let title = ''
+  for (const { segment } of new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(
+    line,
+  )) {
+    if (title.length + segment.length > BOT_CHAT_TITLE_CHARS) break
+    title += segment
+  }
+  title = title.trimEnd()
+  return /[\p{L}\p{N}\p{P}\p{S}]/u.test(title) ? title : null
 }
 
 /** 安全提取任意抛出对象的可读错误文本，避免非 Error 异常打出 undefined。 */
@@ -394,6 +438,17 @@ function parseAsk(raw: unknown): InboundFields | null {
     chatTitle: shortString(raw.chatTitle, 200),
     quoted: parseQuotedMessage(raw.quoted),
   }
+}
+
+function parseDmPeers(raw: unknown): DmPeer[] {
+  if (!Array.isArray(raw)) return []
+  return raw.slice(-BOT_MAX_CHATS).flatMap((item) => {
+    if (!isRecord(item)) return []
+    const chatId = shortString(item.chatId, 200)
+    const id = shortString(item.id, 200)
+    const label = shortString(item.label, 120)
+    return chatId && id && label ? [{ chatId, id, label }] : []
+  })
 }
 
 const GROUP_STATES = new Set<BotChannelGroupState>(['joined', 'declined', 'asking'])
@@ -559,7 +614,7 @@ export class BotChannelManager {
   private readonly inFlightDedup = new Set<string>()
   /** 最近一次出站回执失败摘要（按连接 ID 或共享通道键索引），成功投递后清空。 */
   private readonly lastReplyErrors = new Map<string, string>()
-  private readonly ownerDmChats = new Map<string, { channelKey: string; chatId: string }>()
+  private readonly ownerDmChats = new Map<string, OwnerDmChat>()
   /** Bounded secret-free audit log of proactive outbound push attempts. */
   private readonly outboundAudit: ChannelOutboundAuditEntry[] = []
   /** Sliding-window timestamps for proactive sends, keyed by `${botId}\0${channelKey}\0${chatId}`. */
@@ -633,7 +688,12 @@ export class BotChannelManager {
             typeof entry.channelKey === 'string' &&
             typeof entry.chatId === 'string'
           ) {
-            this.ownerDmChats.set(key, { channelKey: entry.channelKey, chatId: entry.chatId })
+            const peers = parseDmPeers(entry.peers)
+            this.ownerDmChats.set(key, {
+              channelKey: entry.channelKey,
+              chatId: entry.chatId,
+              ...(peers.length > 0 ? { peers } : {}),
+            })
           }
         }
       }
@@ -1069,7 +1129,12 @@ export class BotChannelManager {
     const spec = this.findInstalled(channelKey)?.channel.connection
     if (spec) {
       for (const item of this.connections.values()) {
-        if (item.channelKey === channelKey && this.ownersOf(item, spec).length === 0) {
+        // Recorded peers stay, so pairing again does not reopen the chats of those still unpaired.
+        if (
+          item.channelKey === channelKey &&
+          this.ownersOf(item, spec).length === 0 &&
+          !this.ownerDmChats.get(item.id)?.peers
+        ) {
           this.ownerDmChats.delete(item.id)
         }
       }
@@ -1438,7 +1503,7 @@ export class BotChannelManager {
       if (mode === 'connections') {
         const conn = this.connectionOf(botId, item.channelKey)
         if (!conn || !this.runningConnections.has(conn.id)) continue
-        dm = this.ownerDmChats.get(conn.id)
+        dm = this.ownerDmOf(item, conn)
       } else if (mode === 'shared') {
         const cfg = this.configOf(item.channelKey)
         if (!cfg.enabled || !botAllowsSharedChannel(bot, item.channelKey, cfg.defaultBotId))
@@ -1494,7 +1559,7 @@ export class BotChannelManager {
         const seen = new Set<string>()
 
         if (caps.direct !== false) {
-          const dm = this.ownerDmChats.get(conn.id)
+          const dm = this.ownerDmOf(item, conn)
           if (dm && dm.channelKey === channelKey) {
             seen.add(dm.chatId)
             const matched = openChannelChats.find(
@@ -1511,7 +1576,7 @@ export class BotChannelManager {
               sendAs,
               chatId: dm.chatId,
               threadId: null,
-              chatTitle: owners[0]?.label ?? matched?.channel?.chatTitle ?? null,
+              ...this.dmPeerOf(conn.id, dm.chatId, owners, matched),
               isDirect: true,
               active,
               proactiveSend,
@@ -1523,7 +1588,8 @@ export class BotChannelManager {
               info.channelKey !== channelKey ||
               info.direct !== true ||
               (info.connectionId && info.connectionId !== conn.id) ||
-              seen.has(info.chatId)
+              seen.has(info.chatId) ||
+              this.isUnpairedDm(item, conn, info.chatId)
             ) {
               continue
             }
@@ -1538,7 +1604,7 @@ export class BotChannelManager {
               sendAs,
               chatId: info.chatId,
               threadId: null,
-              chatTitle: info.chatTitle ?? owners[0]?.label ?? null,
+              ...this.dmPeerOf(conn.id, info.chatId, owners, chat),
               isDirect: true,
               active,
               proactiveSend,
@@ -1948,7 +2014,15 @@ export class BotChannelManager {
           error: `No owner is paired on "${channelTitle}" for Bot "${bot.name}". Pair with /pair first.`,
         }
       }
-      const dm = this.ownerDmChats.get(conn.id)
+      if (this.isUnpairedDm(installed, conn, chatId)) {
+        return {
+          ok: false,
+          code: 'not_paired',
+          error: `The owner of private chat "${chatId}" on "${channelTitle}" is no longer paired with Bot "${bot.name}".`,
+          isDirect: true,
+        }
+      }
+      const dm = this.ownerDmOf(installed, conn)
       const matchedDirectChat = openChannelChats.find(
         (chat) =>
           chat.channel!.channelKey === channelKey &&
@@ -1984,7 +2058,7 @@ export class BotChannelManager {
             sendAs: conn.identity?.label ?? null,
             chatId,
             threadId: null,
-            chatTitle: owners[0]?.label ?? matchedDirectChat?.channel?.chatTitle ?? null,
+            ...this.dmPeerOf(conn.id, chatId, owners, matchedDirectChat),
             isDirect: true,
             active: true,
             proactiveSend,
@@ -2401,7 +2475,9 @@ export class BotChannelManager {
     const deliveryId = shortString(rawMessage.deliveryId, 200)
     const externalUrl = shortString(rawMessage.externalUrl, 500)
     const scope = shortString(rawMessage.scope, 200)
-    const chatTitle = isDirect ? null : shortString(rawMessage.chatTitle, 200)
+    const chatTitle = isDirect
+      ? privateChatTitle(rawMessage.chatTitle)
+      : shortString(rawMessage.chatTitle, 200)
     const quoted = parseQuotedMessage(rawMessage.quoted)
     const files = parseInboundFiles(rawMessage.files)
     const fields = {
@@ -2541,7 +2617,7 @@ export class BotChannelManager {
             updatedAt: this.now(),
           })
         }
-        this.ownerDmChats.set(conn.id, { channelKey: key, chatId: m.chatId })
+        this.recordOwnerDm(conn.id, key, m)
         commitDedup()
         await this.persist()
         this.emitChanged()
@@ -2603,7 +2679,7 @@ export class BotChannelManager {
           return held
         }
       } else {
-        this.ownerDmChats.set(conn.id, { channelKey: key, chatId: m.chatId })
+        this.recordOwnerDm(conn.id, key, m)
         void this.persist()
       }
       return this.deliver(installed, bot, conn.id, cmd, m, reply, commitDedup)
@@ -3161,6 +3237,50 @@ export class BotChannelManager {
       spec.ownerIdentity === 'platform' &&
       (this.platformOwners.get(conn.channelKey) ?? []).some((owner) => owner.id === senderId)
     )
+  }
+
+  private recordOwnerDm(connectionId: string, channelKey: string, m: InboundFields): void {
+    const known = this.ownerDmChats.get(connectionId)?.peers ?? []
+    const peer: DmPeer = { chatId: m.chatId, id: m.senderId, label: m.senderLabel }
+    this.ownerDmChats.set(connectionId, {
+      channelKey,
+      chatId: m.chatId,
+      peers: [...known.filter((item) => item.chatId !== m.chatId), peer].slice(-BOT_MAX_CHATS),
+    })
+  }
+
+  /** Whether a private chat is known to be with someone who is not a paired owner any more. */
+  private isUnpairedDm(item: InstalledBotChannel, conn: StoredConnection, chatId: string): boolean {
+    if (item.channel.capabilities?.pairing === false) return false
+    const peer = this.ownerDmChats.get(conn.id)?.peers?.find((entry) => entry.chatId === chatId)
+    return peer !== undefined && !this.isConnectionOwner(conn, item.channel.connection!, peer.id)
+  }
+
+  /** The latest private chat with someone who is still a paired owner. */
+  private ownerDmOf(item: InstalledBotChannel, conn: StoredConnection): OwnerDmChat | undefined {
+    const dm = this.ownerDmChats.get(conn.id)
+    if (!dm || !this.isUnpairedDm(item, conn, dm.chatId)) return dm
+    const peer = dm.peers?.findLast((entry) => !this.isUnpairedDm(item, conn, entry.chatId))
+    return peer && { channelKey: dm.channelKey, chatId: peer.chatId }
+  }
+
+  /**
+   * Who a private chat is with. A chat recorded before peers were kept is named after the owner
+   * only when there is just one, so it never carries another person's name.
+   */
+  private dmPeerOf(
+    connectionId: string,
+    chatId: string,
+    owners: readonly BotChannelOwner[],
+    chat: BotChat | undefined,
+  ): Pick<ChannelPairedTarget, 'chatTitle' | 'peerId'> {
+    const peer = this.ownerDmChats.get(connectionId)?.peers?.find((item) => item.chatId === chatId)
+    if (peer) {
+      const owner = owners.find((item) => item.id === peer.id)
+      return { chatTitle: owner?.label ?? peer.label, peerId: peer.id }
+    }
+    const only = owners.length === 1 ? owners[0]!.label : null
+    return { chatTitle: only ?? chat?.channel?.chatTitle ?? null }
   }
 
   private ownersOf(

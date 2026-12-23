@@ -78,7 +78,12 @@ import {
 } from '@renderer/stores/fleet-updates'
 import { useIsLocalBetaBuild } from '@renderer/stores/updates'
 import { BetaChannelPill } from './beta-verification-well'
-import { deriveFleetViewModel, fleetErrorCause, type FleetTaskItem } from './fleet-view-model'
+import {
+  deriveFleetViewModel,
+  fleetErrorCause,
+  fleetWaitingText,
+  type FleetTaskItem,
+} from './fleet-view-model'
 import {
   forgetFleetHarnessUpdate,
   requestFleetHarnessUpdates,
@@ -87,6 +92,7 @@ import {
   skipFleetHarnessUpdates,
   stopFleetHarnessUpdate,
 } from './harness-updates'
+import { manualUpdateText } from './manual-update'
 import { UpdateMark, UpdateNowDialog } from './update-parts'
 
 const MINUTE = 60_000
@@ -158,7 +164,7 @@ function nodeSubtext(
           })
         : t('fleet.nodeReadySelfHold', { version: node.targetVersion ?? '' })
     case 'waiting_idle':
-      return t('fleet.nodeWaitingIdle')
+      return fleetWaitingText(node, t)
     case 'awaiting_confirmation':
       if (node.error) return fleetErrorCause(node.error, t)
       return node.unsavedFiles > 0
@@ -219,7 +225,7 @@ function harnessSubtext(item: FleetHarnessItem, t: TFunction<'updates'>): string
     case 'failed':
       return `${host} · ${item.failure?.error || t('fleet.failedCauseGeneric')}`
     case 'manual':
-      return `${host} · ${t('fleet.harnessManual')}`
+      return `${host} · ${manualUpdateText(t, item.name, item.manual)}`
     case 'updated':
       return `${host} · ${t('review.updatedNote')}`
     default:

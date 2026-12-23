@@ -2,6 +2,7 @@
 // `marketplace`, each change an edit the host applies to its own list; and the servers' keys, which
 // go to main apart from the settings. Each works on the host of the scope it is given.
 
+import { create } from 'zustand'
 import {
   applyBuiltinPreset,
   toggleBuiltinGroup,
@@ -13,6 +14,7 @@ import {
 import {
   MCP_RUN_DEFAULTS,
   displayTitle,
+  skillTitle,
   githubSkillUpdateUrl,
   serverName,
   type CatalogServer,
@@ -27,6 +29,7 @@ import {
 } from '@shared/marketplace'
 import type { AgentId } from '@shared/thread'
 import { listingIdOf } from '@shared/market-community'
+import type { MarketInspectItem } from '@shared/market-inspect'
 import type { BatchUpdateOutcome } from '@shared/marketplace-updates'
 import { applyMarketServerChange, type MarketServerChangeResult } from '@shared/mcp-server-edit'
 import { applyListEdit, type ListEdit } from '@shared/settings'
@@ -41,9 +44,8 @@ import {
   type ConnectFlow,
 } from '@renderer/stores/marketplace'
 import type { HostScope } from '@renderer/stores/host-scope'
-import { openMarketplace } from '@renderer/stores/view'
+import { openMarketplace, useViewStore } from '@renderer/stores/view'
 import { oauthFlow } from './model'
-import { KETTU_ITEM } from './published-keys'
 import { agentItemReady, readyToast, readyWho, tryAction } from './ready'
 
 // Bound to the namespace only: each call reads the language shown at the time.
@@ -311,7 +313,7 @@ export async function installSkill(
     if (!options?.silentToast) {
       agentItemReady(
         scope,
-        displayTitle(entry.name),
+        skillTitle(entry),
         agents,
         () => void removeSkill(scope, entry.id, { quiet: true }).catch(() => {}),
       )
@@ -343,7 +345,7 @@ async function changeSkill(
     await editSkills(scope, { put: [change(skill)] })
     return true
   } catch (e) {
-    warn(t('toast.changeFailed', { name: skill.name, error: errorMessage(e) }))
+    warn(t('toast.changeFailed', { name: skill.displayName ?? skill.name, error: errorMessage(e) }))
     return false
   }
 }
@@ -437,6 +439,14 @@ export function setSkillAgents(
   return changeSkill(scope, id, (skill) => ({ ...skill, agents }))
 }
 
+/** Removes the unpacked copies of .zip archives whose skills are not being installed. */
+export function releaseLocalItems(scope: HostScope, items: readonly MarketInspectItem[]): void {
+  // One request removes the whole copy; one that fails leaves it to the host's own time limit.
+  const copied = items.find((item) => item.unpackedFrom !== undefined && item.localPath)
+  if (!copied?.localPath) return
+  void scope.request('market.releaseLocal', { path: copied.localPath }).catch(() => {})
+}
+
 /** Where a kept skill can be installed from again, or null for one only a plugin brings. */
 function sourceOfKeptSkill(skill: MarketSkill): SkillSource | null {
   switch (skill.source) {
@@ -469,7 +479,7 @@ export async function removeSkill(
   await editSkills(scope, { remove: [id] })
   scope.useMarketplaceStore.getState().clearSkillUpdate(id)
   if (options?.quiet) return
-  const name = displayTitle(skill.name)
+  const name = skillTitle(skill)
   toast(
     t('get.uninstall.done', { name }),
     { label: t('get.ready.undo'), onClick: () => void restoreSkill(scope, skill) },
@@ -478,7 +488,7 @@ export async function removeSkill(
 }
 
 async function restoreSkill(scope: HostScope, skill: MarketSkill) {
-  const name = displayTitle(skill.name)
+  const name = skillTitle(skill)
   try {
     try {
       await scope.request('market.restoreSkill', { id: skill.id })
@@ -573,25 +583,22 @@ export async function applyBuiltinMcpPreset(
   await saveBuiltinMcpFilter(scope, next, t(`builtin.presets.${preset}`))
 }
 
-/** 跨视图跳转至 Kettu 内置 MCP 详情页并定位到指定能力组的一次性目标。 */
-let pendingBuiltinFocusGroup: KettuBuiltinGroup | null = null
+/** The group a link into Installed › Built into Kettu names, until that tab has shown it. */
+export const useBuiltinFocus = create<{ request: { group: KettuBuiltinGroup } | null }>()(() => ({
+  request: null,
+}))
 
-/** 从 Skills 页、设置页等入口跳转到 Kettu 内置 MCP 详情页，并自动展开高亮指定能力组。 */
+/** Opens Installed › Built into Kettu with one group expanded and highlighted. */
 export function openBuiltinMcpGroup(group: KettuBuiltinGroup, hostId?: string | null): void {
-  pendingBuiltinFocusGroup = group
+  // A page pinned to a host keeps it, as opening another item's page does.
+  const { main } = useViewStore.getState()
+  const host = hostId === undefined && main.kind === 'marketplace' ? main.hostId : hostId
+  useBuiltinFocus.setState({ request: { group } })
   openMarketplace({
-    item: KETTU_ITEM,
     tab: 'installed',
-    subtab: 'mcp',
-    ...(hostId !== undefined ? { hostId } : {}),
+    subtab: 'builtin',
+    ...(host !== undefined ? { hostId: host } : {}),
   })
-}
-
-/** 消费并清空待定位的内置能力组目标（供 BuiltinServerPage 初始状态读取）。 */
-export function takePendingBuiltinFocusGroup(): KettuBuiltinGroup | null {
-  const target = pendingBuiltinFocusGroup
-  pendingBuiltinFocusGroup = null
-  return target
 }
 
 /** 重新读取本地或托管技能的 SKILL.md 元数据与文件内容并更新。 */
@@ -602,10 +609,12 @@ export async function reloadKeptSkill(scope: HostScope, skill: MarketSkill): Pro
   setBusy(market, busy, true)
   try {
     await scope.request('market.reloadSkill', { id: skill.id })
-    toast(t('skills.reloaded', { name: skill.name }), undefined, { tone: 'success' })
+    toast(t('skills.reloaded', { name: skill.displayName ?? skill.name }), undefined, {
+      tone: 'success',
+    })
     return true
   } catch (e) {
-    warn(t('toast.changeFailed', { name: skill.name, error: errorMessage(e) }))
+    warn(t('toast.changeFailed', { name: skill.displayName ?? skill.name, error: errorMessage(e) }))
     return false
   } finally {
     setBusy(market, busy, false)
@@ -635,7 +644,7 @@ export async function importExternalSkillAction(
   try {
     const res = await scope.request('market.importExternalSkill', params)
     if (res.status === 'imported' && !options?.silent) {
-      agentItemReady(scope, displayTitle(res.skill.name), res.skill.agents)
+      agentItemReady(scope, skillTitle(res.skill), res.skill.agents)
       void market.getState().loadSkills(false, true)
     }
     return res
@@ -689,7 +698,10 @@ export async function updateManagedSkill(
     void market.getState().loadSkillUsage()
     if (!options?.silentSuccess) {
       toast(
-        t('toast.updated', { name: fresh.name, version: fresh.version?.slice(0, 7) ?? '' }),
+        t('toast.updated', {
+          name: fresh.displayName ?? fresh.name,
+          version: fresh.version?.slice(0, 7) ?? '',
+        }),
         undefined,
         {
           tone: 'success',
@@ -699,7 +711,7 @@ export async function updateManagedSkill(
     return 'updated'
   } catch (e) {
     warnRetry(
-      t('toast.updateFailed', { name: kept.name, error: errorMessage(e) }),
+      t('toast.updateFailed', { name: kept.displayName ?? kept.name, error: errorMessage(e) }),
       () => void updateManagedSkill(scope, kept),
     )
     return 'failed'

@@ -10,6 +10,7 @@ import { DEFAULT_CLI_SETTINGS, type CliAgentsSettings, type CliSettings } from '
 import { DEFAULT_EXTERNAL_MCP_SETTINGS, type ExternalMcpSettings } from './external-mcp'
 import { AUTOFIX_MAX_FAILURES } from './autofix'
 import { DEFAULT_BOT_GLOBAL_SETTINGS, type BotGlobalSettings } from './bots'
+import type { IdleArchiveDays } from './idle-archive'
 import type { IdleSessionsSettings } from './idle-release'
 import type { KettuBuiltinGroup } from './kettu-builtin'
 import type { LanguageSetting, Locale } from './locale'
@@ -21,6 +22,7 @@ import {
   type NotificationSoundMap,
   type NotificationSoundTiming,
 } from './notification-sounds'
+import type { DirectListen } from './remote/listen'
 import type { DirectAddress } from './remote/protocol'
 import {
   isOwnRelayId,
@@ -200,6 +202,16 @@ export const LIGHT_MODEL_CHARS = 200
 /** Max characters for optional custom session title naming constraints. */
 export const MAX_SESSION_TITLE_CONSTRAINTS_CHARS = 500
 
+/** Date placeholders the naming constraints' hint shows; any combination of the parts works. */
+export const SESSION_TITLE_DATE_PLACEHOLDERS = [
+  '{{YYYY}}',
+  '{{MM}}',
+  '{{DD}}',
+  '{{YYYY-MM-DD}}',
+  '{{YYYYMMDD}}',
+  '{{MMDD}}',
+] as const
+
 /**
  * Normalizes custom session title naming constraints for storage and prompt building: converts
  * line breaks and tabs to spaces, strips control characters, collapses repeated whitespace, trims,
@@ -248,6 +260,9 @@ export function normalizeEffortStyle(value: unknown): EffortStyle | null {
   return isEffortStyle(value) ? value : null
 }
 
+export const DEFAULT_AGENT_UNSET = ['last', 'ask'] as const
+export type DefaultAgentUnset = (typeof DEFAULT_AGENT_UNSET)[number]
+
 export interface SettingsFile {
   version: 1
   agentRegistrationVersion?: 1
@@ -260,7 +275,17 @@ export interface SettingsFile {
   initialSetup: InitialSetup
   general: {
     language: LanguageSetting
-    defaultAgent: AgentId | null // null: pick one on the New session screen each time
+    defaultAgent: AgentId | null // the agent chosen for new sessions; null: see defaultAgentUnset
+    /**
+     * What New session starts with while no default agent is chosen: the agent the user last used on
+     * this computer, or none, so they pick one each time. Absent from older hosts, which ask.
+     */
+    defaultAgentUnset?: DefaultAgentUnset
+    /**
+     * The agent of the session the user last started or switched on this computer, which the agent
+     * host reports. It is never synced; absent from older hosts.
+     */
+    lastUsedAgent?: AgentId | null
     sendKey: 'enter' | 'mod-enter' // Shift+Enter adds a new line for 'enter'; Enter does for 'mod-enter'
     runningSend: RunningSend // what sending while a turn runs does; the other shortcut flips it
     restoreLastSession: boolean
@@ -280,6 +305,10 @@ export interface SettingsFile {
     autoArchiveFinishedSessions: boolean
     /** 允许自动归档已完成的 Bot 工作会话（默认关闭；关闭后保留在侧栏并由用户手动归档）。 */
     autoArchiveFinishedBotWork: boolean
+    /** Archive sessions without activity for this many days; null leaves them in the list. */
+    archiveInactiveDays: IdleArchiveDays | null
+    /** The shortest such time the user agreed to on this computer, which archives nothing before. */
+    archiveInactiveConfirmedDays: IdleArchiveDays | null
     agentPasswords: boolean // agents type passwords and codes the user gave them or the project holds
     strictPermissions: boolean // require confirmation cards for non-dangerous actions (off by default)
     documentProjectFiles: boolean // a document an agent makes in a project is saved there and kept in sync
@@ -308,6 +337,7 @@ export interface SettingsFile {
     openLinksIn: OpenLinksIn // where a click on a link in a reply opens it
     // By site: its registrable domain, or the whole host when that is the domain. Replaced whole.
     alwaysOpenIn: Record<string, LinkDestination>
+    autoTranslateThoughts: boolean // translate each finished thought that is not in the app's language
     webLinkPreviews: boolean // automatically fetch Open Graph previews for public web links in replies
   }
   browser: {
@@ -329,12 +359,15 @@ export interface SettingsFile {
     trayIconColor: string // #RRGGBB hex tint used when trayIconStyle is 'color'
     effortStyle: EffortStyle // how the model picker draws adjustable effort levels
     effortGlow: boolean // ambient depth glow at the bottom of the model picker card
+    uiSize: UiSize // interface text in px (12-16, default 13); every step and row follows it
     textSize: TextSize // the composer in px (12-22, default 15); thread prose a pixel less
     codeSize: CodeSize // code blocks, inline code, editor and diffs in px (10-20, default 12)
+    codeLigatures: boolean // draw the code font's ligatures in code, the editor and diffs
     conversationWidth: ConversationWidth // default column width preset for the thread and composer
     codeBlockWrap: boolean // wrap long lines in markdown code blocks by default
     codeBlockExpand: boolean // show long markdown code blocks expanded instead of auto-collapsing
     reduceMotion: ReduceMotion
+    backgroundMotion: boolean // keep animations playing in a visible window without the focus
     zoom: ZoomLevel // Chromium's page zoom of the whole window
     alwaysOnTop: boolean // 主窗口是否始终置顶于其他应用窗口之上
     sidebarStyle: SidebarStyle // classic list or Activity bar icon column + explorer panel
@@ -454,6 +487,8 @@ export interface SettingsFile {
     channel: UpdateChannel
     /** Automatically update low-risk Marketplace extensions (content plugins, unchanged-permission sandbox plugins, skills, themes) with rollback preserved. */
     autoUpdateSafeExtensions: boolean
+    /** Look for the agents' newer versions and offer them; off leaves only a check by hand. */
+    checkAgents: boolean
   }
   privacy: { hideAccount: boolean } // kept so older files still parse; loading turns it off
   // Detailed records are on until this time (ms since the epoch); null when off.
@@ -519,8 +554,15 @@ export interface SettingsFile {
   computerUse: ComputerUseSettings
   // Local host settings for optional remote desktop access (enabling is restricted to the local host).
   remoteDesktop: RemoteDesktopSettings
-  // Local/client customizable shortcut overrides and desktop global toggle-window shortcut (off by default).
-  shortcuts: { overrides: CustomShortcutOverrides; toggleWindow: string }
+  // Local/client customizable shortcut overrides and the desktop's own shortcuts, empty for off.
+  shortcuts: {
+    overrides: CustomShortcutOverrides
+    toggleWindow: string
+    // Captures an area of the screen into the composer; macOS only.
+    captureArea: string
+    // Whether it works while Kettu is in the background too.
+    captureAreaGlobal: boolean
+  }
   // Client-local saved multi-host workspaces for sidebar switching (not synced across devices).
   hostWorkspaces: HostWorkspace[]
   // Kettu's own services: the account, relay, push, sharing to Kettu and problem reports. Off is
@@ -669,6 +711,27 @@ export function orderedEnabledOwnRelays(
   return ordered
 }
 
+/** A relay switched on for devices to reach the host through: a cloud pool, or one of the owner's. */
+export type RelayTurnedOn = 'official' | 'community' | { name: string | null; url: string }
+
+/**
+ * The relays whose switches are on, in the order they stand. Local mode uses no cloud relay
+ * whatever its switches say. None left means devices only connect directly.
+ */
+export function relaysTurnedOn(
+  remote: Pick<
+    SettingsFile['remote'],
+    'officialRelay' | 'communityRelay' | 'ownRelays' | 'relayOrder' | 'ownRelayEnabled' | 'ownRelay'
+  >,
+  cloud: boolean,
+): RelayTurnedOn[] {
+  return [
+    ...(cloud && remote.officialRelay ? (['official'] as const) : []),
+    ...(cloud && remote.communityRelay ? (['community'] as const) : []),
+    ...orderedEnabledOwnRelays(remote).map(({ name, url }) => ({ name, url })),
+  ]
+}
+
 /** Keeps legacy single-relay fields (`relay`, `ownRelayEnabled`, `ownRelay`) synchronized with multi-relay fields. */
 export function syncLegacyRelayFields(remote: SettingsFile['remote']): void {
   if (!isRelayRoutingMode(remote.relayMode)) remote.relayMode = 'priority'
@@ -695,6 +758,8 @@ export interface DirectSettings {
   // forwarded ports stay valid.
   port: number | null
   addresses: DirectAddress[] // the owner's own, such as a forwarded port, listed before the found
+  // The interfaces and addresses to listen on; null, or absent in an older file, for every one.
+  listen?: DirectListen
 }
 
 /** Where a link opens: the system's default browser, or the session's page in Kettu's browser. */
@@ -830,6 +895,23 @@ export function normalizeAppIcon(value: unknown): AppIcon | null {
   return isAppIcon(value) ? value : null
 }
 
+/** Interface text size bounds, default and presets (in px); replies, code and the terminal keep theirs. */
+export const UI_SIZE_MIN = 12
+export const UI_SIZE_MAX = 16
+export const DEFAULT_UI_SIZE = 13
+export const UI_SIZE_PRESETS = [12, 13, 14, 15, 16] as const
+export type UiSize = number
+
+/** A whole number of pixels from 12 to 16; null otherwise. */
+export function normalizeUiSize(value: unknown): UiSize | null {
+  return typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= UI_SIZE_MIN &&
+    value <= UI_SIZE_MAX
+    ? value
+    : null
+}
+
 /** Text size bounds, default and presets (composer in px; thread prose 1 px less). */
 export const TEXT_SIZE_MIN = 12
 export const TEXT_SIZE_MAX = 22
@@ -957,7 +1039,7 @@ export function isTokenUnit(value: unknown): value is TokenUnit {
 }
 
 /** Live usage indicators that can appear on the session composer bar. */
-export const USAGE_INDICATORS = ['context', 'quota', 'reset'] as const
+export const USAGE_INDICATORS = ['context', 'quota', 'reset', 'cacheHit'] as const
 export type UsageIndicator = (typeof USAGE_INDICATORS)[number]
 
 export const DEFAULT_USAGE_INDICATORS: readonly UsageIndicator[] = ['context', 'quota', 'reset']
@@ -1210,6 +1292,8 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   general: {
     language: 'system',
     defaultAgent: null,
+    defaultAgentUnset: 'last',
+    lastUsedAgent: null,
     sendKey: 'enter',
     runningSend: 'queue',
     restoreLastSession: true,
@@ -1225,6 +1309,8 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     autoSwitchAccountOnLimit: false,
     autoArchiveFinishedSessions: true,
     autoArchiveFinishedBotWork: false,
+    archiveInactiveDays: null,
+    archiveInactiveConfirmedDays: null,
     agentPasswords: false,
     strictPermissions: false,
     documentProjectFiles: false,
@@ -1250,6 +1336,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     confirmLinks: true,
     openLinksIn: 'browser',
     alwaysOpenIn: {},
+    autoTranslateThoughts: false,
     webLinkPreviews: true,
   },
   browser: {
@@ -1269,12 +1356,15 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     trayIconColor: DEFAULT_TRAY_ICON_COLOR,
     effortStyle: 'morph',
     effortGlow: false,
+    uiSize: DEFAULT_UI_SIZE,
     textSize: DEFAULT_TEXT_SIZE,
     codeSize: DEFAULT_CODE_SIZE,
+    codeLigatures: false,
     conversationWidth: 'standard',
     codeBlockWrap: false,
     codeBlockExpand: false,
     reduceMotion: 'system',
+    backgroundMotion: false,
     // 默认 100% 原始缩放，重置（Cmd+0 / 设置页重置）也回到 100%；已保存的自定义缩放（含旧版 110%）保持不变。
     zoom: 1,
     alwaysOnTop: false,
@@ -1326,7 +1416,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   cli: { agents: { ...DEFAULT_CLI_SETTINGS.agents } },
   marketplace: { mcp: [], skills: [] },
   startModes: {},
-  idleSessions: { release: 'auto', outOfView: 5, inView: 30, limit: null },
+  idleSessions: { release: 'auto', outOfView: 5, inView: 30, limit: null, compact: false },
   workflow: {
     enabled: true,
     maxWorkingSteps: DEFAULT_WORKING_STEPS,
@@ -1341,6 +1431,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     source: 'auto',
     channel: 'stable',
     autoUpdateSafeExtensions: true,
+    checkAgents: true,
   },
   privacy: { hideAccount: false },
   diagnostics: { verboseUntil: null },
@@ -1354,7 +1445,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   remote: {
     enabled: false,
     name: null,
-    direct: { enabled: true, web: false, port: null, addresses: [] },
+    direct: { enabled: true, web: false, port: null, addresses: [], listen: null },
     terminal: true,
     relay: true,
     relayMode: 'priority',
@@ -1383,7 +1474,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     stopShortcut: '',
   },
   remoteDesktop: { ...DEFAULT_REMOTE_DESKTOP_SETTINGS },
-  shortcuts: { overrides: {}, toggleWindow: '' },
+  shortcuts: { overrides: {}, toggleWindow: '', captureArea: '', captureAreaGlobal: false },
   hostWorkspaces: [],
   cloud: { enabled: true, marketplaceCatalog: false },
   onboarding: { done: false, step: 'welcome' },
@@ -1503,7 +1594,13 @@ export interface SettingsPatch {
     enabled?: boolean
     name?: string | null
     // `port` from 1024: below it a port may need privileges; the list is replaced whole.
-    direct?: { enabled?: boolean; web?: boolean; port?: number; addresses?: DirectAddress[] }
+    direct?: {
+      enabled?: boolean
+      web?: boolean
+      port?: number
+      addresses?: DirectAddress[]
+      listen?: DirectListen
+    }
     terminal?: boolean
     // Boolean switches cloud relay pools; legacy choice strings remain accepted.
     relay?: RelayChoice | boolean
@@ -1585,6 +1682,10 @@ export interface HostSettings {
   autoArchiveFinishedSessions?: boolean
   /** 允许自动归档已完成的 Bot 工作会话；缺省或 false 表示关闭。 */
   autoArchiveFinishedBotWork?: boolean
+  /** Archive sessions without activity for this many days; omitted or null means never. */
+  archiveInactiveDays?: IdleArchiveDays | null
+  /** The shortest such time the user agreed to on this computer. */
+  archiveInactiveConfirmedDays?: IdleArchiveDays | null
   /** Notify when a Bot's background work session (`bot_work`) finishes a turn or fails; off by default. */
   botWorkNotifications?: boolean
   agentPasswords: boolean // agents may type passwords and codes, at a terminal's password prompt too
@@ -1613,6 +1714,8 @@ export interface HostSettings {
   marketplaceCatalog?: boolean
   /** Automatically apply low-risk Marketplace extension updates; defaults to true when omitted. */
   autoUpdateSafeExtensions?: boolean
+  /** Look for the agents' newer versions by itself; defaults to true when omitted. */
+  checkAgentUpdates?: boolean
 }
 
 /**

@@ -29,26 +29,20 @@ import { useProvidersSection } from './providers/providers-section'
 import { useRolesSection } from './roles/roles-section'
 import { PartPage } from './part-page'
 import { ItemLine, ItemRow } from './rows'
-import {
-  useAboutSection,
-  useAccountSection,
-  useAgentsSection,
-  useAppearanceSection,
-  useArchivedSection,
-  useArtifactsSection,
-  useBrowserSection,
-  useConversationSection,
-  useGeneralSection,
-  useGitSection,
-  useHarnessesSection,
-  useHostsSection,
-  useNotificationsSection,
-  useRemoteSection,
-  useSharingSection,
-  useTerminalSection,
-  useUpdatesSection,
-  useUsageSection,
-} from './section-defs'
+import { useRemoteSection } from './remote-section-def'
+import { useAboutSection, useUpdatesSection } from './updates-section-def'
+import { useAccountSection, useUsageSection } from './account-section-def'
+import { useAgentsSection, useHarnessesSection } from './agents-section-def'
+import { useAppearanceSection } from './appearance-section-def'
+import { useArchivedSection } from './archived-section-def'
+import { useArtifactsSection } from './artifacts-section-def'
+import { useBrowserSection } from './browser-section-def'
+import { useConversationSection } from './conversation-section-def'
+import { useGeneralSection } from './general-section-def'
+import { useGitSection, useTerminalSection } from './terminal-section-def'
+import { useHostsSection } from './hosts-section-def'
+import { useNotificationsSection } from './notifications-section-def'
+import { useSharingSection } from './sharing-section-def'
 import { useShortcutsSection } from './shortcuts-section'
 import { useSshServersSection } from './ssh-servers/ssh-servers-section'
 import { useSyncSection } from './sync-section-def'
@@ -383,7 +377,7 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
           : []),
         ...under(display, [
           ...take(general, ['thought-expand']),
-          ...take(conversation, ['thinking-translation-model']),
+          ...take(conversation, ['thinking-translation-model', 'auto-translate-thoughts']),
           ...take(general, [
             'auto-expand-tools',
             'auto-expand-depth',
@@ -401,6 +395,7 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
           'auto-hide-floating-board',
           'new-session-board',
           'guided-questions',
+          'archive-inactive',
         ]),
       ],
     }
@@ -464,7 +459,7 @@ export function useSettingsSections(client: ClientParts): SectionDef[][] {
     const started = agents.rows.find((r) => r.id === 'started-working')?.group
     const agentListRows = agents.rows.filter((r) => r.group?.id === 'agents')
     const startedRows = agents.rows.filter((r) => r.id.startsWith('started-'))
-    const idleRows = agents.rows.filter((r) => r.group?.id === 'idle')
+    const idleRows = agents.rows.filter((r) => r.group?.id === 'idle-sessions')
     const userCommandsRows = agents.rows.filter((r) => r.id === 'user-commands')
     const agentsPage = joined(
       {

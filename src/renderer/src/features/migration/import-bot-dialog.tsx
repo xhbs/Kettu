@@ -26,6 +26,7 @@ import { Notice } from '@renderer/features/settings/rows'
 import { SettingsDialogContent } from '@renderer/features/settings/settings-dialog'
 import { SETTINGS_CORE_STYLES } from '@renderer/features/settings/settings-styles'
 import { storageBytes } from '@renderer/lib/format'
+import { glideRef } from '@renderer/lib/row-glide'
 import { errorMessage, hostAt } from '@renderer/lib/host'
 import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
 import { usePersistentStyles } from '@renderer/lib/persistent-styles'
@@ -56,6 +57,13 @@ import {
 } from './import-bot-model'
 
 const NO_DETECTED_SOURCES: DetectedSource[] = []
+
+const attachRailGlide = glideRef({
+  // The gap between two Bots keeps the fill; the headings and package cards hide it.
+  resolve: (target) =>
+    target.closest('.k-bi-bot-row') ?? (target.closest('.k-bi-source-list') ? undefined : null),
+  ownsFill: (row) => row.matches('[data-active]'),
+})
 
 function newScanId(prefix = 'botimp'): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
@@ -252,6 +260,7 @@ export function ImportBotDialog({
       origin: 'kettu-zip',
       bot,
       plan: zipPackage.preview.plan,
+      offlineHandle: zipPackage.preview.offlineHandle,
       packageLabel: pathBasename(zipPackage.targetPath),
       archiveSizeBytes: bot.archiveSizeBytes,
     }
@@ -266,6 +275,7 @@ export function ImportBotDialog({
       origin: 'folder',
       bot,
       plan: folderPackage.preview.plan,
+      offlineHandle: folderPackage.preview.offlineHandle,
       packageLabel: pathBasename(folderPackage.targetPath),
     }
   }, [folderPackage])
@@ -355,6 +365,7 @@ export function ImportBotDialog({
       const avatar = resolvePreviewBotAvatar(activeCandidate.bot)
       const result = await hostAt(hostId, 'migration.apply', {
         plan: activeCandidate.plan,
+        ...(activeCandidate.offlineHandle ? { offlineHandle: activeCandidate.offlineHandle } : {}),
         options: {
           importProjects: false,
           importSessions: false,
@@ -432,7 +443,11 @@ export function ImportBotDialog({
 
         <div className="k-bi-body">
           {/* Left source rail */}
-          <aside className="k-bi-rail" aria-label={t('bots:importDialog.sourcesAria')}>
+          <aside
+            ref={attachRailGlide}
+            className="k-bi-rail"
+            aria-label={t('bots:importDialog.sourcesAria')}
+          >
             {showDetectedGroup && (
               <div className="k-bi-rail__group">
                 <div className="k-bi-rail__label">
@@ -453,6 +468,7 @@ export function ImportBotDialog({
                   <div className="k-bi-rail__status">
                     <div className="k-bi-rail__status-col">
                       <span>{t('bots:importDialog.scanUnavailable')}</span>
+                      <span>{activeScanError}</span>
                       <button
                         type="button"
                         className="k-bi-rail__retry"

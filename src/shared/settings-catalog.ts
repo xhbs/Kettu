@@ -2,9 +2,11 @@
 // reads and changes, and what agents may do with it. The page draws its rows' words from here, and
 // Kettu's settings tools read the same entries, so a row added to the page is one agents see.
 
+import { defaultAgentChoice, defaultAgentPatch } from './agent-availability'
 import { isFullAccessMode, isUnrestrictedSandboxMode, takesOptionalPermissionModes } from './agents'
 import { AUTOFIX_FAILURES_MAX, AUTOFIX_FAILURES_MIN } from './autofix'
 import { takesAutoCompact } from './auto-compact'
+import { IDLE_ARCHIVE_DAYS } from './idle-archive'
 import { IDLE_RELEASE_MODES } from './idle-release'
 import { LOCALE_NAMES, LOCALES } from './locale'
 import type { MemoryLayer } from './memory'
@@ -44,6 +46,8 @@ import {
   TERMINAL_FONT_SIZE_MIN,
   TEXT_SIZE_MAX,
   TEXT_SIZE_MIN,
+  UI_SIZE_MAX,
+  UI_SIZE_MIN,
   THIS_COMPUTER_NAMES,
   THOUGHT_EXPAND_MODES,
   TOKEN_UNITS,
@@ -55,6 +59,7 @@ import {
   type ToolbarHideableItem,
   type SettingsFile,
   type SettingsPatch,
+  type DefaultAgentUnset,
 } from './settings'
 import {
   CUSTOMIZABLE_SHORTCUT_MAP,
@@ -589,13 +594,19 @@ const ENTRIES = {
     access: 'change',
     kind: 'choice',
     options: (ctx) => [
+      { value: 'last', label: { key: 'general.defaultAgent.lastUsed' } },
       { value: null, label: { key: 'general.defaultAgent.askEachTime' } },
       ...ctx.agents
         .filter((agent) => agent.id !== 'fake-agent')
         .map((agent) => ({ value: agent.id, label: { text: agent.name } })),
     ],
-    get: (file) => file.general.defaultAgent,
-    patch: (value) => ({ general: { defaultAgent: value as AgentId | null } }),
+    get: (file) => {
+      const choice = defaultAgentChoice(file.general)
+      return choice === 'ask' ? null : choice
+    },
+    patch: (value, file) => ({
+      general: defaultAgentPatch((value ?? 'ask') as AgentId | DefaultAgentUnset, file.general),
+    }),
   },
   'general.new-session-list': {
     section: 'conversation',
@@ -772,6 +783,17 @@ const ENTRIES = {
     keywords: 'general.thinkingTranslationModel.keywords',
     part: 'host',
     kind: 'info',
+  },
+  'conversation.auto-translate-thoughts': {
+    section: 'conversation',
+    row: 'auto-translate-thoughts',
+    group: 'conversation.groups.display',
+    name: 'conversation.autoTranslateThoughts.name',
+    description: 'conversation.autoTranslateThoughts.description',
+    keywords: 'conversation.autoTranslateThoughts.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...flag('thread', 'autoTranslateThoughts', (file) => file.thread.autoTranslateThoughts),
   },
   'general.background': {
     section: 'general',
@@ -1069,6 +1091,26 @@ const ENTRIES = {
       (file) => file.general.autoArchiveFinishedSessions,
     ),
   },
+  'conversation.archive-inactive': {
+    section: 'conversation',
+    row: 'archive-inactive',
+    group: 'conversation.groups.archive',
+    name: 'conversation.archiveInactive.name',
+    description: 'conversation.archiveInactive.description',
+    keywords: 'conversation.archiveInactive.keywords',
+    part: 'host',
+    kind: 'choice',
+    // Only the user turns it on, once the page told them how many sessions go.
+    access: 'read',
+    options: [
+      { value: null, label: { key: 'conversation.archiveInactive.off' } },
+      ...IDLE_ARCHIVE_DAYS.map((days) => ({
+        value: days,
+        label: { key: 'conversation.archiveInactive.days', params: { days: String(days) } },
+      })),
+    ],
+    get: (file) => file.general.archiveInactiveDays,
+  },
 
   // ---- Appearance
   'appearance.theme': {
@@ -1213,8 +1255,8 @@ const ENTRIES = {
     description: 'appearance.zoom.description',
     params: (platform) =>
       platform === 'darwin'
-        ? { zoomIn: '⌘=', zoomOut: '⌘-' }
-        : { zoomIn: 'Ctrl+=', zoomOut: 'Ctrl+-' },
+        ? { zoomIn: '⌘=', zoomOut: '⌘-', mod: '⌘' }
+        : { zoomIn: 'Ctrl+=', zoomOut: 'Ctrl+-', mod: 'Ctrl' },
     keywords: 'appearance.zoom.keywords',
     part: 'desktop',
     access: 'change',
@@ -1223,6 +1265,21 @@ const ENTRIES = {
     max: ZOOM_PERCENT_MAX,
     get: (file) => Math.round(file.appearance.zoom * 100),
     patch: (value) => ({ appearance: { zoom: Number(value) / 100 } }),
+  },
+  'appearance.ui-size': {
+    section: 'appearance',
+    row: 'ui-size',
+    group: 'appearance.groups.text',
+    name: 'appearance.uiSize.name',
+    description: 'appearance.uiSize.description',
+    keywords: 'appearance.uiSize.keywords',
+    part: 'desktop',
+    access: 'change',
+    kind: 'number',
+    min: UI_SIZE_MIN,
+    max: UI_SIZE_MAX,
+    get: (file) => file.appearance.uiSize,
+    patch: (value) => ({ appearance: { uiSize: Number(value) } }),
   },
   'appearance.text-size': {
     section: 'appearance',
@@ -1253,6 +1310,17 @@ const ENTRIES = {
     max: CODE_SIZE_MAX,
     get: (file) => file.appearance.codeSize,
     patch: (value) => ({ appearance: { codeSize: Number(value) } }),
+  },
+  'appearance.code-ligatures': {
+    section: 'appearance',
+    row: 'code-ligatures',
+    group: 'appearance.groups.text',
+    name: 'appearance.codeLigatures.name',
+    description: 'appearance.codeLigatures.description',
+    keywords: 'appearance.codeLigatures.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...flag('appearance', 'codeLigatures', (file) => file.appearance.codeLigatures),
   },
   'appearance.font-ui': userFont('ui'),
   'appearance.font-ui-cjk': userCjkFont('ui'),
@@ -1433,6 +1501,17 @@ const ENTRIES = {
       (file) => file.appearance.reduceMotion,
       choices(['system', 'always'], (mode) => `appearance.reduceMotion.${mode}`),
     ),
+  },
+  'appearance.background-motion': {
+    section: 'appearance',
+    row: 'background-motion',
+    group: 'appearance.groups.theme',
+    name: 'appearance.backgroundMotion.name',
+    description: 'appearance.backgroundMotion.description',
+    keywords: 'appearance.backgroundMotion.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...flag('appearance', 'backgroundMotion', (file) => file.appearance.backgroundMotion),
   },
 
   // ---- Notifications
@@ -2431,8 +2510,8 @@ const ENTRIES = {
     on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
   },
   'computer-use.allowed-apps': {
-    section: 'computer-use',
-    row: 'no-allowed-apps',
+    section: 'permissions',
+    row: 'always-allow-apps',
     group: 'computer.groups.allowedApps',
     name: 'computer.groups.allowedApps',
     description: 'computer.allowedApps.description',
@@ -2725,6 +2804,21 @@ const ENTRIES = {
       choices(IDLE_RELEASE_MODES, (mode) => `agents.idle.release.${mode}`),
     ),
   },
+  'agents.idle-compact': {
+    section: 'agents',
+    row: 'idle-compact',
+    group: 'agents.idle.group',
+    name: 'agents.idle.compact.name',
+    description: 'agents.idle.compact.description',
+    keywords: 'agents.idle.compact.keywords',
+    part: 'host',
+    access: 'ask',
+    warning: 'agentSettings.warning.idleCompact',
+    kind: 'switch',
+    options: ON_OFF,
+    get: (file) => file.idleSessions.compact === true,
+    patch: (value) => ({ idleSessions: { compact: value === true } }),
+  },
   'agents.idle-fallback': {
     section: 'agents',
     row: 'idle-release',
@@ -2830,6 +2924,8 @@ const ENTRIES = {
     keywords: 'agents.workflow.keywords',
     part: 'host',
     kind: 'info',
+    item: 'agent',
+    on: isAgent,
   },
   'agents.bots-manage': {
     section: 'workflows',
@@ -2879,6 +2975,17 @@ const ENTRIES = {
     keywords: 'harnesses.keywords',
     part: 'host',
     kind: 'list',
+  },
+  'harnesses.check-updates': {
+    section: 'harnesses',
+    row: 'check-updates',
+    group: 'harnesses.checkUpdates.group',
+    name: 'harnesses.checkUpdates.name',
+    description: 'harnesses.checkUpdates.description',
+    keywords: 'harnesses.checkUpdates.keywords',
+    part: 'host',
+    access: 'change',
+    ...flag('updates', 'checkAgents', (file) => file.updates.checkAgents !== false),
   },
   'harnesses.environment': {
     section: 'harnesses',
@@ -3303,7 +3410,7 @@ const ENTRIES = {
   },
   'artifacts.page-permissions': {
     section: 'permissions',
-    row: 'page-permissions',
+    row: 'always-allow-artifacts',
     group: 'artifacts.group',
     name: 'sections.artifacts',
     description: 'pages.artifacts',
@@ -3544,6 +3651,17 @@ const ENTRIES = {
     max: 65535,
     get: (file) => file.remote.direct.port,
     patch: (value) => ({ remote: { direct: { port: Number(value) } } }),
+  },
+  'remote.direct-listen': {
+    section: 'remote',
+    row: 'direct-listen',
+    group: 'remote.direct.group',
+    name: 'remote.direct.listen.name',
+    description: 'remote.direct.listen.description',
+    keywords: 'remote.direct.listen.keywords',
+    part: 'host',
+    kind: 'list',
+    get: (file) => file.remote.direct.listen?.length ?? 'all',
   },
   'remote.direct-found': {
     section: 'remote',
@@ -4046,6 +4164,31 @@ const ENTRIES = {
     on: (ctx) => ctx.desktop,
     get: (file) => file.shortcuts?.toggleWindow || null,
   },
+  'shortcuts.captureArea': {
+    section: 'shortcuts',
+    row: 'shortcut-captureArea',
+    group: 'shortcuts.groups.captureArea',
+    name: 'shortcuts.items.captureArea.name',
+    description: 'shortcuts.items.captureArea.description',
+    keywords: 'shortcuts.items.captureArea.keywords',
+    part: 'desktop',
+    kind: 'info',
+    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    get: (file) => file.shortcuts?.captureArea || null,
+  },
+  'shortcuts.captureAreaGlobal': {
+    section: 'shortcuts',
+    row: 'shortcut-captureAreaGlobal',
+    group: 'shortcuts.groups.captureArea',
+    name: 'shortcuts.items.captureAreaGlobal.name',
+    description: 'shortcuts.items.captureAreaGlobal.description',
+    keywords: 'shortcuts.items.captureArea.keywords',
+    part: 'desktop',
+    kind: 'switch',
+    access: 'read',
+    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
+    get: (file) => file.shortcuts?.captureAreaGlobal ?? false,
+  },
   'shortcuts.newSession': customShortcut('newSession'),
   'shortcuts.newSessionNoProject': customShortcut('newSessionNoProject'),
   'shortcuts.searchSessions': customShortcut('searchSessions'),
@@ -4272,7 +4415,7 @@ export function sameValue(a: SettingScalar, b: SettingScalar): boolean {
   return a === b || ((a === null || a === '') && (b === null || b === ''))
 }
 
-/** Merges patches in order, the later winning key by key, lists and proxy configs replaced whole. */
+/** Merges patches in order, the later winning key by key, lists, fonts and proxy configs replaced whole. */
 export function mergePatches(patches: readonly SettingsPatch[]): SettingsPatch {
   const merged: Record<string, unknown> = {}
   for (const patch of patches) {
@@ -4334,8 +4477,11 @@ function deepMerge(
   for (const [key, value] of Object.entries(b)) {
     const held = out[key]
     // Discriminated union proxy configs must replace whole so switching modes leaves no stale fields.
+    // The fonts too, or a font set back to the theme's would stay.
     const replaceWhole =
-      (parentKey === 'browser' && key === 'proxy') || parentKey === 'agentProxies'
+      (parentKey === 'browser' && key === 'proxy') ||
+      (parentKey === 'appearance' && key === 'fonts') ||
+      parentKey === 'agentProxies'
     out[key] =
       !replaceWhole && isRecord(held) && isRecord(value) ? deepMerge(held, value, key) : value
   }

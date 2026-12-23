@@ -16,7 +16,7 @@ import { useWebHostStore } from '@renderer/stores/web-host'
 import type { GroupDef, RowDef, SectionDef } from './model'
 import { DevicePage } from './remote-device'
 import { RemoteDesktopManageRow } from './remote-desktop-row'
-import { DirectPortField, FoundAddresses, OwnAddresses } from './remote-direct'
+import { DirectPortField, FoundAddresses, ListenPlaces, OwnAddresses } from './remote-direct'
 import {
   ActiveUserForwardsRow,
   InboxConfirmRow,
@@ -142,7 +142,7 @@ export function useRemoteSection(): SectionDef {
     ),
   })
   const topologyGroup = group('topology', t('remote.topology.group'), {
-    description: t('remote.topology.description'),
+    description: t('remote.topology.description', onHost),
     actions: <ExpandTopology />,
     note: <GroupNote>{t('remote.topology.hint')}</GroupNote>,
     card: () => <TopologyCard />,
@@ -381,6 +381,14 @@ export function useRemoteSection(): SectionDef {
             setting: 'remote.direct-port',
             group: direct,
             render: () => <DirectPortField label={t('remote.direct.port.name')} />,
+          },
+          {
+            id: 'direct-listen',
+            setting: 'remote.direct-listen',
+            params: onHost,
+            group: direct,
+            layout: 'block',
+            render: (text) => <ListenPlaces text={text} />,
           },
           {
             id: 'direct-found',

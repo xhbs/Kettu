@@ -15,7 +15,6 @@ import {
   type SwarmMemberInfo,
 } from '@shared/swarm'
 import type { SessionView } from '@shared/thread'
-import { backTo } from '@renderer/app/history'
 import { AgentDotWrap, AgentMark } from '@renderer/components/agents/agent-mark'
 import { AgentMarkHost } from '@renderer/components/agents/agent-mark-host'
 import { useAgentDot } from '@renderer/components/agents/use-agent-dot'
@@ -29,7 +28,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@renderer/components/ui/dropdown-menu'
-import { openBotChat, selectBotChatSession } from '@renderer/features/bots/open-bot-chat'
+import { backToSession, botOfChatSession } from '@renderer/features/bots/open-bot-chat'
 import { TrayStyles } from '@renderer/features/session/composer/affect-styles'
 import { ContextButton } from '@renderer/features/session/composer/usage'
 import { useSessionView } from '@renderer/features/session/use-thread'
@@ -37,7 +36,7 @@ import { AgentWorktreeLine } from '@renderer/features/session/worktree/worktree-
 import { Glyph } from '@renderer/features/shell/glyph'
 import { openBotSwarm } from '@renderer/stores/bot-panel'
 import { hostOfSession, useSessionsStore } from '@renderer/stores/sessions'
-import { openSession, toggleSidePane, useViewStore } from '@renderer/stores/view'
+import { toggleSidePane, useViewStore } from '@renderer/stores/view'
 import { SwarmMemberAvatar } from './swarm-avatar'
 import { resolveSwarmModelLabel, type ResolvedSwarmModelLabel } from './swarm-model'
 import { useSwarmContext } from './use-swarm'
@@ -49,20 +48,11 @@ function useGoCoordinator(sessionId: string, coordinatorSessionId: string) {
   const goCoordinator = useCallback(() => {
     if (!coordinator) return
     const keepSwarmOpen = useViewStore.getState().sidePane[sessionId] === 'swarm'
-    const botId =
-      coordinator.origin === 'bot_main' && !coordinator.archivedAt
-        ? (coordinator.bot?.botId ?? null)
-        : null
-    if (botId) {
-      backTo({ kind: 'bot', botId }, () => openBotChat(botId, coordinator.id))
-      selectBotChatSession(botId, coordinator.id)
-      if (keepSwarmOpen) openBotSwarm(coordinator.id, botId)
-      return
-    }
-    backTo({ kind: 'session', sessionId: coordinator.id }, () =>
-      openSession(coordinator.id, coordinator.projectPath),
-    )
-    if (keepSwarmOpen) toggleSidePane(coordinator.id, 'swarm', true)
+    backToSession(coordinator)
+    if (!keepSwarmOpen) return
+    const botId = botOfChatSession(coordinator)
+    if (botId) openBotSwarm(coordinator.id, botId)
+    else toggleSidePane(coordinator.id, 'swarm', true)
   }, [coordinator, sessionId])
   return { coordinator, goCoordinator }
 }
@@ -189,7 +179,7 @@ export function SwarmWorkerModelControl({
         <DropdownMenuContent side="top" align="end" sideOffset={8} className="w-72">
           <DropdownMenuGroup>
             <DropdownMenuLabel className="truncate">{fullLabel}</DropdownMenuLabel>
-            <p className="px-2 pb-1.5 text-[11.5px] leading-4 text-tertiary">
+            <p className="px-2 pb-1.5 text-[calc(11.5px*var(--ui-scale))] leading-4 text-tertiary">
               {t('swarm.workerBar.modelManagedHint', { name: swarmMember.name })}
             </p>
           </DropdownMenuGroup>

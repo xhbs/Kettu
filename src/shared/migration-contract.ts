@@ -33,8 +33,27 @@ export const SKIPPED_ITEM_CATEGORIES = [
 ] as const
 export type SkippedItemCategory = (typeof SKIPPED_ITEM_CATEGORIES)[number]
 
-export const DEFAULT_MIGRATOR_RELEASE_BASE_URL =
-  'https://github.com/KettuAI/migrate/releases/latest/download'
+/** The one `kettu-migrate.mjs` release a version of Kettu runs. */
+export interface PinnedMigrator {
+  tag: string
+  version: string
+  /** Null until the release is out; without both values Kettu runs no helper. */
+  sizeBytes: number | null
+  sha256: string | null
+}
+
+/**
+ * Kettu runs a helper only when its bytes match the size and SHA-256 here, never on the word of
+ * the manifest downloaded beside it. Moving to another release changes these values together.
+ */
+export const PINNED_MIGRATOR: PinnedMigrator = {
+  tag: 'v0.1.0',
+  version: '0.1.0',
+  sizeBytes: null,
+  sha256: null,
+}
+/** Where releases are, each in a folder named by its tag. */
+export const MIGRATOR_RELEASES_URL = 'https://github.com/KettuAI/migrate/releases/download'
 export const MIGRATOR_MANIFEST_FILENAME = 'manifest.json'
 export const MIGRATOR_BUNDLE_FILENAME = 'kettu-migrate.mjs'
 export const MIGRATOR_MAX_BUNDLE_BYTES = 2 * 1024 * 1024
@@ -179,6 +198,8 @@ export interface SkippedItem {
 export interface MigrationWarning {
   source: MigrationSourceId
   code: string
+  /** What the message is about; without one, the message says it itself. */
+  label?: string
   message: string
   path?: string
 }
@@ -245,9 +266,13 @@ export interface MigrationInspectOfflineParams {
 }
 
 export interface MigrationPreviewSummary {
+  /** Projects in the plan, each counted once however often the plan names it. */
   projectsTotal: number
   projectsNew: number
+  /** Those of the total Kettu already has. */
   projectsAlreadyAdded: number
+  /** Further entries for a project already counted; missing from a host older than this count. */
+  projectsRepeated?: number
   projectNames: string[]
   externalWorktreesCount: number
   sessionsTotal: number
@@ -278,6 +303,11 @@ export interface MigrationPlanPreview {
   sourceKind: MigrationSourceId | 'offline'
   sourceLabel: string
   summary: MigrationPreviewSummary
+  /**
+   * Names the offline package on the host for one `migration.apply`, which restores its `space/`
+   * files; present only when it has some. Short-lived and gone when the host restarts.
+   */
+  offlineHandle?: string
 }
 
 /** Per-Bot user choices supplied by the Unified Import Bot dialog (#6809). */
@@ -304,12 +334,19 @@ export interface MigrationApplyOptions {
 
 export interface MigrationApplyParams {
   plan: MigrationPlanV1
+  /** The preview's `offlineHandle`; the host reads no path the plan itself names. */
+  offlineHandle?: string
   options: MigrationApplyOptions
 }
 
 export interface MigrationApplyResult {
   projectsAdded: number
+  /** Projects Kettu already had. */
   projectsSkipped: number
+  /** Entries for a project the plan had already named; an older host counts them as skipped. */
+  projectsRepeated?: number
+  /** Projects that could not be added; missing from a host older than this count. */
+  projectsFailed?: number
   sessionsImported: number
   sessionsNativeImported: number
   sessionsReplicaImported: number
@@ -320,6 +357,7 @@ export interface MigrationApplyResult {
   botRoutinesCreatedPaused: number
   repoInitScriptsSaved: number
   skippedItems: SkippedItem[]
+  /** Everything that was not imported and why, what `errors` names included. */
   warnings: MigrationWarning[]
   cacheCleared: boolean
   errors: string[]
@@ -904,11 +942,13 @@ export function validateMigrationPlanV1(raw: unknown): PlanValidationResult {
     if (!code || !message) {
       return { ok: false, error: `warnings[${i}] is missing code or message` }
     }
+    const warnLabel = readNonEmptyString(entry.label, 512)
     const warnPath =
       entry.path === undefined ? undefined : (readString(entry.path, 4096) ?? undefined)
     warnings.push({
       source: entry.source,
       code,
+      ...(warnLabel ? { label: warnLabel } : {}),
       message,
       ...(warnPath !== undefined ? { path: warnPath } : {}),
     })

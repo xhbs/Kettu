@@ -45,7 +45,9 @@
   "sections": {
     "featured": "Featured",
     "development": "Developer tools",
+    "cloud": "Cloud and monitoring",
     "data": "Data",
+    "search": "Search and web",
     "productivity": "Productivity",
     "design": "Design",
     "other": "More servers",
@@ -98,6 +100,9 @@
   "search": {
     "noneTitle": "Nothing found",
     "none": "Nothing matches “{{query}}”.",
+    "searchedRegistry": "Nothing matches “{{query}}”. Searched the Marketplace and the MCP Registry.",
+    "searchedShort": "Nothing matches “{{query}}”. Searched the Marketplace only. The MCP Registry takes at least 3 characters.",
+    "searchedFailed": "Nothing matches “{{query}}”. Searched the Marketplace only. The MCP Registry did not answer.",
     "noneLoadedYetTitle": "None in loaded results yet",
     "noneLoadedYet": "No {{kind}} matched “{{query}}” in the results loaded so far. Load more to check the rest.",
     "noneLoadedYetAll": "No items matched “{{query}}” in the results loaded so far. Load more to check the rest.",
@@ -432,11 +437,15 @@
     "categoriesLabel": "Filter MCP servers by category",
     "categories": {
       "development": "Development",
+      "cloud": "Cloud and monitoring",
       "design": "Design",
       "data": "Docs and data",
+      "search": "Search and web",
       "productivity": "Productivity",
       "bots": "Bots and alerts"
-    }
+    },
+    "searchRegistry": "Not here? Search every server in the MCP Registry",
+    "searchRegistryAction": "Search"
   },
   "kindIntro": {
     "plugins": "Extensions that add channels, tools, and integrations across all your agents.",
@@ -452,6 +461,8 @@
     "communityMore": "Couldn’t read more of the Kettu Marketplace: {{error}}",
     "skillRepository": "Couldn’t read {{repository}}: {{error}}",
     "skillRepositoryStale": "Couldn’t read {{repository}} again, so these may be out of date: {{error}}",
+    "skillRepositories_one": "Couldn’t read {{count}} skill repository, so some skills may be missing or out of date: {{error}}",
+    "skillRepositories_other": "Couldn’t read {{count}} skill repositories, so some skills may be missing or out of date: {{error}}",
     "harnessPlugins": "Claude Code and Codex plugins are now managed by Claude Code and Codex. The ones you installed keep working there. Kettu plugins work on every agent.",
     "harnessPluginsDismiss": "Got it",
     "plugins": "Couldn’t read the plugins: {{error}}"
@@ -856,6 +867,7 @@
     "howItWorks": "An agent reads a skill when a task calls for it, so it costs little until then.",
     "side": {
       "path": "Folder",
+      "knownAs": "Agents know it as {{name}}",
       "folder": "Copied from",
       "license": "License"
     },
@@ -997,6 +1009,8 @@
       "check": "Check for update",
       "checking": "Checking…",
       "changed": "A new version of {{name}} is waiting for your approval. The approved one keeps running until then.",
+      "edited": "You edited {{name}}, and its source has a new version. Choose which to use on its page.",
+      "kept": "{{name}} has nothing newer than the version you kept yours over",
       "same": "{{name}} is up to date",
       "failed": "Couldn’t check {{name}} for an update: {{error}}",
       "noListing": "This workflow isn’t linked to a Marketplace listing.",
@@ -1174,7 +1188,23 @@
       "hideFile": "Hide file changes",
       "unreadable": "The new version can’t be read. Check for updates again to fetch it.",
       "waitingToast": "{{name}} {{version}} is ready to compare. It runs only after you approve it.",
-      "approvedToast": "Approved the new version of {{name}}"
+      "approvedToast": "Approved the new version of {{name}}",
+      "replacesEdits": "You edited this workflow. Approving replaces your changes.",
+      "mayReplaceEdits": "If you edited this workflow, approving replaces your changes.",
+      "copyKept": "Your version was kept as a copy first.",
+      "editedTitle": "You edited this workflow, and its source has a new version",
+      "mayEditedTitle": "You may have edited this workflow, and its source has a new version",
+      "editedText": "Your file was left as it is, and tasks keep using it. Compare the two, then use the new version or keep yours.",
+      "editedTextUnapproved": "Your file was left as it is. Compare the two, then use the new version or keep yours, which still needs your approval before tasks can use it.",
+      "yours": "Your version",
+      "useNew": "Use the new version",
+      "useNewNote": "A copy of yours is kept first, and you can undo.",
+      "keepMine": "Keep mine",
+      "keptToast": "Kept your version of {{name}}",
+      "keptNote": "This new version won’t be offered again. A newer one will.",
+      "keepFailed": "Couldn’t keep your version: {{error}}",
+      "undoneToast": "Your version of {{name}} is back",
+      "undoFailed": "Couldn’t undo: {{error}}"
     }
   },
   "community": {
@@ -2159,12 +2189,42 @@
     "updateNow": "Update",
     "reload": "Reload",
     "reloaded": "Reloaded {{name}}.",
+    "source": {
+      "changed": "Local source changed",
+      "blocked": "Can’t sync source",
+      "missing": "Local source not found",
+      "unreadable": "Local source can’t be read",
+      "changedNote": "The files in this folder changed. Agents use the earlier version until you sync.",
+      "blockedNote": "The files in this folder changed, but can’t be synced as they are. Agents keep using the earlier version. Reason: {{reason}}",
+      "missingNote": "This folder can’t be found. The skill still works, from the copy Kettu keeps.",
+      "unreadableNote": "This folder can’t be read. The skill still works, from the copy Kettu keeps. Reason: {{reason}}",
+      "sync": "Sync",
+      "syncAll": "Sync all",
+      "hintLead_one": "{{count}} skill changed in its local folder.",
+      "hintLead_other": "{{count}} skills changed in their local folders.",
+      "hintBody": "Sync to use the new files. Who can use a skill stays the same.",
+      "synced": "Synced {{name}} with its local folder.",
+      "syncedAll_one": "Synced {{count}} skill with its local folder.",
+      "syncedAll_other": "Synced {{count}} skills with their local folders.",
+      "same": "{{name}} already matches its local folder.",
+      "sameAll": "These skills already match their local folders.",
+      "syncFailed": "Couldn’t sync {{name}}, so its earlier version stays: {{error}}",
+      "syncAllFailed": "Couldn’t sync with the local folders: {{error}}",
+      "askTitle": "Allow more tools?",
+      "askBody": "The new version lets agents use these tools without asking you. The earlier version stays until you sync."
+    },
     "checkUpdates": "Check for updates",
     "rescan": "Rescan",
     "importToKettu": "Import to Kettu",
     "localPreview": {
       "title": "Add skill from folder",
       "checking": "Checking folder and SKILL.md…",
+      "installsAs": "Installs as {{name}}",
+      "nameLabel": "Name to install it under",
+      "nameEmpty": "No name could be made from its folder or its SKILL.md. Give it one of lowercase letters, digits and hyphens.",
+      "nameLength": "A name can have at most 64 characters.",
+      "nameCharacters": "Use only lowercase letters, digits and hyphens, with no hyphen at the start or end.",
+      "nameReserved": "Windows reserves this name. Choose another.",
       "files": "Files to copy ({{count}})",
       "batchTitle": "Add {{count}} skills from folders",
       "batchSubtitle": "Review the selected local skills before copying them into Kettu.",
@@ -3544,6 +3604,7 @@
         "languages": "Languages",
         "license": "License",
         "homepage": "Homepage",
+        "feedback": "Feedback",
         "steps": "Steps",
         "runsOn": "Runs on",
         "files": "{{size}} · {{count}} files",
@@ -3571,7 +3632,8 @@
         "showOriginal": "See original",
         "showTranslation": "See translation",
         "language": "Language of the description",
-        "translateFailed": "Couldn’t translate: {{reason}}"
+        "translateFailed": "Couldn’t translate: {{reason}}",
+        "chooseModel": "Choose a model in Settings"
       }
     }
   },
@@ -3592,6 +3654,7 @@
     "kettuKeepsSignIn": "Kettu keeps the sign-in; agents never see the token.",
     "keysGoToKeychain": "Keys go to the Keychain, never to agents.",
     "optionalTag": "optional",
+    "moreOptions": "More options",
     "placeholderSecret": "Paste your {{label}}",
     "placeholderValue": "Enter your {{label}}",
     "requiredError": "Enter {{label}} to install. {{service}} needs it to reach your account.",
@@ -3755,21 +3818,6 @@
     }
   },
   "builtinPage": {
-    "title": "Kettu tools",
-    "updatesWithKettu": "Updates with Kettu",
-    "summary": "Lets your agents work with Kettu itself: start and read sessions, make artifacts, and use the browser, terminals and phones.",
-    "onForAllAgents": "On for all agents",
-    "onForSomeAgents": "On for {{on}} of {{total}} agents",
-    "offForAllAgents": "Off for all agents",
-    "facts": {
-      "turnedOn": "Turned on",
-      "groupsOfTotal": "{{on}} of {{total}} groups",
-      "upFront": "Up front",
-      "aboutTokens": "About {{tokens}} tokens",
-      "insideKettu": "Inside Kettu",
-      "insideKettuOn": "Inside Kettu on {{host}}",
-      "kettuVersion": "Kettu {{version}}"
-    },
     "whatAgentsCanDo": "What agents can do",
     "presetLabel": "Preset",
     "presets": {
@@ -3795,7 +3843,33 @@
     "letOtherAppsDesc": "Claude Desktop, Cursor and other MCP clients could then drive your sessions and artifacts.",
     "connectionDetails": "Connection details",
     "connectionDetailsTitle": "Other apps on this computer",
-    "turnAllOn": "Turn all groups on",
+    "commandLine": {
+      "title": "Command line",
+      "desc": "Scripts and other tools on this computer could start sessions in your projects with a command.",
+      "missing": "This build of Kettu has no command line.",
+      "prompt": "Describe the task here",
+      "more": "More commands",
+      "copyFor": {
+        "powershell": "Copy for PowerShell",
+        "cmd": "Copy for Command Prompt"
+      },
+      "dialogDesc": "Paste a command into a terminal, or call it from your own tools, while Kettu is running.",
+      "examples": {
+        "run": {
+          "title": "Start a session",
+          "desc": "Change the project, agent and prompt to your own. It prints the new session’s ID."
+        },
+        "list": {
+          "title": "List agents",
+          "desc": "The agents you can name, with their models and permission modes."
+        },
+        "help": {
+          "title": "See every command",
+          "desc": "Send a follow-up, wait for a reply, read the history and more."
+        }
+      },
+      "boundary": "Commands only reach sessions started from the command line, never your other sessions, and cannot use Full access. Turning this off stops them at once. Kettu does not change your PATH or shell settings."
+    },
     "openGuide": "View guide",
     "groupNames": {
       "sessions": "Sessions",
@@ -4156,7 +4230,6 @@
       "fetch": "Fetch and check",
       "foundIn_one": "Found 1 package in {{source}}",
       "foundIn_other": "Found {{count}} packages in {{source}}",
-      "pickOne": "Pick one",
       "manifests": "Kettu reads the kind from its manifest: SKILL.md, plugin.json, theme.json, workflow.yaml or server.json.",
       "formatGuide": "Format guide",
       "noUpload": "Nothing is uploaded until you publish.",
@@ -4165,8 +4238,14 @@
         "zip": "Couldn't read that archive",
         "nothing": "Nothing publishable was found",
         "nothingText": "Check that the repository or folder contains a valid manifest.",
-        "again": "Try again"
-      }
+        "again": "Try again",
+        "item": "{{name}} can't be published"
+      },
+      "pickSome": "Pick what to publish; each opens its own page",
+      "pinned": "Fetched once, pinned to {{commit}}",
+      "review_one": "Continue with {{count}} item",
+      "review_other": "Continue with {{count}} items",
+      "pickOne": "Pick one"
     },
     "review": {
       "back": "Your listings",
@@ -4258,7 +4337,8 @@
       "body": "Version {{version}} is in the Marketplace under {{section}}. Anyone signed in to Kettu can install it.",
       "privateBody": "Version {{version}} is ready on computers signed in to your account.",
       "heldTitle": "{{name}} is in review",
-      "heldBody": "Version {{version}} was flagged by the safety scan and waits for review, usually within a day."
+      "heldBody": "Version {{version}} was flagged by the safety scan and waits for review, usually within a day.",
+      "next": "Next item"
     }
   },
   "appearance": {
@@ -4714,7 +4794,8 @@
       "auto": "Read when a task needs it"
     },
     "toast": {
-      "sent": "{{name}} is on its way. Its card in the session shows how it went."
+      "sent": "{{name}} is on its way. Its card in the session shows how it went.",
+      "textKept": "{{name}} is published, but your changes to its text aren’t on it yet: {{reason}}"
     },
     "bar": {
       "first": "First publish",
@@ -4724,7 +4805,9 @@
       "reason": "Reason: {{reason}}",
       "from": "Read from {{source}}",
       "previewTitle": "Preview: this is what others see",
-      "previewSub": "Without the dashed frames and source tags, with the row Discover shows on top"
+      "previewSub": "Without the dashed frames and source tags, with the row Discover shows on top",
+      "waiting_one": "{{count}} more item after this one",
+      "waiting_other": "{{count}} more items after this one"
     },
     "resubmit": "Submit again",
     "install": "Install",
@@ -4760,7 +4843,12 @@
       "confirmed": "Confirmed by you",
       "computed": "Computed from the files, not editable",
       "computedFrom": "Computed from {{file}}, not editable",
-      "auto": "Generated"
+      "auto": "Generated",
+      "repositoryFile": "Repository · {{file}}",
+      "repositoryInfo": "GitHub · repository info",
+      "release": "GitHub · release {{tag}}",
+      "pinned": "Edited in Kettu, no longer follows the repository",
+      "unpin": "Follow the repository again"
     },
     "readme": {
       "notAdopted": "Written from the files; not adopted yet",
@@ -4797,7 +4885,15 @@
       "textKept": "Kept as you edited it on the Marketplace; the package's text does not replace it",
       "reviewRow": "Review",
       "reviewPrivate": "Only you can see it, so it needs no review",
-      "reviewPublic": "Goes live once the automatic checks pass"
+      "reviewPublic": "Goes live once the automatic checks pass",
+      "sourceRow": "Source",
+      "sourceRelease": "GitHub release {{tag}} · {{commit}}",
+      "sourceCommit": "GitHub commit {{commit}}",
+      "permissionsRow": "Permissions",
+      "permissionsSame": "No change",
+      "permissionsAdded": "added {{list}}",
+      "permissionsRemoved": "removed {{list}}",
+      "textFollows": "Follows the repository, except what you edited in Kettu"
     },
     "panel": {
       "title": "Publish {{name}}",
@@ -4863,15 +4959,17 @@
       },
       "tabs": {
         "themes": "Themes",
-        "avatars": "Avatar packs"
+        "avatars": "Avatar packs",
+        "builtin": "Built into Kettu"
       },
       "intro": {
         "plugins": "What adds to Kettu itself: Bot channels, notifications, menu bar tools.",
-        "mcp": "Outside tools your agents can call. Kettu's own come first and can't be uninstalled.",
+        "mcp": "Outside tools your agents can call.",
         "skills": "Ways of working your agents read when they need them; you can give one to some agents only.",
         "workflows": "The flows you can pick when you start a request.",
         "themes": "The colors, fonts and background of the whole app.",
-        "avatars": "Avatars for your Bots. You change a Bot's avatar in its settings; here you only install and uninstall."
+        "avatars": "Avatars for your Bots. You change a Bot's avatar in its settings; here you only install and uninstall.",
+        "builtin": "What your agents can do with Kettu itself. It comes with the app and can't be uninstalled."
       },
       "needsYou": {
         "title": "Needs you",
@@ -4887,12 +4985,6 @@
         "status": "Status"
       },
       "allAgents": "All agents",
-      "kettuTools": {
-        "name": "Kettu tools",
-        "author": "Built into Kettu · can't be uninstalled",
-        "toolsOn_one": "{{count}} tool on",
-        "toolsOn_other": "{{count}} tools on"
-      },
       "updateTo": "{{version}} is out",
       "updateAvailable": "Update ready",
       "ok": "Working",
@@ -4926,6 +5018,43 @@
         "goToBot": "Change in Bot settings",
         "changeInBot": "A Bot's avatar is changed in its settings, from its avatar picker."
       }
+    }
+  },
+  "githubSource": {
+    "title": "Source",
+    "install": "Install the GitHub App",
+    "connect": "Connect GitHub",
+    "onlyYou": "Publish for only you",
+    "openListing": "Open that listing",
+    "claim": "Claim it",
+    "claimed": "{{name}} is yours now, with its installs",
+    "reauthorize": "Authorize again",
+    "revokedTitle": "GitHub authorization revoked.",
+    "revokedText": "Published versions stay up, but no new versions come from the repository.",
+    "upToDate": "{{name}} is already at the branch’s newest commit",
+    "update": "Update from GitHub",
+    "waiting": "Waiting for you",
+    "fromRelease": "New release",
+    "fromBranch": "Update from GitHub",
+    "dismiss": "Not this one",
+    "privateDraft": "a private repository can’t be checked on this computer yet",
+    "privateRepository": "A private repository",
+    "follows": {
+      "release": "Follows releases: each one waits here for you to publish",
+      "branch": "Follows a branch: update when you want a new version"
+    },
+    "follow": {
+      "label": "New versions",
+      "release": "Follow releases",
+      "branch": "Follow the branch",
+      "releaseLine": "Each new release gets a version ready for you to publish. This one is {{tag}}.",
+      "branchLine": "New commits do nothing by themselves; Update from GitHub gets a version ready."
+    },
+    "access": {
+      "ok": "You can publish this repository to everyone.",
+      "install": "Kettu’s GitHub App can’t read this repository yet. Install it there, then fetch again.",
+      "connect": "Connect GitHub to your Kettu account to publish it to others. Without it, you can publish it for only you.",
+      "only-you": "You don’t administer or maintain this repository, so you can publish it for only you."
     }
   }
 }

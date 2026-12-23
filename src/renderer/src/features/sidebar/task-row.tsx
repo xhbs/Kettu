@@ -53,6 +53,7 @@ import { StepTitleDisplay } from '@renderer/features/tasks/step-title'
 import { useStepTitleParts } from '@renderer/features/tasks/use-step-title'
 import { TaskCard } from '@renderer/features/tasks/task-card'
 import { badgeInUse } from './row-badges'
+import { RowToolTooltip } from './row-tool-tooltip'
 import { hasSessionIndicator, joinBackground, rowStatus, type RowStatus } from './row-status'
 import { archiveTask } from '@renderer/features/tasks/actions'
 import {
@@ -78,6 +79,8 @@ import {
 } from '@renderer/features/split/sidebar-reorder'
 import { openSession, openTask, useViewStore } from '@renderer/stores/view'
 import { useDraftedSelector, useHasSessionDraft } from '@renderer/features/session/composer/drafts'
+import { CompletedPickMark } from './completed-pick'
+import { useCompletedPick, type CompletedPickKey } from './completed-pick-model'
 import { RemoteHostPill } from './host-pill'
 import { resolveRemoteHostPill } from './host-pill-model'
 import { RenameHints } from './rename-hints'
@@ -134,6 +137,7 @@ export const TaskRow = memo(function TaskRow({
   flat = false,
   sortGroupKey,
   pastLimit = false,
+  pickKey,
 }: {
   task: TaskSummary
   origin?: SessionNode
@@ -152,8 +156,11 @@ export const TaskRow = memo(function TaskRow({
   sortGroupKey?: string
   /** True when rendered past a collapsed group's 5-row limit (excluded from drag shifts). */
   pastLimit?: boolean
+  /** The row's key in Completed's selection, where a click picks it while selecting. */
+  pickKey?: CompletedPickKey
 }) {
   const { t } = useTranslation(['tasks', 'sidebar'])
+  const { selecting, pickable, picked: completedPicked, pick } = useCompletedPick(pickKey)
   const hostId = hostOfPath(task.projectPath)
   const otherHost = useOtherHost(hostId)
   const away = isAway(otherHost?.connection ?? null)
@@ -180,7 +187,7 @@ export const TaskRow = memo(function TaskRow({
   const userExpanded = useViewStore((s) => s.expandedParents[task.id])
   const steps = useMemo(() => startedSteps(task), [task])
   const hasSteps = (steps.length > 0 || originId !== undefined) && !flat
-  const expanded = hasSteps && (userExpanded ?? inFront)
+  const expanded = hasSteps && !selecting && (userExpanded ?? inFront)
   const setExpanded = (value: boolean) =>
     useViewStore.setState((s) => ({ expandedParents: { ...s.expandedParents, [task.id]: value } }))
 
@@ -242,7 +249,7 @@ export const TaskRow = memo(function TaskRow({
       : null
   const tabStop = useIsSessionTabStop(task.id, !tabStopDisabled)
   // Archive is the second tool where the menu offers it, never on a computer that is away.
-  const archiveTool = task.status !== 'running' && task.archivedAt == null && !away
+  const archiveTool = task.status !== 'running' && task.archivedAt == null && !away && !selecting
 
   // 无项目文件夹缩进的顶层任务行（paddingLeft 仅 6px，如置顶分组与活动视图）左伸的折角箭头会被侧栏滚动盒裁切，
   // 与 SessionRow 保持一致，改为标题右侧的轻折叠标。
@@ -300,11 +307,13 @@ export const TaskRow = memo(function TaskRow({
           }
           onMouseDown={(event) => event.preventDefault()}
           onClick={(event) => {
+            // While selecting, a click anywhere on the row picks it.
+            if (selecting) return
             event.stopPropagation()
             setExpanded(!expanded)
           }}
           onDoubleClick={(event) => event.stopPropagation()}
-          className="kettu-row-fold-toggle inline-flex shrink-0 items-center gap-0.5 rounded px-1 text-[11.5px] font-normal text-(--faint) tabular-nums outline-none hover:bg-(--hover) hover:text-(--ink)"
+          className="kettu-row-fold-toggle inline-flex shrink-0 items-center gap-0.5 rounded px-1 text-[calc(11.5px*var(--ui-scale))] font-normal text-(--faint) tabular-nums outline-none hover:bg-(--hover) hover:text-(--ink)"
         >
           <span>{progress ? t('progress', progress) : stepCount}</span>
           <Glyph icon={expanded ? ArrowDown01Icon : ArrowRight01Icon} size={11} />
@@ -313,7 +322,7 @@ export const TaskRow = memo(function TaskRow({
         progress && (
           <span
             aria-label={t('row.stepOf', progress)}
-            className="shrink-0 text-[12px] font-normal text-(--faint) tabular-nums"
+            className="shrink-0 text-[calc(12px*var(--ui-scale))] font-normal text-(--faint) tabular-nums"
           >
             {t('progress', progress)}
           </span>
@@ -337,12 +346,35 @@ export const TaskRow = memo(function TaskRow({
     </RowBody>
   )
 
+  // The second line of an activity row.
+  const contextLine = context ? (
+    <span
+      className="kettu-activity-row__context truncate pl-6 text-[calc(11.5px*var(--ui-scale))] leading-4 text-(--faint)"
+      title={context}
+    >
+      {context}
+    </span>
+  ) : null
+
+  const renameLine = rename.renaming ? (
+    <>
+      {caret}
+      {mark}
+      <TaskTitleField
+        task={task}
+        caretAt={rename.caretAt}
+        onDone={rename.finish}
+        className="min-w-0 flex-1 bg-transparent outline-none selection:bg-edit-selection aria-invalid:text-danger"
+      />
+    </>
+  ) : null
+
   const button = (
     <button
       ref={reorderGroup ? drag.ref : undefined}
       type="button"
       className={cn(
-        'ui-as-side__item ui-as-chat-row__link',
+        'ui-as-side__item ui-as-chat-row__link data-multi-selected:bg-(--row-picked)!',
         context && 'kettu-activity-row__link',
         away && 'text-(--faint)!',
       )}
@@ -350,13 +382,19 @@ export const TaskRow = memo(function TaskRow({
       data-sidebar-row=""
       data-task-id={task.id}
       tabIndex={tabStop ? 0 : -1}
+      role={selecting ? 'treeitem' : undefined}
+      aria-selected={pickable ? completedPicked : undefined}
+      aria-disabled={selecting && !pickable ? true : undefined}
+      data-completed-picked={completedPicked ? '' : undefined}
+      data-multi-selected={completedPicked ? '' : undefined}
       aria-current={current ? 'page' : undefined}
-      aria-expanded={hasSteps ? expanded : undefined}
-      onClick={() => {
+      aria-expanded={hasSteps && !selecting ? expanded : undefined}
+      onClick={(event) => {
+        if (pick(event)) return
         openTask(task.id)
         onOpen?.(task)
       }}
-      onDoubleClick={rename.start}
+      onDoubleClick={selecting ? undefined : rename.start}
       onKeyDown={(event) => {
         if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
           event.preventDefault()
@@ -364,11 +402,12 @@ export const TaskRow = memo(function TaskRow({
           return
         }
         if (event.key === 'F2') {
+          if (selecting) return
           event.preventDefault()
           rename.start()
           return
         }
-        if (!hasSteps) return
+        if (!hasSteps || selecting) return
         if (event.key === 'ArrowRight' && !expanded) {
           event.preventDefault()
           setExpanded(true)
@@ -385,12 +424,7 @@ export const TaskRow = memo(function TaskRow({
             {caret}
             {rowBody}
           </span>
-          <span
-            className="kettu-activity-row__context truncate pl-6 text-[11.5px] leading-4 text-(--faint)"
-            title={context}
-          >
-            {context}
-          </span>
+          {contextLine}
         </span>
       ) : (
         <>
@@ -398,6 +432,7 @@ export const TaskRow = memo(function TaskRow({
           {rowBody}
         </>
       )}
+      {completedPicked && <CompletedPickMark />}
     </button>
   )
 
@@ -421,6 +456,7 @@ export const TaskRow = memo(function TaskRow({
 
   return (
     <motion.li
+      role={selecting ? 'presentation' : undefined}
       className={cn('flex flex-col', reorderGroup && 'kettu-sort-row')}
       data-sort-row-id={reorderGroup ? task.id : undefined}
       data-sort-past-limit={reorderGroup && pastLimit ? '' : undefined}
@@ -451,23 +487,28 @@ export const TaskRow = memo(function TaskRow({
         className="ui-as-chat-row"
         data-indent={indent || undefined}
         data-menu={menuOpen || moreOpen || undefined}
-        data-has-tools={!rename.renaming ? (archiveTool ? '2' : '1') : undefined}
+        data-selecting={selecting ? (pickable ? '' : 'off') : undefined}
+        data-has-tools={!rename.renaming && !selecting ? (archiveTool ? '2' : '1') : undefined}
         data-has-badges={hasBadges || inlineStepsToggle ? '' : undefined}
         data-badge-open={activeBadgeOpen ? '' : undefined}
       >
         {rename.renaming ? (
           <>
             <div
-              className="ui-as-chat-row__rename flex items-center gap-2"
-              style={{ paddingLeft: base - 1 }}
+              className={cn(
+                'ui-as-chat-row__rename flex',
+                context ? 'kettu-activity-row__rename' : 'items-center gap-2',
+              )}
+              style={{ paddingLeft: base }}
             >
-              {caret}
-              {mark}
-              <TaskTitleField
-                task={task}
-                onDone={rename.finish}
-                className="h-full min-w-0 flex-1 bg-transparent outline-none selection:bg-edit-selection aria-invalid:text-danger"
-              />
+              {context ? (
+                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span className="flex min-h-[1lh] min-w-0 items-center gap-2">{renameLine}</span>
+                  {contextLine}
+                </span>
+              ) : (
+                renameLine
+              )}
             </div>
             {ownHints && <RenameHints />}
           </>
@@ -500,7 +541,7 @@ export const TaskRow = memo(function TaskRow({
                     align="start"
                     sideOffset={10}
                     alignOffset={-4}
-                    className="pointer-events-none w-[272px] px-3.5 py-3"
+                    className="pointer-events-none w-[calc(272px*var(--ui-scale))] px-3.5 py-3"
                   >
                     <TaskCard task={task} view={view} />
                   </HoverCardContent>
@@ -521,19 +562,20 @@ export const TaskRow = memo(function TaskRow({
                   rename.menu.onOpenChangeComplete(open)
                 }}
               >
-                <DropdownMenuTrigger
-                  render={
-                    <button
-                      type="button"
-                      tabIndex={-1}
-                      aria-label={t('sidebar:row.moreFor', { title: task.title })}
-                      title={t('sidebar:row.more')}
-                      className="ui-as-chat-row__tool"
-                    />
-                  }
-                >
-                  <Glyph icon={MoreHorizontalIcon} size={15} />
-                </DropdownMenuTrigger>
+                <RowToolTooltip label={t('sidebar:row.more')}>
+                  <DropdownMenuTrigger
+                    render={
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        aria-label={t('sidebar:row.moreFor', { title: task.title })}
+                        className="ui-as-chat-row__tool"
+                      />
+                    }
+                  >
+                    <Glyph icon={MoreHorizontalIcon} size={15} />
+                  </DropdownMenuTrigger>
+                </RowToolTooltip>
                 {moreMounted && (
                   <DropdownMenuContent align="start" finalFocus={rename.menu.finalFocus}>
                     {menuItems}
@@ -541,19 +583,20 @@ export const TaskRow = memo(function TaskRow({
                 )}
               </DropdownMenu>
               {archiveTool && (
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  aria-label={t('sidebar:row.archive')}
-                  title={t('sidebar:row.archive')}
-                  onClick={() => {
-                    setCardOpen(false)
-                    archiveTask(task)
-                  }}
-                  className="ui-as-chat-row__tool ui-as-chat-row__archive"
-                >
-                  <Glyph icon={Archive01Icon} size={14} />
-                </button>
+                <RowToolTooltip label={t('sidebar:row.archive')}>
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    aria-label={t('sidebar:row.archive')}
+                    onClick={() => {
+                      setCardOpen(false)
+                      archiveTask(task)
+                    }}
+                    className="ui-as-chat-row__tool ui-as-chat-row__archive"
+                  >
+                    <Glyph icon={Archive01Icon} size={14} />
+                  </button>
+                </RowToolTooltip>
               )}
             </span>
           </>
@@ -905,7 +948,7 @@ const StepRowItem = memo(function StepRowItem({
                   </span>
                 )}
                 {hostName && (
-                  <span className="max-w-20 shrink-0 truncate text-[11px] font-normal text-(--faint)">
+                  <span className="max-w-20 shrink-0 truncate text-[calc(11px*var(--ui-scale))] font-normal text-(--faint)">
                     {hostName}
                   </span>
                 )}
@@ -1049,19 +1092,20 @@ function NestedSessionRow({
               if (!open) setMoreMounted(false)
             }}
           >
-            <DropdownMenuTrigger
-              render={
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  aria-label={t('row.moreFor', { title: label })}
-                  title={t('row.more')}
-                  className="ui-as-chat-row__tool"
-                />
-              }
-            >
-              <Glyph icon={MoreHorizontalIcon} size={15} />
-            </DropdownMenuTrigger>
+            <RowToolTooltip label={t('row.more')}>
+              <DropdownMenuTrigger
+                render={
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    aria-label={t('row.moreFor', { title: label })}
+                    className="ui-as-chat-row__tool"
+                  />
+                }
+              >
+                <Glyph icon={MoreHorizontalIcon} size={15} />
+              </DropdownMenuTrigger>
+            </RowToolTooltip>
             {moreMounted && (
               <DropdownMenuContent align="start" onKeyDown={onMenuKeyDown}>
                 {menuItems}
@@ -1149,7 +1193,7 @@ function StepHover({
           align="start"
           sideOffset={10}
           alignOffset={-4}
-          className="w-[340px] p-0"
+          className="w-[calc(340px*var(--ui-scale))] p-0"
         >
           <SessionCard
             summary={summary}

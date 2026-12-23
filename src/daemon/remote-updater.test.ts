@@ -1,12 +1,17 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { UpdateChannel, UpdateStatus } from '@shared/updates'
+import { isUpdateSkipped, type UpdateChannel, type UpdateStatus } from '@shared/updates'
 import type { SettingsSection } from '../main/settings-schema'
-import { DaemonUpdater, detectContainerEnvironment, type DaemonBusyWork } from './remote-updater'
+import {
+  DaemonUpdater,
+  DOCKER_IMAGE_ENV,
+  runsFromDockerImage,
+  type DaemonBusyWork,
+} from './remote-updater'
 import { collectDaemonBusyWork } from './daemon'
 import { keyPair, releasesFetch, signedFiles } from './testing/releases'
 import { daemonPackageFile, RELEASES_ENV } from './update'
@@ -278,6 +283,46 @@ describe('DaemonUpdater channel switching and staged artifact cleanup (#6411)', 
       outcome: null,
       progress: null,
     })
+  })
+
+  it('keeps the version it was told to skip, and marks only that one as skipped', async () => {
+    const bundleDir = await makeInstalledBundle('0.1.77')
+    const key = keyPair()
+    const { fetch } = releasesFetch({
+      [BASE]: { latest: '0.1.78', files: signedFiles('0.1.78', {}, key.privateKey) },
+    })
+    const saveSkipped = vi.fn()
+    const make = (skipped: string | null): DaemonUpdater => {
+      const updater = new DaemonUpdater({
+        version: '0.1.77',
+        bundleDir,
+        service: true,
+        platform: 'linux',
+        arch: 'x64',
+        env: { [RELEASES_ENV]: BASE },
+        keys: [key.raw],
+        releaseOptions: () => ({ cloudEnabled: true, source: 'auto', channel: 'stable' }),
+        fetch,
+        busyWork: async () => ({ sessions: [], terminals: [] }),
+        onChanged: () => {},
+        skipped,
+        saveSkipped,
+      })
+      activeUpdaters.push(updater)
+      return updater
+    }
+
+    const updater = make(null)
+    const found = await updater.check()
+    expect(found.state).toMatchObject({ kind: 'available', version: '0.1.78' })
+    expect(isUpdateSkipped(updater.skip('0.1.78'), '0.1.78')).toBe(true)
+    expect(saveSkipped).toHaveBeenLastCalledWith('0.1.78')
+    expect(updater.skip(null).skipped).toBeNull()
+    expect(saveSkipped).toHaveBeenLastCalledWith(null)
+
+    // After a restart it still skips that version, and no other.
+    expect(isUpdateSkipped(await make('0.1.78').check(), '0.1.78')).toBe(true)
+    expect(isUpdateSkipped(await make('0.1.79').check(), '0.1.78')).toBe(false)
   })
 
   it('drops stale in-flight beta check results when switching beta -> stable mid-check (#7384)', async () => {
@@ -994,66 +1039,39 @@ describe('DaemonUpdater Linux systemd cgroup background-process confirmation (#6
 })
 
 describe('DaemonUpdater container/foreground capability classification (#6971)', () => {
-  it('detects Linux container environments without flagging non-Linux, bare-metal, or WSL2 hosts', async () => {
-    expect(
-      await detectContainerEnvironment({ platform: 'darwin', env: { container: 'docker' } }),
-    ).toBe(false)
-    expect(
-      await detectContainerEnvironment({
-        platform: 'linux',
-        env: { container: 'podman' },
-        checkFile: async () => false,
-        readCgroup: async () => null,
-      }),
-    ).toBe(true)
-    expect(
-      await detectContainerEnvironment({
-        platform: 'linux',
-        env: { KUBERNETES_SERVICE_HOST: '10.96.0.1' },
-        checkFile: async () => false,
-        readCgroup: async () => null,
-      }),
-    ).toBe(true)
-    expect(
-      await detectContainerEnvironment({
-        platform: 'linux',
-        env: {},
-        checkFile: async (filePath) => filePath === '/.dockerenv',
-        readCgroup: async () => null,
-      }),
-    ).toBe(true)
-    expect(
-      await detectContainerEnvironment({
-        platform: 'linux',
-        env: {},
-        checkFile: async (filePath) => filePath === '/run/.containerenv',
-        readCgroup: async () => null,
-      }),
-    ).toBe(true)
-    expect(
-      await detectContainerEnvironment({
-        platform: 'linux',
-        env: {},
-        checkFile: async () => false,
-        readCgroup: async () => '0::/system.slice/docker-abc123.scope\n',
-      }),
-    ).toBe(true)
-    expect(
-      await detectContainerEnvironment({
-        platform: 'linux',
-        env: {},
-        checkFile: async () => false,
-        readCgroup: async () => '0::/init.scope\n',
-      }),
-    ).toBe(false)
-    expect(
-      await detectContainerEnvironment({
-        platform: 'linux',
-        env: {},
-        checkFile: async () => false,
-        readCgroup: async () => '0::/\n',
-      }),
-    ).toBe(false)
+  it('lets a native install in a plain container update itself (#8530)', async () => {
+    // What Docker, Podman and Kubernetes set in any container, whatever image it runs.
+    const env = {
+      container: 'docker',
+      KUBERNETES_SERVICE_HOST: '10.96.0.1',
+      [RELEASES_ENV]: BASE,
+    }
+    const { fetch } = releasesFetch({ [BASE]: { latest: '0.1.83', files: {} } })
+    const updater = new DaemonUpdater({
+      version: '0.1.80',
+      bundleDir: await makeInstalledBundle('0.1.80'),
+      service: true,
+      container: runsFromDockerImage(env),
+      env,
+      releaseOptions: () => ({ cloudEnabled: true, source: 'auto', channel: 'stable' }),
+      fetch,
+      busyWork: async () => ({ sessions: [], terminals: [] }),
+      onChanged: () => {},
+    })
+    activeUpdaters.push(updater)
+    expect(updater.supported).toBe(true)
+    expect(updater.unavailableReason).toBeNull()
+  })
+
+  it("recognizes Kettu's own Docker image by the variable its Dockerfile sets", async () => {
+    const dockerfile = await readFile(
+      path.resolve(import.meta.dirname, '../../tools/daemon/Dockerfile'),
+      'utf8',
+    )
+    // The last stage is the published image.
+    const image = dockerfile.slice(dockerfile.lastIndexOf('\nFROM '))
+    expect(image).toContain(`\nENV ${DOCKER_IMAGE_ENV}=1\n`)
+    expect(runsFromDockerImage({ [DOCKER_IMAGE_ENV]: '1' })).toBe(true)
   })
 
   it('classifies container, foreground, development, package_manager, and service daemons distinctly', async () => {

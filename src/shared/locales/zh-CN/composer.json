@@ -35,7 +35,7 @@
   },
   "controls": {
     "model": "模型",
-    "modelTriggerTitle": "{{model}} · 推理强度 {{effort}}",
+    "modelTriggerTitle": "{{model}} · 思考强度 {{effort}}",
     "modelOutOfCredit": "模型，余额不足",
     "options": "选项",
     "changesBetweenTurns": "仅在两轮对话之间可更改",
@@ -47,6 +47,16 @@
     "searchModels": "搜索模型",
     "cyclesModes": "切换模式",
     "effort": "思考强度",
+    "effortLevels": {
+      "off": "关",
+      "minimal": "最低",
+      "low": "低",
+      "medium": "中",
+      "high": "高",
+      "xhigh": "极高",
+      "max": "最高"
+    },
+    "fastMode": "快速模式",
     "followsAgent": "跟随 {{agent}}",
     "followsAgentOn": "跟随 {{agent}} · 开",
     "followsAgentOff": "跟随 {{agent}} · 关",
@@ -141,6 +151,9 @@
     "openAgentSettings": "前往智能体设置",
     "noModelSourcesTitle": "{{agent}} 未启用任何模型来源",
     "noModelSourcesDesc": "已停用官方来源且尚未开启任何可用模型服务商。前往智能体设置重新启用官方来源，或打开至少一个模型服务商。",
+    "noModelsTickedDesc": "已停用官方来源，且下面这些服务商的模型都没有勾选。选择要用的模型，或在智能体设置里重新启用官方来源。",
+    "chooseModels": "选择模型",
+    "chooseModelsOf": "选择 {{provider}} 的模型",
     "useAgent": "使用 {{agent}}",
     "reading": "正在读取 {{agent}} 的模型…",
     "readFailed": "没能读取 {{agent}} 的模型",
@@ -322,7 +335,8 @@
     },
     "lastRequest": {
       "title": "上次请求",
-      "running": "进行中"
+      "running": "进行中",
+      "cacheHit": "上次请求缓存命中 {{percent}}"
     },
     "everyRequest": "每次请求",
     "mcp": {
@@ -376,6 +390,8 @@
     "tooLarge": "这些附件合计超过 20 MB，移除一些后才能发送。",
     "announceAdded": "已添加 {{name}}",
     "announceRemoved": "已移除 {{name}}",
+    "announceSelected": "已选中 {{name}}，再按一次退格键移除。",
+    "announceRemovedUndo": "已移除 {{name}}，按 {{keys}} 撤销。",
     "add": "添加文件、照片或文件夹",
     "addTextOnly": "添加到输入",
     "addFiles": "添加文件或照片…",
@@ -467,6 +483,18 @@
     "sideChat": "侧聊",
     "btw": "侧聊：问一句，不打断这一轮，也不进对话",
     "sideNoAttachments": "侧聊不带附件"
+  },
+  "areaCapture": {
+    "attached": "截图已附加到输入框",
+    "attach": "附加",
+    "discard": "丢弃",
+    "kept": "截图先保留在这里，附加或丢弃后才会消失。",
+    "noComposer": "没有打开的输入框可以放截图",
+    "unavailable": "输入框现在不能添加附件",
+    "failed": "无法截图",
+    "permissionTitle": "截取区域需要屏幕录制权限",
+    "permissionBody": "在“隐私与安全性 › 录屏与系统录音”里打开 Kettu，然后重新打开 Kettu。",
+    "openSettings": "打开系统设置"
   },
   "history": {
     "label": "历史"
@@ -585,6 +613,7 @@
     "browseSessionsCount_other": "浏览全部 {{count}} 个会话",
     "browseSessionsMore_other": "还有 {{count}} 个匹配",
     "browseSessionsBack": "返回 @ 菜单",
+    "subSessionOf": "“{{title}}”的子会话",
     "sessionsScopeProject": "本项目",
     "sessionsScopeAll": "全部",
     "sessionsOtherGroup": "其他项目与电脑",
@@ -600,6 +629,7 @@
     "cannotReferenceType": "此会话无法引用",
     "computerOfflineReason": "{{name}} 不在线",
     "botNotGrantedReason": "{{bot}} 没有 {{project}} 项目的授权",
+    "botUngrantedRemoved_other": "已移除 {{count}} 个会话引用：{{bot}} 没有对应项目的权限",
     "noComposerInView": "当前页面没有输入框",
     "projectSessions": "项目会话",
     "projectSessionsHint": "已授权项目",
@@ -611,6 +641,11 @@
     "sessionIdle": "空闲",
     "sessionLimit_other": "一条消息最多引用 {{count}} 个会话",
     "removeBotHandoff": "取消转交给 {{name}}",
+    "artifacts": "产物",
+    "referenceArtifacts": "引用产物",
+    "browseArtifactsCount_other": "浏览全部 {{count}} 个产物",
+    "browseArtifactsMore_other": "还有 {{count}} 个匹配",
+    "keysAttach": "↵ 添加",
     "browserTabs": "浏览器标签页",
     "folder": "文件夹",
     "keysMove": "↑↓ 移动",
@@ -665,6 +700,7 @@
     "clickToJump": "点击跳转原段",
     "removeQuote": "移除引用",
     "removeSession": "移除会话引用",
+    "removeCommand": "移除 /{{name}}",
     "sessionLabel": "引用的会话",
     "sessionId": "会话 ID",
     "sessionProject": "项目",
@@ -697,6 +733,7 @@
     "pickerTitle": "添加产物",
     "searchPlaceholder": "搜索产物…",
     "loading": "正在加载产物…",
+    "failed": "无法加载产物",
     "emptyProject": "这个项目里还没有产物",
     "empty": "还没有产物",
     "allAttached": "所有产物都已添加",
@@ -802,6 +839,8 @@
     "balanceShort": "余额 {{amount}}",
     "keyQuotaShort": "密钥限额 {{amount}}",
     "balanceUnlimited": "密钥不限额",
+    "balanceReadAt": "{{ago}}读取",
+    "balanceStale": "{{ago}}读取，刷新失败",
     "authErrorShort": "key 异常",
     "authErrorCaption": "{{name}} 的 API key 未通过验证，请到「模型服务商」里更换 key。",
     "downCaptionLocal": "{{name}} 未在 {{host}} 运行。先启动它，或先选另一个模型。",
@@ -840,6 +879,12 @@
     "stashedMemoryOnly": "已保留当前草稿，上一条提示词已暂存到本次会话",
     "restore": "恢复",
     "attachmentsSkipped_other": "有 {{count}} 个附件无法恢复"
+  },
+  "sharedAccount": {
+    "title": "账号已换成 {{account}}",
+    "body": "Antigravity 应用或终端切换了账号，它们和这里共用一份登录。消息先留在输入框里。",
+    "continue": "继续",
+    "separate": "新建独立智能体"
   },
   "geminiTrust": {
     "title": "Gemini CLI 未信任当前目录",

@@ -479,6 +479,7 @@ export function AddGrantRow({
             ref={anchor}
             render={<button type="button" className="kbg-add__row" />}
           >
+            <span className="kbg-add__fill" aria-hidden />
             <Icon icon={Add01Icon} size={15} />
             {label}
           </ComboboxPrimitive.Trigger>
@@ -500,7 +501,7 @@ export function AddGrantRow({
               aria-label={kind === 'ssh' ? t('grants.searchSsh') : t('grants.searchProjects')}
             />
           </InputGroup>
-          <ComboboxList className="flex min-h-0 max-h-[min(22rem,var(--available-height))] flex-col">
+          <ComboboxList className="flex min-h-0 max-h-[min(22rem*var(--ui-scale),var(--available-height))] flex-col">
             {kind === 'ssh' ? (
               <SshGroup
                 homeName={homeName}

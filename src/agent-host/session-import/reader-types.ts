@@ -24,6 +24,8 @@ export interface DiskSessionRecord {
   preferredTier: SessionImportTier
   /** True when earlier history is stored only inside the original tool (Tier B placeholder). */
   historyInOriginalTool?: boolean
+  /** Shared by the records that are versions of one conversation. */
+  versionGroup?: string
   /** Internal host-only source file path hint for faster on-demand preview/replica reads. */
   sourceFile?: string
 }
@@ -48,6 +50,8 @@ export interface DiskReplicaTurn {
   role: 'user' | 'assistant'
   text: string
   at?: number
+  /** Set on the first turn only: the session has older ones that the reader left out. */
+  olderOmitted?: true
 }
 
 export interface DiskReaderContext {

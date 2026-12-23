@@ -27,6 +27,7 @@ import {
   tailLines,
   toIsoTimestamp,
 } from './bounded-io'
+import { firstPromptText, takeNewestTurns, withOlderTurns, type NewestTurns } from './newest-turns'
 import type {
   DiskListResult,
   DiskPreviewData,
@@ -35,6 +36,7 @@ import type {
   DiskSessionReader,
   DiskSessionRecord,
 } from './reader-types'
+import { isSessionPathSegment, realFileInside } from './session-path'
 import { sqliteTables, withReadOnlySqlite } from './sqlite-readonly'
 
 const FILE_CONCURRENCY = 8
@@ -106,6 +108,7 @@ function extractClineTurns(messages: readonly unknown[]): {
 }
 
 async function readClineSessionFolder(
+  root: string,
   sessionDir: string,
   sessionId: string,
   platform: Platform,
@@ -123,7 +126,8 @@ async function readClineSessionFolder(
   let updatedAtMs: number | null = null
 
   for (const metaFile of metaCandidates) {
-    const loaded = await readJsonBounded(metaFile)
+    const real = await realFileInside(root, metaFile, platform)
+    const loaded = real ? await readJsonBounded(real) : null
     if (!loaded || !isRecord(loaded.data)) continue
     const meta = loaded.data
     cwd ??=
@@ -146,7 +150,8 @@ async function readClineSessionFolder(
   let messageFile: string | null = null
   for (const candidate of msgCandidates) {
     try {
-      if ((await stat(candidate)).isFile()) {
+      const real = await realFileInside(root, candidate, platform)
+      if (real && (await stat(real)).isFile()) {
         messageFile = candidate
         break
       }
@@ -198,7 +203,7 @@ export const clineDiskReader: DiskSessionReader = {
 
   async list(ctx: DiskReaderContext): Promise<DiskListResult> {
     const p = pathApi(ctx.platform)
-    const folders: { dir: string; id: string }[] = []
+    const folders: { root: string; dir: string; id: string }[] = []
     for (const root of clineSessionsDirs(ctx)) {
       let entries: Dirent[]
       try {
@@ -208,11 +213,11 @@ export const clineDiskReader: DiskSessionReader = {
       }
       for (const entry of entries) {
         if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
-        folders.push({ dir: p.join(root, entry.name), id: entry.name })
+        folders.push({ root, dir: p.join(root, entry.name), id: entry.name })
       }
     }
-    const records = await mapLimit(folders, FILE_CONCURRENCY, ({ dir, id }) =>
-      readClineSessionFolder(dir, id, ctx.platform),
+    const records = await mapLimit(folders, FILE_CONCURRENCY, ({ root, dir, id }) =>
+      readClineSessionFolder(root, dir, id, ctx.platform),
     )
     return {
       sessions: records.filter((item): item is DiskSessionRecord => item !== null),
@@ -254,19 +259,24 @@ export const clineDiskReader: DiskSessionReader = {
     nativeSessionId: string,
     hintFile?: string,
   ): Promise<DiskReplicaTurn[]> {
+    if (!isSessionPathSegment(nativeSessionId)) return []
     const p = pathApi(ctx.platform)
-    const candidates: string[] = []
-    if (hintFile) candidates.push(hintFile)
-    for (const root of clineSessionsDirs(ctx)) {
+    const roots = clineSessionsDirs(ctx)
+    const candidates: { root: string; file: string }[] = []
+    if (hintFile) candidates.push(...roots.map((root) => ({ root, file: hintFile })))
+    for (const root of roots) {
       const dir = p.join(root, nativeSessionId)
-      candidates.push(
-        p.join(dir, `${nativeSessionId}.messages.json`),
-        p.join(dir, 'api_conversation_history.json'),
-        p.join(dir, 'messages.json'),
-      )
+      for (const name of [
+        `${nativeSessionId}.messages.json`,
+        'api_conversation_history.json',
+        'messages.json',
+      ]) {
+        candidates.push({ root, file: p.join(dir, name) })
+      }
     }
-    for (const file of candidates) {
-      const loaded = await readJsonBounded(file)
+    for (const { root, file } of candidates) {
+      const real = await realFileInside(root, file, ctx.platform)
+      const loaded = real ? await readJsonBounded(real) : null
       if (!loaded) continue
       const list = Array.isArray(loaded.data)
         ? loaded.data
@@ -319,6 +329,25 @@ function parseCursorBlobTurn(raw: SQLOutputValue | undefined): DiskReplicaTurn |
   } catch {
     return null
   }
+}
+
+/** Reads a `store.db` in the order its blobs were written, the only order they have. */
+async function readCursorStoreTurns(file: string, platform: Platform): Promise<NewestTurns> {
+  const none: NewestTurns = { turns: [], firstPrompt: null }
+  const res = await withReadOnlySqlite(
+    file,
+    (db) => {
+      if (!sqliteTables(db).has('blobs')) return none
+      const rows = (order: 'ASC' | 'DESC') =>
+        db.prepare(`SELECT data FROM blobs ORDER BY rowid ${order}`).iterate()
+      const toTurn = (row: Record<string, SQLOutputValue>) => parseCursorBlobTurn(row.data)
+      const turns = takeNewestTurns(rows('DESC'), toTurn)
+      const firstPrompt = turns[0]?.olderOmitted ? firstPromptText(rows('ASC'), toTurn) : null
+      return { turns, firstPrompt }
+    },
+    { platform },
+  )
+  return res.value ?? none
 }
 
 async function readCursorStoreDb(
@@ -574,10 +603,11 @@ export const cursorDiskReader: DiskSessionReader = {
     if (!file) return null
 
     if (file.endsWith('.db')) {
-      const turns = await this.extractTurns!(ctx, nativeSessionId, file)
+      const read = await readCursorStoreTurns(file, ctx.platform)
+      const { turns } = read
       const firstUser = turns.find((t) => t.role === 'user')
       const lastAssistant = [...turns].reverse().find((t) => t.role === 'assistant')
-      return {
+      const preview: DiskPreviewData = {
         title: meta?.title ?? sanitizeSnippet(firstUser?.text, MAX_TITLE_CHARS),
         firstPrompt: sanitizePreviewText(firstUser?.text ?? meta?.firstPrompt),
         latestReply: sanitizePreviewText(lastAssistant?.text),
@@ -593,6 +623,7 @@ export const cursorDiskReader: DiskSessionReader = {
         updatedAtMs: meta?.updatedAtMs ?? null,
         cwd: meta?.cwd ?? null,
       }
+      return withOlderTurns(preview, read, meta?.messageCount)
     }
 
     const slice = await readBoundedHeadTail(file, PREVIEW_SLICE_BYTES, PREVIEW_SLICE_BYTES)
@@ -650,24 +681,7 @@ export const cursorDiskReader: DiskSessionReader = {
     }
     if (!file) return []
     if (file.endsWith('.db')) {
-      const res = await withReadOnlySqlite(
-        file,
-        (db) => {
-          const tables = sqliteTables(db)
-          if (!tables.has('blobs')) return [] as DiskReplicaTurn[]
-          const rows = db.prepare('SELECT data FROM blobs LIMIT 500').all() as {
-            data?: SQLOutputValue
-          }[]
-          const out: DiskReplicaTurn[] = []
-          for (const row of rows) {
-            const turn = parseCursorBlobTurn(row.data)
-            if (turn) out.push(turn)
-          }
-          return out
-        },
-        { platform: ctx.platform },
-      )
-      return res.value ?? []
+      return (await readCursorStoreTurns(file, ctx.platform)).turns
     }
     const content = await readTextBounded(file)
     if (!content) return []

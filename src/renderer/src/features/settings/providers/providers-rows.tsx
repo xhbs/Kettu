@@ -3,28 +3,37 @@
 
 import { Add01Icon, ArrowRight01Icon, File01Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import { isProviderKeyQuota } from '@shared/agent-providers'
 import type { DiscoveredConfigProvider, ModelProvider, ProviderPreset } from '@shared/providers'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { ProviderMark } from '@renderer/components/providers/provider-mark'
 import { agentName } from '@renderer/stores/agents'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { SetButton } from '../controls'
+import { hasBalanceFigure } from './balance-age'
+import { BalanceFigure } from './balance-figure'
 import {
   PARTNER_APPLY_URL,
   catalogGroupOf,
   enabledModelsCount,
-  formatCurrencyAmount,
   formatNameList,
   openExternalUrl,
   presetDescription,
   presetDisplayName,
 } from './helpers'
+import { attachProviderCatalogGlide, attachProviderTableGlide } from './providers-glide'
 
 export function ProviderStatusDot({ provider }: { provider: ModelProvider }) {
   const { t } = useTranslation('settings')
   const st = provider.status.state
 
+  if (provider.key.unconfirmed) {
+    return (
+      <span className="kmp-st" data-tone="warn">
+        <i />
+        {t('providers.list.statusKeyUnconfirmed')}
+      </span>
+    )
+  }
   if (st === 'unreachable' && provider.isLocal) {
     return (
       <span className="kmp-st" data-tone="warn">
@@ -117,7 +126,12 @@ export function ProviderListTable({
   const { t } = useTranslation('settings')
 
   return (
-    <div className="kmp-table" role="table" aria-label={t('sections.providers')}>
+    <div
+      ref={attachProviderTableGlide}
+      className="kmp-table kmp-glide"
+      role="table"
+      aria-label={t('sections.providers')}
+    >
       <div className="kmp-tr kmp-th" role="row">
         <span role="columnheader">{t('providers.list.colProvider')}</span>
         <span role="columnheader">{t('providers.list.colStatus')}</span>
@@ -135,22 +149,6 @@ export function ProviderListTable({
         const isDown = provider.status.state === 'unreachable'
         const isAuthBad = provider.status.state === 'auth_error'
         const isErr = provider.status.state === 'error'
-        const balance =
-          !provider.isLocal && provider.balance && !provider.balance.error
-            ? provider.balance.unlimited
-              ? t('providers.detail.balance.unlimited')
-              : provider.balance.total !== null
-                ? formatCurrencyAmount(provider.balance.total, provider.balance.currency)
-                : null
-            : null
-        const balanceTitle =
-          !provider.isLocal && provider.balance && !provider.balance.error
-            ? provider.balance.unlimited
-              ? t('providers.detail.balance.keyUnlimitedTooltip')
-              : isProviderKeyQuota(provider.balance, provider.balanceSpec)
-                ? t('providers.detail.balance.keyQuotaGroup')
-                : undefined
-            : undefined
 
         return (
           <div
@@ -160,6 +158,7 @@ export function ProviderListTable({
             tabIndex={0}
             onClick={() => onOpen(provider.id)}
             onKeyDown={(e) => {
+              if (e.target !== e.currentTarget) return
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault()
                 onOpen(provider.id)
@@ -202,10 +201,8 @@ export function ProviderListTable({
                 >
                   {t('providers.list.actionRetry')}
                 </SetButton>
-              ) : balance ? (
-                <span className="kmp-num" title={balanceTitle}>
-                  {balance}
-                </span>
+              ) : hasBalanceFigure(provider) ? (
+                <BalanceFigure provider={provider} />
               ) : (
                 <span className="kmp-faint">—</span>
               )}
@@ -236,7 +233,7 @@ export function EmptyProvidersCatalog({
   const common = presets.filter((p) => catalogGroupOf(p) === 'common')
 
   return (
-    <div className="kmp-empty-page">
+    <div ref={attachProviderCatalogGlide} className="kmp-empty-page kmp-glide">
       {partners.length > 0 && (
         <section className="kmp-cat-grp">
           <h3>

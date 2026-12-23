@@ -1,6 +1,10 @@
-import type { HostEvent } from '@shared/agent-host'
+import type { HostEvent, SessionSummary } from '@shared/agent-host'
 import { hasValidAgentId, type AgentId } from '@shared/agents'
-import { FrontBotTracker, FrontSessionsTracker } from '@shared/front-sessions'
+import {
+  FrontBotTracker,
+  FrontSessionsTracker,
+  OpenedSessionsTracker,
+} from '@shared/front-sessions'
 import { hostDisplayName, type HostStatus } from '@shared/remote/hosts'
 import { consumePageRecoveryHash } from '@shared/page-recovery'
 import {
@@ -12,10 +16,10 @@ import {
   takeReturnedMessages,
 } from '@renderer/app/actions'
 import { hasPendingSessions } from '@renderer/stores/pending-sessions'
-import { onAppEvent } from '@renderer/app/events'
+import { emitAppEvent, onAppEvent } from '@renderer/app/events'
 import { launchTarget } from '@renderer/app/restore'
 import { restoreDraftAttachments } from '@renderer/features/session/composer/attachments'
-import { allPanes, readLayout } from '@renderer/features/split/layout'
+import { allPanes, focusedPane, readLayout } from '@renderer/features/split/layout'
 import { openCatalogRow } from '@renderer/features/marketplace/plugin-landing'
 import {
   botHost,
@@ -37,15 +41,16 @@ import { isHosted, isWeb, platform } from '@renderer/lib/platform'
 import {
   followPageVisibility,
   followWindowFocus,
-  isWindowBlurred,
+  isWindowUnfocused,
   subscribeWindowBlurred,
 } from '@renderer/lib/page-visibility'
 import { setWindowFullScreen } from '@renderer/lib/window-fullscreen'
 import { receiveMigrationProgress } from '@renderer/stores/migration'
 import { initAccount, useAccountStore } from '@renderer/stores/account'
+import { loadBrandAssets } from '@renderer/components/providers/brand-icons'
 import { toast } from '@renderer/components/ui/toast'
 import { identityOf } from '@renderer/features/account/model'
-import { i18n } from '@renderer/lib/i18n'
+import { i18n, loadEnglishWhenIdle } from '@renderer/lib/i18n'
 import { initConfigSync } from '@renderer/stores/config-sync'
 import { loadAgentOptions, receiveAgentOptions } from '@renderer/stores/agent-options'
 import { initDevices } from '@renderer/stores/devices'
@@ -59,10 +64,7 @@ import {
   clearArtifactVersionReadsCache,
 } from '@renderer/features/session/entries/artifact-changes'
 import { invalidateFilePreviewCache } from '@renderer/features/files/file-hover-cache'
-import {
-  forgetSessionMedia,
-  invalidateMediaForSession,
-} from '@renderer/features/session/media/grants'
+import { forgetSessionMedia } from '@renderer/features/session/media/grants'
 import {
   botPreparedHostRestarted,
   botPreparedRemoved,
@@ -93,7 +95,12 @@ import {
   refreshLocalArtifacts,
 } from '@renderer/stores/artifacts'
 import { useConnectionStore } from '@renderer/stores/connection'
-import { filesChanged, refreshWatchedFiles, rewatchFiles } from '@renderer/stores/files'
+import {
+  filesChanged,
+  refreshWatchedFiles,
+  rewatchFiles,
+  sessionTurnEnded,
+} from '@renderer/stores/files'
 import {
   gitHostClosed,
   loadGitTools,
@@ -130,11 +137,19 @@ import {
   receiveSshLeases,
   receiveSshVault,
 } from '@renderer/stores/ssh-vault'
+import {
+  receiveSshSignInAsk,
+  receiveSshSignInEnded,
+  receiveSshSignInOffer,
+  sshSignInHostClosed,
+} from '@renderer/stores/ssh-sign-in'
 import { loadKettuRoles } from '@renderer/stores/kettu-roles'
 import { loadPluginRefs } from '@renderer/stores/plugin-refs'
 import { memoryChanged } from '@renderer/stores/memory'
 import { findProjectForSession, projectFolders, useProjectsStore } from '@renderer/stores/projects'
 import { sessionFolder } from '@renderer/lib/session-folder'
+import { loadSiteDomains } from '@renderer/lib/site-domain'
+import { whenIdle } from '@renderer/lib/when-idle'
 import {
   botsHostClosed,
   botsHostOpened,
@@ -171,9 +186,16 @@ import {
   hydrateSessionSummary,
   scheduleArchivedStatsRefresh,
 } from '@renderer/stores/archived-sessions'
-import { registerOpenSessionIdsReader, useSessionsStore } from '@renderer/stores/sessions'
+import {
+  clearOpenedMarks,
+  markSessionUnread,
+  registerOpenSessionIdsReader,
+  registerRoutineNameReader,
+  useSessionsStore,
+} from '@renderer/stores/sessions'
 import { initSettings, useSettingsStore } from '@renderer/stores/settings'
 import {
+  agentProvidersHostOpened,
   loadHostModelProviders,
   receiveAgentProviderHostEvent,
 } from '@renderer/stores/agent-providers'
@@ -202,7 +224,7 @@ import {
   initThemes,
   leaveUninstalledPluginTheme,
 } from '@renderer/stores/themes'
-import { keepWatched, receiveBatch, rewatchAll } from '@renderer/stores/threads'
+import { keepWatched, receiveBatch, rewatchAll, useThreadsStore } from '@renderer/stores/threads'
 import {
   clearHostSessionBrowserTabs,
   forgetSessionBrowserTabs,
@@ -228,21 +250,27 @@ import {
   layoutSessions,
   openArtifact,
   openSession,
+  registerOpenAgainListener,
   registerOpenSessionHydrator,
   resetLayout,
   restoreLayout,
   savedLayout,
+  sessionsShown,
   shownBotId,
   shownLayoutSessions,
+  shownTaskId,
   useViewStore,
 } from '@renderer/stores/view'
+import { noteTaskOpened } from '@renderer/features/tasks/actions'
 import {
   hostRequestEvent,
   hostRequestsClosed,
   hostRequestsOpened,
 } from '@renderer/features/settings/host-requests'
+import { draftReportHostClosed, draftReportHostOpened } from './draft-report'
 import { goneHosts, hostListed, initHostSessions } from './host-sessions'
-import { withAutomaticNavigation } from './navigation-context'
+import { isAutomaticNavigation, withAutomaticNavigation } from './navigation-context'
+import { reportWindowContent } from './window-content'
 import { followWindowTitle } from './window-title'
 
 /** Refreshes a host's plugin-backed commands, roles, surfaces and link/mention refs. */
@@ -296,10 +324,9 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
           if (owner) {
             for (const folder of projectFolders(owner)) roots.add(folder)
           }
-          for (const folder of roots) {
-            if (folder) filesChanged(folder)
-          }
-          invalidateMediaForSession(summary.id)
+          roots.delete('')
+          const followed = Boolean(useThreadsStore.getState().replicas[summary.id]?.state)
+          sessionTurnEnded(summary.id, roots, followed)
         },
         (summary) => useSessionsStore.getState().upsert(summary),
         (id) => useSessionsStore.getState().byId[id],
@@ -453,6 +480,15 @@ export function onHostEvent(event: HostEvent, hostId: string | null = null): voi
     case 'ssh.forwards':
       receiveSshForwards(hostId, event.forwards)
       return
+    case 'ssh.signInOffer':
+      void receiveSshSignInOffer(hostId, event.askId)
+      return
+    case 'ssh.signInAsk':
+      receiveSshSignInAsk(hostId, event.ask)
+      return
+    case 'ssh.signInEnded':
+      receiveSshSignInEnded(hostId, event.askId, event.reason)
+      return
   }
   receiveArtifactEvent(event, hostId)
   if (receivePluginProjectAddEvent(event, hostId)) return
@@ -593,6 +629,16 @@ function scheduleMarketplaceWarmup(): void {
   }
 }
 
+/** Reads what launch leaves out for being large, so that its first use seldom waits for it. */
+function loadRestWhenIdle(): void {
+  loadEnglishWhenIdle()
+  for (const load of [loadSiteDomains, loadBrandAssets]) {
+    whenIdle(() => {
+      load().catch((error: unknown) => console.warn('Could not read ahead', error))
+    })
+  }
+}
+
 /** Loads everything the shell shows; also runs after the agent host comes back. */
 export async function loadHostState(): Promise<void> {
   useIdleReleaseStore.getState().reload(null)
@@ -607,7 +653,7 @@ export async function loadHostState(): Promise<void> {
     loadGitHubStar(),
     loadUsageStatus(),
     loadToday(),
-    loadHostModelProviders(null),
+    loadHostModelProviders(null, { force: true }),
     loadHostSshForwards(null),
     loadPendingPluginProjectAdds(null),
   ])
@@ -721,6 +767,9 @@ function finishLaunch(): void {
 
 const frontSessions = new FrontSessionsTracker()
 const frontBot = new FrontBotTracker()
+const openedSessions = new OpenedSessionsTracker()
+let lastShownTask: string | null = null
+let lastShownBot: { botId: string | null; chat: string | null } = { botId: null, chat: null }
 // Keep main-window hidden state so minimized/hidden windows do not report foreground sessions.
 let windowHidden = false
 
@@ -729,6 +778,11 @@ export function setWindowHidden(hidden: boolean): void {
   if (windowHidden === hidden) return
   windowHidden = hidden
   showFront(true)
+}
+
+/** Unread with no mark of the user's, so being in view makes it read. */
+function unreadByItself(summary: SessionSummary | undefined): boolean {
+  return summary?.attention === 'unread' && !summary.manualUnread
 }
 
 function visibleFrontSessionIds(): string[] {
@@ -742,6 +796,34 @@ function visibleFrontSessionIds(): string[] {
   return botMainSessionId && !layoutShown.includes(botMainSessionId)
     ? [...layoutShown, botMainSessionId]
     : layoutShown
+}
+
+/** The sessions and the task the user opened since the last call, which ends their unread marks. */
+function noteOpened(): string[] {
+  const state = useViewStore.getState()
+  const automatic = isAutomaticNavigation()
+  // A hidden window keeps what it showed, so coming back opens nothing.
+  if (windowHidden && !automatic) return []
+  const taskId = shownTaskId(state)
+  if (taskId !== lastShownTask) {
+    lastShownTask = taskId
+    if (taskId !== null && !automatic) noteTaskOpened(taskId)
+  }
+  const botId = shownBotId(state)
+  const { byId, chatShown } = useBotsStore.getState()
+  const chat = resolveShownBotChatSession(botId ? byId[botId] : undefined, chatShown) ?? null
+  // The chat of a Bot that was in view before its chats were read.
+  const chatRead = botId !== null && lastShownBot.botId === botId && lastShownBot.chat === null
+  lastShownBot = { botId, chat }
+  const sessions = !state.settings.open && sessionsShown(state.main)
+  const view = focusedPane(state.layout).view
+  const opened = openedSessions.note({
+    shown: [...new Set([...shownLayoutSessions(state), ...(chat ? [chat] : [])])],
+    held: sessions ? layoutSessions(state.layout) : [],
+    focused: sessions && view.kind === 'session' ? view.sessionId : null,
+    automatic,
+  })
+  return chatRead ? opened.filter((id) => id !== chat) : opened
 }
 
 /**
@@ -778,30 +860,33 @@ function showFront(again = false): void {
       ? [...layoutIds, botMainSessionId]
       : layoutIds,
   )
-  const focused = !windowHidden && !isWindowBlurred()
+  const focused = !windowHidden && !isWindowUnfocused()
   const key =
     sessionIds.length === 0
       ? ''
       : `${focused ? '1' : '0'}\n${sessionIds.map((id) => `${sessionHost(id) ?? ''}\0${id}`).join('\n')}`
+  const opened = noteOpened()
+  if (opened.length > 0) clearOpenedMarks(opened)
   const sessionsState = useSessionsStore.getState()
   const unreadShownSessions = windowHidden
     ? []
-    : sessionIds.filter((id) => sessionsState.byId[id]?.attention === 'unread')
+    : sessionIds.filter((id) => unreadByItself(sessionsState.byId[id]))
   const shownChatUnread =
     activeBotId !== null &&
     botMainSessionId !== null &&
-    sessionsState.byId[botMainSessionId]?.attention === 'unread'
+    unreadByItself(sessionsState.byId[botMainSessionId])
   frontSessions.sync({
     sessionIds,
     key,
     unreadSessionIds: unreadShownSessions,
+    openedSessionIds: opened,
     force: again,
-    send: (ids) => host('sessions.show', { sessionIds: ids, focused }),
+    send: (ids) => host('sessions.show', { sessionIds: ids, focused, opened }),
     onClearUnread: (ids) => {
       const store = useSessionsStore.getState()
       for (const id of ids) {
         const currentSummary = store.byId[id]
-        if (currentSummary?.attention === 'unread') {
+        if (currentSummary && unreadByItself(currentSummary)) {
           store.upsert({ ...currentSummary, attention: 'none' })
         }
       }
@@ -814,14 +899,15 @@ function showFront(again = false): void {
     chatSessionId: botMainSessionId,
     unread: botUnreadWhileShown || shownChatUnread,
     force: again,
-    send: (targetHost, params) => hostAt(targetHost, 'bots.show', params),
+    // `sessions.show` tells which chat was opened.
+    send: (targetHost, params) => hostAt(targetHost, 'bots.show', { ...params, opened: false }),
     onClearUnread: () => {
       if (activeBotId !== null) {
         botsState.clearUnreadLocal(activeBotId)
       }
       if (activeBotId !== null && botMainSessionId !== null) {
         const currentSummary = useSessionsStore.getState().byId[botMainSessionId]
-        if (currentSummary?.attention === 'unread') {
+        if (currentSummary && unreadByItself(currentSummary)) {
           useSessionsStore.getState().upsert({ ...currentSummary, attention: 'none' })
         }
       }
@@ -851,6 +937,7 @@ export function bootstrap(): Promise<unknown> {
   syncScrollbarStyles()
   installScrollbars()
   document.documentElement.dataset.client = window.kettu.client
+  registerRoutineNameReader((id) => useRoutinesStore.getState().byId[id]?.name)
   registerOpenSessionIdsReader(() => {
     const state = useViewStore.getState()
     if (state.main.kind === 'launch') return new Set<string>()
@@ -863,6 +950,14 @@ export function bootstrap(): Promise<unknown> {
     if (targetHost !== null) learnSessionHosts(targetHost, [sessionId])
     if (!useSessionsStore.getState().byId[sessionId]) {
       void hydrateSessionSummary(sessionId, targetHost, { includeFamily: true })
+    }
+  })
+  registerOpenAgainListener((view) => {
+    if (isAutomaticNavigation()) return
+    if ('taskId' in view) return noteTaskOpened(view.taskId)
+    const summary = useSessionsStore.getState().byId[view.sessionId]
+    if (summary?.manualUnread && summary.attention === 'unread') {
+      void markSessionUnread(view.sessionId, false).catch(() => {})
     }
   })
   const agents = window.kettu.agents
@@ -886,6 +981,7 @@ export function bootstrap(): Promise<unknown> {
     hostBrowserTabsOpened(null)
     // A host that stopped before it recorded the removal runs it now; one that did does nothing.
     void removeEmptySessions()
+    draftReportHostOpened(null)
     void loadHostState()
     artifactsChanged()
     refreshHostPlugins(null, { loadSurfaces: true })
@@ -903,11 +999,7 @@ export function bootstrap(): Promise<unknown> {
   useSessionsStore.subscribe((state, prev) => {
     if (windowHidden) return
     const visibleIds = visibleFrontSessionIds()
-    if (
-      visibleIds.some(
-        (id) => state.byId[id]?.attention === 'unread' && prev.byId[id]?.attention !== 'unread',
-      )
-    ) {
+    if (visibleIds.some((id) => unreadByItself(state.byId[id]) && !unreadByItself(prev.byId[id]))) {
       showFront()
     }
   })
@@ -992,6 +1084,7 @@ export function bootstrap(): Promise<unknown> {
     initHostSessions({
       event: (hostId, event) => onHostEvent(event, hostId),
       opened: (hostId) => {
+        draftReportHostOpened(hostId)
         hostBrowserTabsOpened(hostId)
         artifactsHostOpened(hostId)
         routinesHostOpened(hostId)
@@ -1001,6 +1094,7 @@ export function bootstrap(): Promise<unknown> {
         inboxHostOpened(hostId)
         agentInboxHostOpened(hostId)
         hostScopeOpened(hostId)
+        void agentProvidersHostOpened(hostId)
         fleetHostOpened(hostId)
         hostRequestsOpened(hostId)
         hostRestarted(hostId)
@@ -1018,6 +1112,7 @@ export function bootstrap(): Promise<unknown> {
         if (waitingSessions.size > 0) closeUnlistedPanes(waitingSessions)
       },
       closed: (hostId) => {
+        draftReportHostClosed(hostId)
         clearHostSessionBrowserTabs(hostId)
         clearHostPluginProjectAdds(hostId)
         hostRequestsClosed(hostId)
@@ -1030,6 +1125,7 @@ export function bootstrap(): Promise<unknown> {
         fleetHostClosed(hostId)
         gitHostClosed(hostId)
         receiveSshForwards(hostId, [])
+        sshSignInHostClosed(hostId)
         autoFixHostClosed(hostId)
       },
       resync: (hostId) => {
@@ -1075,6 +1171,7 @@ export function bootstrap(): Promise<unknown> {
     void initRemoteDataServices()
     void initConfigSync()
     followWindowTitle()
+    reportWindowContent()
   }
   if (isHosted) void initAccount()
   initTerminals()
@@ -1086,15 +1183,24 @@ export function bootstrap(): Promise<unknown> {
       agentId: event.agentId as AgentId,
       force: true,
       afterSignIn: true,
-    }).catch((error: unknown) =>
-      console.warn(`Could not read the account after sign-in: ${errorMessage(error)}`),
-    )
+    })
+      .catch((error: unknown) =>
+        console.warn(`Could not read the account after sign-in: ${errorMessage(error)}`),
+      )
+      .finally(() =>
+        emitAppEvent({
+          kind: 'sign-in-checked',
+          agentId: event.agentId,
+          hostId: event.hostId,
+        }),
+      )
   })
   // Before any composer shows, so each finds its draft's attachments.
   void restoreDraftAttachments()
   void takeReturnedMessages()
   // Asked first, so the host reads the threads before the ones the launch opens.
   void removeEmptySessions()
+  draftReportHostOpened(null)
   refreshLocalArtifacts()
   const sessionState = loadSessionState()
   void loadAgents()
@@ -1108,6 +1214,7 @@ export function bootstrap(): Promise<unknown> {
     hydrateSavedLaunchSessions().finally(() => {
       finishLaunch()
       scheduleMarketplaceWarmup()
+      loadRestWhenIdle()
     }),
   )
 

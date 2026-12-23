@@ -10,6 +10,7 @@
       "closed": "closed"
     },
     "busy": "The session is {{status}}",
+    "closing": "The session is being closed",
     "startedModeFailed": "{{agent}} would not take a mode within the permissions of the session that started it",
     "openFirst": "Open the session first",
     "removedWhileStarting": "The session was removed before it started",
@@ -80,6 +81,8 @@
     "importedResumableDescription": "Earlier messages are stored inside {{agent}}. Send a message to resume this conversation in place.",
     "importedReplicaTitle": "Imported transcript from {{agent}}",
     "importedReplicaDescription": "Earlier messages were imported as a read-only transcript replica. Send a message to continue with the selected agent.",
+    "importedOlderOmittedTitle": "Older messages were left out",
+    "importedOlderOmittedDescription": "Only the latest {{count}} messages were imported. The full conversation is still in {{agent}}.",
     "untitled": "Untitled session",
     "title": {
       "noContent": "This session has no conversation content to title yet",
@@ -237,9 +240,21 @@
         "answered": "This request was already answered",
         "notRelayable": "This request can only be answered in Kettu"
       }
+    },
+    "restart": {
+      "unsupported": "{{agent}} cannot close a session and resume it, so it cannot be restarted",
+      "subagent": "A subagent restarts with the session that started it",
+      "stillExiting": "{{agent}}'s old process has not exited yet. Try again in a moment."
     }
   },
   "notice": {
+    "worktreeKept": {
+      "title": "Worktree kept",
+      "uncommitted": "{{path}} has uncommitted changes, so Kettu did not clean it up.",
+      "unpushed": "{{path}} has commits that are neither pushed nor merged, so Kettu did not clean it up.",
+      "unknown": "Kettu could not check {{path}} for unsaved work, so it did not clean it up.",
+      "turn": "This session went on after its work had ended, so Kettu did not clean up {{path}}."
+    },
     "historyUnavailable": {
       "title": "Earlier history is not available",
       "description": "{{agent}} cannot replay sessions, so this one continues without its history."
@@ -321,6 +336,9 @@
     "reportsPaused": {
       "title": "Reports from started sessions are paused",
       "description": "{{count}} reports woke this session since your last message. Send a message to let them through again."
+    },
+    "channelMessageNotSent": {
+      "title": "A message from a channel was not delivered"
     },
     "botReportsPaused": {
       "title": "Automatic work reports are paused",
@@ -407,6 +425,19 @@
     "workflowApproved": {
       "title": "Approved workflow “{{name}}” {{version}}",
       "description": "This session is in Full access, so the version this agent brought in was approved without asking."
+    },
+    "restarted": {
+      "title": "Session restarted",
+      "fewer_one": "{{count}} tool fewer",
+      "fewer_other": "{{count}} tools fewer",
+      "more_one": "{{count}} tool more",
+      "more_other": "{{count}} tools more",
+      "andMore_one": ", {{count}} new",
+      "andMore_other": ", {{count}} new"
+    },
+    "restartFailed": {
+      "title": "Could not restart the session",
+      "description": "{{reason}} Your conversation is safe: send a message to open the session again."
     }
   },
   "attention": {
@@ -584,10 +615,13 @@
     "antigravityTokenRefreshFailed": "{{agent}}'s refresh token was rejected by Google ({{detail}}). It may have been issued by a different OAuth Client ID than agy or revoked — sign in again with Google in Kettu.",
     "antigravityLimitsFailed": "{{agent}} could not read its plan limits: {{error}}",
     "antigravityNoPlan": "{{agent}} named no Google plan, so it has no plan limits to read. If you use it with a Google account, sign in again.",
+    "antigravityRegionUnavailable": "{{agent}} is not available in your region.",
     "antigravityMediaBudgetUpgradeVersion": "This session's accumulated images or media attachments exceeded {{agent}}'s {{limit}} per-request inline media limit (agy {{version}}). In this version, follow-up replies and /compact will keep failing on this session. Update agy to {{minVersion}} or newer in Settings › Harnesses (or run `agy update`), or start a new session.",
     "antigravityMediaBudgetUpgrade": "This session's accumulated images or media attachments exceeded {{agent}}'s {{limit}} per-request inline media limit. In agy versions before {{minVersion}}, follow-up replies and /compact will keep failing on this session. Update agy to {{minVersion}} or newer in Settings › Harnesses (or run `agy update`), or start a new session.",
     "antigravityMediaBudgetExceeded": "The images or media attachments in this request exceeded {{agent}}'s {{limit}} per-request inline media limit. Reduce the number or size of media files in a single turn, or start a new session.",
     "initializeTimeout": "{{agent}} did not answer initialize within {{seconds}} s.",
+    "accountReadTimeout": "{{agent}} did not answer while its account was read, for {{seconds}} s, so it was stopped.",
+    "startUnresponsive": "{{agent}} stopped working while it started: {{reason}}",
     "initializeFailed": "{{agent}} failed to initialize: {{reason}}",
     "hostStopping": "{{agent}} was not started: the host is stopping.",
     "noNpm": "npm was not found on PATH.",
@@ -709,6 +743,8 @@
     "uvxNotInstalled": "{{agent}} is not installed. Install it in Settings › Harnesses.",
     "npmMissing": "Kettu installs {{agent}} with npm, and npm was not found on PATH. {{hint}}",
     "programUnusable": "The program chosen for {{agent}} ({{path}}) cannot be run.",
+    "programGone": "The program chosen before for {{agent}} is no longer there: {{path}}. Choose it again in Settings › Harnesses.",
+    "programGoneFound": "The program chosen before for {{agent}} is no longer there: {{path}}. {{found}} was found on PATH. Use it, or choose another in Settings › Harnesses.",
     "programDesktopApp": "The program chosen for {{agent}} ({{path}}) is a desktop app, not a command-line program.",
     "programDesktopAppCommand": "The program chosen for {{agent}} ({{path}}) is a desktop app. Choose the {{command}} command-line program instead.",
     "commandMissing": "{{command}} was not found on PATH. {{hint}}",
@@ -754,6 +790,7 @@
     "cliOutdated": "{{agent}} needs {{command}} {{required}} or later; {{installed}} is installed. Update it in Settings › Harnesses.",
     "notInstalledByKettu": "{{agent}} is not installed by Kettu.",
     "why": {
+      "chosenGone": "the program chosen before is no longer at {{path}}",
       "chosenUnusable": "{{path}} is missing or not executable",
       "desktopApp": "{{path}} is a desktop app, not a command-line program",
       "desktopAppCommand": "{{path}} is a desktop app; choose the {{command}} CLI instead",
@@ -764,8 +801,8 @@
     }
   },
   "environment": {
-    "inherited": "Reload environment to pick up changes to PATH made after Kettu started.",
-    "registryFailed": "Could not read PATH from Windows ({{error}}). Agents use the environment Kettu started with.",
+    "inherited": "Reload environment to pick up changes to environment variables made after Kettu started.",
+    "registryFailed": "Could not read the environment variables from Windows ({{error}}). The environment stays as it was.",
     "fallback": "Could not read the environment of {{shell}} ({{error}}). Agents use the environment Kettu started with.",
     "shellTimeout": "the login shell did not answer within {{seconds}} s",
     "signal": "signal {{signal}}",
@@ -813,6 +850,15 @@
     "draftPinnedUnavailable": "Settings › General › Model for lightweight tasks is pinned to {{agent}}, which is turned off or unavailable, and no fallback agent is available. Turn it on or choose another model in Settings › General › Model for lightweight tasks.",
     "draftPinnedUnavailableReason": "Settings › General › Model for lightweight tasks is pinned to {{agent}}, which is currently unavailable, and no fallback agent is available. Switch or fix it in Settings › General › Model for lightweight tasks: {{reason}}",
     "draftFailed": "{{agent}} could not write the draft: {{reason}}",
+    "merge": {
+      "stale": "The pull request changed since you opened this. Check it and merge again",
+      "blocked": "The pull request can't be merged right now",
+      "method": "This repository doesn't allow that way of merging",
+      "permission": "Your account isn't allowed to merge this: {{reason}}",
+      "unconfirmed": "No answer arrived, so the merge isn't confirmed. Check the pull request before trying again",
+      "running": "This pull request is already being merged",
+      "notUser": "Only you can merge a pull request, from a Kettu window or a paired device"
+    },
     "failure": {
       "timeout": "timed out",
       "notFound": "command not found",
@@ -872,6 +918,8 @@
     "notFolder": "{{path}} is not a folder",
     "notFile": "{{path}} is not a file",
     "outsideProject": "{{path}} is outside the project",
+    "linkChanged": "{{path}} now leads somewhere else",
+    "linkRestricted": "{{path}} cannot be added from a link",
     "folderInTheWay": "A folder is at {{path}}, so a file cannot replace it",
     "fileInTheWay": "{{path}} is not a folder, so a folder cannot go into it",
     "tooManyCopies": "Too many copies of {{name}}",
@@ -1077,6 +1125,18 @@
       }
     }
   },
+  "deveco": {
+    "auth": {
+      "huawei": "Sign in with a HUAWEI ID",
+      "huaweiDescription": "Runs `deveco auth login` in a terminal, which shows its own agreement at the first sign-in",
+      "required": "DevEco Code has no model to run. Sign in with a HUAWEI ID, or add a provider to its settings."
+    }
+  },
+  "devin": {
+    "auth": {
+      "loginDescription": "Signs in to Devin on this computer"
+    }
+  },
   "trae": {
     "auth": {
       "personal": "Sign in with a TRAE account",
@@ -1113,6 +1173,20 @@
     "noTaskOutput": "This Claude Code cannot read task output",
     "stoppedEarly": "Claude Code stopped before the turn ended",
     "ultracodeUnknown": "Ultracode's inherited value is unknown, so it cannot be applied",
+    "refusal": {
+      "switched": "Claude switched from {{from}} to {{to}}",
+      "switchedOnce": "{{to}} answered this once instead of {{from}}",
+      "declined": "Claude's safeguards stopped this request",
+      "retrying": "Claude's safeguards stopped the reply above. Claude is trying once more.",
+      "reason": {
+        "cyber": "Reason: safeguards flagged it as cybersecurity work.",
+        "cryptanalysis": "Reason: safeguards flagged it as breaking cryptography.",
+        "bio": "Reason: safeguards flagged it as biology.",
+        "frontierLlm": "Reason: safeguards flagged it as large language model development.",
+        "reasoningExtraction": "Reason: safeguards flagged it as asking for Claude's internal reasoning.",
+        "other": "Reason: Claude's safeguards flagged it."
+      }
+    },
     "auth": {
       "login": "Log in with Claude",
       "loginDescription": "Run `claude` and then /login",
@@ -1455,7 +1529,7 @@
       "max": "Max"
     },
     "noModel": "DeepSeek Harness has no model to run on",
-    "didNotStart": "DeepSeek Harness did not start",
+    "initializeTimeout": "DeepSeek Harness started but did not finish initializing within {{seconds}} seconds",
     "emptyReply": "DeepSeek Harness ended the turn without a response.",
     "emptyReplyAfterReasoning": "DeepSeek Harness finished reasoning without returning a response.",
     "emptyReplyWithDetail": "DeepSeek Harness ended the turn without a response: {{detail}}",
@@ -1823,6 +1897,13 @@
     "notApproved": "Approve {{name}} before starting a task with it",
     "notFound": "No such workflow",
     "changedSinceShown": "The workflow changed since you saw it. Look at it again before approving it.",
+    "copyFailed": "Couldn’t keep a copy of your version, so nothing was replaced: {{error}}",
+    "undoGone": "The copy of your version is no longer there",
+    "undoChanged": "The workflow changed again since you approved it, so it was left as it is",
+    "heldEdited": "The user edited {{name}}, and its new version would replace their changes, so it waits for the user to approve it",
+    "heldMayEdited": "The user may have edited {{name}}, and its new version would replace their changes, so it waits for the user to choose",
+    "heldUnapproved": "{{name}} is not as its source wrote it, so it waits for the user to approve it",
+    "editedChoose": "You may have edited {{name}}, so the Marketplace version was not put in its place. Open the workflow to choose which one to use.",
     "invalid": "The workflow has problems to fix first",
     "noSuchStep": "The workflow has no such step for an agent",
     "notGithub": "Give the address of a file on GitHub",
@@ -1846,6 +1927,9 @@
     "notFound": "No such task",
     "noStep": "No such step on this task",
     "cannotStep": "{{agent}} cannot do workflow steps",
+    "missingRole": "{{role}} ({{steps}})",
+    "missingRoleStepOn": "{{step}} on {{host}}",
+    "missingRoles": "Not started: these roles are missing: {{roles}}. Add them, or change the steps that use them.",
     "notReviewing": "This step waits for no review",
     "notPerson": "This step waits for no answer",
     "notCollab": "This step is not waiting for collaborative completion",
@@ -1911,7 +1995,9 @@
       "check_failed": "The Kettu Marketplace’s check didn’t pass.",
       "conflict": "Something else changed it at the same time. Try again.",
       "script_not_allowed": "A plugin with a script can only be published by Kettu’s own publisher for now.",
-      "kind_closed": "Claude Code and Codex plugins take no new versions. Convert it to a Kettu plugin instead."
+      "kind_closed": "Claude Code and Codex plugins take no new versions. Convert it to a Kettu plugin instead.",
+      "draftGone": "This version isn’t waiting any more. It may have been published or put away on another computer.",
+      "privateDraft": "This computer can’t read a private repository, so its new version can’t be checked and published here yet."
     },
     "check": {
       "link": "It is a link. Replace it with the file itself, or remove it.",
@@ -2002,7 +2088,8 @@
         "nameWide": "The name ({{language}}) is {{over}} CJK characters too long to fit on one line in a list. Shorten it: Kettu doesn’t cut it.",
         "description": "The one-line description ({{language}}) is {{over}} characters too long to fit on one line in a list. Shorten it: Kettu doesn’t cut it.",
         "descriptionWide": "The one-line description ({{language}}) is {{over}} CJK characters too long to fit on one line in a list. Shorten it: Kettu doesn’t cut it."
-      }
+      },
+      "versionNotRelease": "It says version {{version}}, but the release is {{tag}}. Make them the same."
     }
   },
   "marketCommunity": {
@@ -2205,16 +2292,21 @@
   "marketSkills": {
     "nameTaken": "You’ve already added a skill named {{name}}, from {{from}}. Remove that one first: an agent keeps only one of two skills with the same name.",
     "badName": "\"{{name}}\" is not a skill name: lowercase letters, digits and hyphens",
+    "needsName": "No skill name can be made from \"{{name}}\" or its folder. Add it in the Marketplace, where you can type one.",
     "noDescription": "The skill {{name}} has no description",
     "sameName": "{{path}} has its name, {{name}}",
     "notInCatalog": "{{id}} is not in the skills catalog",
     "noRestore": "The copy of this skill is gone, so it cannot be restored.",
+    "notPutBack": "Changing the skill {{name}} failed: {{error}} Its previous files could not be put back either: {{reason}}. Try again to put them back.",
     "noSuchSkill": "The catalog has no skill {{name}}",
     "needsGithub": "Give a github.com repository, or a folder in one",
     "noSkillFile": "There is no {{file}} in {{url}}",
     "manySkills": "{{url}} holds {{count}} skills; give the folder of one of them",
+    "copyGone": "The unpacked copy of this .zip is gone. Choose the .zip again.",
     "notFolder": "{{folder}} is not a folder",
     "folderNoSkillFile": "{{folder}} has no {{file}}",
+    "sourceMissing": "The folder this skill was added from can’t be found: {{folder}}",
+    "sourceMoving": "The files in {{folder}} changed while they were being checked. Sync again once they are saved.",
     "folderChildSkills_one": "{{folder}} has no {{file}}, but contains 1 skill subfolder; choose a subfolder containing {{file}}",
     "folderChildSkills_other": "{{folder}} has no {{file}}, but contains {{count}} skill subfolders; choose a subfolder containing {{file}}",
     "noFile": "The skill has no {{file}}",
@@ -2230,6 +2322,9 @@
       "status": "GitHub answered {{status}}",
       "tooLarge": "The repository is larger than {{mb}} MB",
       "unpackedTooLarge": "The repository is larger than {{mb}} MB unpacked",
+      "limited": "GitHub’s hourly limit of requests from this network is used up. It resets within the hour.",
+      "treeTooLarge": "The repository holds more files than GitHub lists at once",
+      "unexpected": "GitHub sent something other than what was asked for: {{url}}",
       "notTarball": "The download is not a tarball: {{reason}}",
       "unsafePath": "The archive holds an unsafe path: {{path}}"
     }
@@ -2250,7 +2345,12 @@
     "draftFailed": "{{agent}} could not draft the description: {{reason}}"
   },
   "thought": {
-    "listingNoAgent": "No agent is available to translate this description. Enable an agent or check Settings › General › Model for lightweight tasks.",
+    "listingNoAgent": "No agent is available to translate this description. Turn on an agent, or choose another model for lightweight tasks in Settings.",
+    "listingSingleNoHidden": "{{agent}} cannot clean up temporary sessions without leaving history, so it cannot translate in the background. Turn on a supported agent, update {{agent}}, or choose another model for lightweight tasks in Settings.",
+    "listingNoHiddenAgent": "None of your enabled agents can clean up temporary sessions without leaving history, so Kettu cannot translate in the background. Turn on a supported agent, or choose another model for lightweight tasks in Settings.",
+    "listingPinnedNoHidden": "The model for lightweight tasks is set to {{agent}}, which cannot clean up temporary sessions without leaving history, and no other agent can take over. Choose another model in Settings or update {{agent}}.",
+    "listingPinnedUnavailable": "The model for lightweight tasks is set to {{agent}}, which is turned off or unavailable, and no other agent can take over. Turn it on or choose another model in Settings.",
+    "listingPinnedUnavailableReason": "The model for lightweight tasks is set to {{agent}}, which is unavailable, and no other agent can take over. Fix it or choose another model in Settings: {{reason}}",
     "listingFailed": "{{agent}} could not translate this description: {{reason}}",
     "translateNoAgent": "No agent is available to translate this thinking summary. Enable an agent or check Settings › General › Model for lightweight tasks.",
     "translateSingleNoHidden": "{{agent}} cannot clean up temporary sessions without leaving history, so it cannot translate thinking summaries in the background. Enable a supported agent, update {{agent}}, or check Settings › General › Model for lightweight tasks.",
@@ -2376,6 +2476,7 @@
     "allowedPathsList": "must be a list of relative file or directory paths",
     "tooManyAllowedPaths": "lists more than {{max}} allowed paths",
     "allowedPathText": "must be a relative path without .. or absolute roots, up to {{max}} characters",
+    "allowedPathPattern": "uses a pattern that isn’t supported: only the wildcards *, ** and ? work, not a leading ! or a {a,b} list",
     "inputMapping": "must be a mapping with placeholder, allow_attachments, required or choices",
     "inputOnlyMode": "input is only allowed when mode is input",
     "inputNoDocument": "an input step cannot hand in a document",
@@ -2634,6 +2735,22 @@
     "copyEntry": "copy: {{entry}} {{reason}}",
     "setupCommand": "setup must be null or a command of at most {{max}} characters"
   },
+  "migration": {
+    "helperNotTrusted": "This version of Kettu carries no trusted checksum for the migration helper (kettu-migrate.mjs), so it does not download or run it. You can still import a migration folder or a Bot export (.zip).",
+    "helperAddressNotHttps": "The migration helper can only be downloaded from an https address. Check KETTU_MIGRATE_BASE_URL.",
+    "packageGone": "Kettu can no longer read the package you chose. Choose the file or folder again, then import it.",
+    "severalBots": "This package holds more than one Bot, in these folders: {{folders}}. Import each folder on its own.",
+    "isolatedHistoryMissing": "Its history could not be read from {{path}}, a folder no agent in Kettu uses. Add that folder as an agent, then run the migration again.",
+    "folderMissing": "Its folder no longer exists: {{path}}",
+    "noAgent": "No agent is turned on in Kettu. Turn one on, then import it again.",
+    "workspaceNotInPackage": "Its workspace files are not in this package. Import its own folder or .zip to bring them.",
+    "workspaceNotRestored": "Its workspace files could not be restored: {{reason}}",
+    "workspaceFull": "The workspace files are over the total size limit, so this file and those after it were not imported.",
+    "fileTooLarge": "The file is larger than {{mb}} MB.",
+    "scheduleUnsupported": "Kettu does not support its schedule: {{schedule}}",
+    "scriptProjectMissing": "Its project is not in Kettu: {{path}}",
+    "scriptInvalid": "Kettu cannot save this script: {{reason}}"
+  },
   "bot": {
     "mainChat": "Main chat",
     "export": {
@@ -2685,6 +2802,9 @@
         "paused": "{{name}} is paused.",
         "privateOnly": "{{name}} only takes private chats.",
         "unreachable": "Could not reach {{name}} right now. Look in Kettu.",
+        "hostOutdated": "Kettu on the other computer is too old, so the message was not delivered.",
+        "hostOffline": "The other computer is offline.",
+        "grantGone": "This work may no longer go on where it was.",
         "waitingOwner": "Waiting for my owner to decide in Kettu.",
         "more": "This is cut short; the rest is in Kettu.",
         "failed": "This did not finish. Look in Kettu.",
@@ -2715,5 +2835,9 @@
         "group": "{{channel}} group"
       }
     }
+  },
+  "modelProviders": {
+    "addressChanged": "The addresses of this provider just changed. Check them and try again.",
+    "keyUnconfirmed": "The address of {{name}} has changed, so its saved key is not used. Confirm the key or enter it again in Settings › Model providers."
   }
 }

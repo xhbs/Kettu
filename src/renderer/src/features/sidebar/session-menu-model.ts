@@ -24,6 +24,7 @@ export {
 export type SessionMenuItem =
   | 'stop'
   | 'retry'
+  | 'restart'
   | 'open'
   | 'pin'
   | 'pinProject'
@@ -123,7 +124,7 @@ export interface SessionMenuContext {
   canFork: boolean
   /** A pane shows the session already. */
   shown?: boolean
-  /** This session is the currently active session in front (hides Reference in conversation). */
+  /** This session is the currently active session in front (hides Mention in conversation). */
   current?: boolean
   place?: SessionMenuPlace
   /** Its folder is on this computer, which its file manager and editors open. */
@@ -152,6 +153,8 @@ export interface SessionMenuContext {
   botWorkVisibility?: BotWorkVisibility | null
   /** True when this Bot work session belongs to a registered project and can toggle visibility. */
   canToggleBotWorkVisibility?: boolean
+  /** Its agent can be restarted, or the menu says why not. */
+  restart?: boolean
   /** The More menu lists the project's scripts. */
   scripts?: boolean
 }
@@ -188,10 +191,12 @@ export function sessionMenuGroups(
     botWorkActive = false,
     botWorkVisibility = null,
     canToggleBotWorkVisibility = false,
+    restart = false,
     scripts = false,
   }: SessionMenuContext,
 ): SessionMenuItem[][] {
   const running = isRunning(summary)
+  const restartItem: SessionMenuItem[] = restart ? ['restart'] : []
   // Its parent archives and deletes a subagent, so its menu opens it, finds it, or stops it.
   // Keep destructive Stop out of the leading slot so touch long-press / More taps cannot hit it.
   if (summary.origin === 'subagent') {
@@ -218,6 +223,8 @@ export function sessionMenuGroups(
       : projectVisible
         ? ['moveToBotPrivate']
         : ['showInProject']
+    const unreadItem: SessionMenuItem[] =
+      projectVisible && summary.archivedAt == null ? ['unread'] : []
     const editItems: SessionMenuItem[] =
       projectVisible && rename ? ['rename', 'regenerateTitle'] : []
     const ending: SessionMenuItem[] = [
@@ -228,13 +235,13 @@ export function sessionMenuGroups(
     const groups: SessionMenuItem[][] =
       place === 'more'
         ? [
-            [...editItems, ...visibilityItem],
+            [...editItems, ...visibilityItem, ...restartItem],
             ['openInEditor', 'showInFolder'],
             ['copySessionId', 'exportConversation'],
             ending,
           ]
         : [
-            [...editItems, ...visibilityItem],
+            [...unreadItem, ...editItems, ...visibilityItem, ...restartItem],
             [
               ...(projectVisible && !current ? (['referenceInConversation'] as const) : []),
               ...(shown ? [] : (['openInSplit'] as const)),
@@ -261,7 +268,7 @@ export function sessionMenuGroups(
     const groups: SessionMenuItem[][] = [
       recovery,
       ['unread'],
-      ['copySessionId', 'exportConversation'],
+      ['copySessionId', 'exportConversation', ...restartItem],
       running ? ['stop'] : [],
     ]
     return groups.filter((group) => group.length > 0)
@@ -298,9 +305,7 @@ export function sessionMenuGroups(
       running ? ['stop'] : recovery,
       [...(pinItems.length > 1 ? (['pinMenu'] as const) : pinItems), 'unread', 'rename'],
       [
-        ...(topLevel && summary.origin === 'user' && !current
-          ? (['referenceInConversation'] as const)
-          : []),
+        ...(summary.origin === 'user' && !current ? (['referenceInConversation'] as const) : []),
         ...(shown ? [] : (['openInSplit'] as const)),
         ...((summary.prs?.length ?? (summary.pr ? 1 : 0)) > 0 ? (['pullRequest'] as const) : []),
         'showInFolder',
@@ -312,6 +317,7 @@ export function sessionMenuGroups(
         ...(worktreeItems.length > 0 ? (['worktreeMenu'] as const) : []),
         'copyMenu',
         'exportConversation',
+        ...restartItem,
       ],
       ['closeTerminals', ...(canArchive ? (['archive'] as const) : []), 'delete'],
     ]
@@ -336,7 +342,7 @@ export function sessionMenuGroups(
             ...(scripts ? (['projectScripts'] as const) : []),
             'closeTerminals',
           ],
-          ['copyResume', 'copySessionId', 'exportConversation'],
+          ['copyResume', 'copySessionId', 'exportConversation', ...restartItem],
           ending,
         ]
       : [
@@ -349,7 +355,7 @@ export function sessionMenuGroups(
             ...(subagents ? (['subagents'] as const) : []),
           ],
           [
-            ...(topLevel && summary.origin === 'user' && !current
+            ...(summary.origin === 'user' && !current
               ? (['referenceInConversation'] as const)
               : []),
             ...(shown ? [] : (['openInSplit'] as const)),
@@ -360,6 +366,7 @@ export function sessionMenuGroups(
             'copySessionId',
             'showInFolder',
             'exportConversation',
+            ...restartItem,
           ],
           ending,
         ]
@@ -453,12 +460,15 @@ export type MultiSessionMenuItem =
 
 export const MULTI_ACCELERATORS: Partial<Record<MultiSessionMenuItem, string>> = {
   stop: 'Mod+.',
+  read: 'U',
+  unread: 'U',
   archive: 'A',
 }
 
 /**
  * The menu for several sessions at once: only what applies to every one of them, so an item never
- * does something to a part of the selection and skips the rest.
+ * does something to a part of the selection and skips the rest. `isProjectBotWork` tells which are
+ * a Bot's work sessions shown in their project, which have an unread state of their own.
  */
 export function multiSessionMenuGroups(
   summaries: readonly (Pick<
@@ -466,12 +476,13 @@ export function multiSessionMenuGroups(
     'status' | 'parentId' | 'origin' | 'attention' | 'pinnedAt'
   > & {
     archivedAt?: number | null
+    manualUnread?: true
     pinScope?: SessionPinScope
     scratch?: boolean
     workPending?: boolean
     stillRunning?: SessionSummary['stillRunning']
   })[],
-  inFront: (index: number) => boolean = () => false,
+  isProjectBotWork: (index: number) => boolean = () => false,
   isActiveBotWork?: (index: number) => boolean,
 ): MultiSessionMenuItem[][] {
   const every = (test: (s: (typeof summaries)[number], index: number) => boolean) =>
@@ -486,11 +497,12 @@ export function multiSessionMenuGroups(
     canArchiveSession(isActiveBotWork?.(index) === true ? { ...s, activeBotRequest: true } : s),
   )
   const running = every(isRunning)
-  const reading: MultiSessionMenuItem[] = every((s) => s.attention === 'unread')
-    ? ['read']
-    : every((s, index) => s.attention !== 'unread' && !inFront(index))
-      ? ['unread']
-      : []
+  const unread = (s: (typeof summaries)[number]) =>
+    s.attention === 'unread' || s.manualUnread === true
+  const canMark = every(
+    (s, index) => s.origin !== 'subagent' && (s.origin !== 'bot_work' || isProjectBotWork(index)),
+  )
+  const reading: MultiSessionMenuItem[] = !canMark ? [] : every(unread) ? ['read'] : ['unread']
   const allProject =
     topLevel &&
     every((s) =>
@@ -520,11 +532,11 @@ export function multiSessionMenuGroups(
           : ['pin']
         : []
   const canReference = every(
-    (s) => s.parentId === null && (s.origin === 'user' || s.origin === 'bot_work'),
+    (s) => s.origin === 'user' || (s.origin === 'bot_work' && s.parentId === null),
   )
   const groups: MultiSessionMenuItem[][] = [
     canReference ? ['referenceInConversation'] : [],
-    own ? [...reading, ...pinning] : [],
+    [...reading, ...pinning],
     [
       ...(running ? (['stop'] as const) : []),
       ...(canArchive ? (['archive'] as const) : []),

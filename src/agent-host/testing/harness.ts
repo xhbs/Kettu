@@ -29,18 +29,20 @@ import {
 } from '@shared/thread'
 import { inProcessTransport } from '../acp/connection'
 import type { ExitInfo } from '../agent-process'
-import type { AgentLauncher, AgentTimings } from '../agents'
+import type { AgentLauncher, AgentTimings } from '../agent-manager/deps'
 import { detectAgent, fakeAgent } from '../catalog'
 import type { Env } from '../find-command'
 import type { GitServiceApi } from '../git/api'
 import { electronNodeRuntime } from '@shared/node-runtime'
-import { AgentHost, type HostOptions } from '../host'
+import { AgentHost } from '../host'
+import type { HostOptions } from '../host/options'
 import type { ProcessControl } from '../process-tree'
 import type { CacheTtlReader } from '../prompt-cache'
-import type { SessionTimings } from '../sessions'
+import type { SessionTimings } from '../sessions/deps'
 import type { RoutineTimings } from '../routines/manager'
 import type { RoutineClock } from '../routines/scheduler'
 import type { LogReader } from '../usage/model'
+import { isolateEnv } from './env'
 import type { FakeAppServer } from './fake-app-server'
 import type { TestPluginHost } from './plugin-host'
 import { tempFolder } from './temp'
@@ -323,9 +325,10 @@ export interface TestHostOptions {
   pluginHost?: boolean
   /** Optional mock OS system proxy resolver for proxy-fallback integration tests. */
   resolveSystemProxy?: HostOptions['resolveSystemProxy']
-  /** Optional mock fetch & release URL for external migration integration tests. */
+  /** Optional mock fetch, release URL & pinned helper for external migration integration tests. */
   migratorFetch?: HostOptions['migratorFetch']
   migratorReleaseBaseUrl?: HostOptions['migratorReleaseBaseUrl']
+  migratorPinned?: HostOptions['migratorPinned']
   /** Whether the test host models a desktop app with its own local main browser. */
   hasMainBrowser?: boolean
   /** The limits on the sessions agents start, the defaults unless given. */
@@ -349,11 +352,15 @@ export interface TestHost {
   stop(): Promise<void>
 }
 
-/** A whole agent host on a temp data directory, with the fake agent and no other agent found. */
+/**
+ * A whole agent host on a temp data directory, with the fake agent and no other agent found. That
+ * directory is the home folder too, and the developer's own variables are out of the environment.
+ */
 export async function startTestHost(options: TestHostOptions = {}): Promise<TestHost> {
   const dir = options.userDataPath ?? (await tempFolder('kettu-host-'))
   const project = options.projectDir ?? path.join(dir, 'project')
   await mkdir(project, { recursive: true })
+  isolateEnv(dir)
   const module = await loadFakeAgent()
   const base = options.launcher ?? inProcessLauncher(module, options.agentEnv)
   const launcher = options.fakeAppServer ? appServerLauncher(base, options.fakeAppServer) : base
@@ -426,6 +433,7 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
     ...(options.hasMainBrowser !== undefined ? { hasMainBrowser: options.hasMainBrowser } : {}),
     ...(options.resolveSystemProxy ? { resolveSystemProxy: options.resolveSystemProxy } : {}),
     ...(options.migratorFetch ? { migratorFetch: options.migratorFetch } : {}),
+    ...(options.migratorPinned ? { migratorPinned: options.migratorPinned } : {}),
     ...(options.migratorReleaseBaseUrl
       ? { migratorReleaseBaseUrl: options.migratorReleaseBaseUrl }
       : {}),

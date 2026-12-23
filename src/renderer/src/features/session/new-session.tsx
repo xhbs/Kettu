@@ -1,7 +1,5 @@
 import {
-  lazy,
   memo,
-  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -19,8 +17,11 @@ import {
   PlayIcon,
   SparklesIcon,
 } from '@hugeicons/core-free-icons'
+import { AnimatePresence } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
+import { lazyPart } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import { StarLine } from '@renderer/features/github-star/star-prompts'
 import type { KettuRole, Project, SessionSummary, StartNotice } from '@shared/agent-host'
 import type { BotView } from '@shared/bots'
@@ -43,6 +44,7 @@ import {
   WORKFLOW_PERMISSION_MODES,
   type WorkflowPermissionMode,
 } from '@shared/permission-modes'
+import { providerModelsCleared } from '@shared/providers'
 import type { AgentId, SessionProviderView, SlashCommand } from '@shared/thread'
 import {
   usableWorkflow,
@@ -117,6 +119,7 @@ import { isMod } from '@renderer/lib/platform'
 import { useClock, useNow } from '@renderer/lib/use-now'
 import { ThemeRegionBackground } from '@renderer/components/theme-region-background'
 import { cn } from '@renderer/lib/utils'
+import { rowGlide } from '@renderer/lib/row-glide'
 import { useAccountStore } from '@renderer/stores/account'
 import { draftAttachments, selectDraft, useAttachmentsStore } from '@renderer/stores/attachments'
 import { useBotsStore } from '@renderer/stores/bots'
@@ -167,6 +170,7 @@ import {
   useWorktreeChoice,
   worktreeRequest,
 } from '@renderer/stores/worktree-choice'
+import { readWorktreeSettings, worktreeSettingsSettled } from '@renderer/stores/worktree-settings'
 import {
   applyDefaultPaneAgent,
   chooseNewSessionBot,
@@ -210,7 +214,7 @@ import { StartStyles, TrayStyles } from './composer/affect-styles'
 import { COMPOSER_EDITOR_SIZE } from './composer/box-height'
 import { PromptBox, type SlashNote } from './composer/prompt-box'
 import { draftModelMentions } from './composer/model-mentions'
-import { draftSessionMentions } from './composer/session-mentions'
+import { draftSessionMentions, toastRemovedMentions } from './composer/session-mentions'
 import { PromptStashTray } from './composer/prompt-stash-tray'
 import { PromptStashTrigger } from './composer/prompt-stash-trigger'
 import { usePromptStash } from './composer/use-prompt-stash'
@@ -219,6 +223,8 @@ import { useBlockedEnter } from './composer/use-blocked-enter'
 import { useSlashCommands } from './composer/use-slash-commands'
 import { useBoxText, usePromptBox, type BoxText } from './composer/use-prompt-box'
 import { useStableCallback } from './composer/use-stable-callback'
+import { SharedAccountNotice } from './composer/cache-notice'
+import { useSharedAccount } from './composer/use-shared-account'
 import {
   buildBotTargetChange,
   buildHostTargetChange,
@@ -236,6 +242,7 @@ import { startNewSessionBotChat } from './new-session/send-bot-chat'
 import { SourceFolderMenu } from './new-session/source-folder-menu'
 import {
   clearOptionRefused,
+  dropPick,
   enterNewSession,
   leaveNewSession,
   noteActivity,
@@ -289,11 +296,12 @@ import {
   useWorkflowChoice,
   workflowDraftScopeKey,
 } from './new-session/workflow-choice'
+import { rolesReady } from './new-session/workflow-role-check'
 import { WorkflowComposerCap } from './new-session/workflow-composer-cap'
 import { ModeSwitch } from './new-session/mode-switch'
 import { runsSteps, workflowName } from './new-session/workflow-picks'
 
-const WorkflowLaunchCard = lazy(() =>
+const WorkflowLaunchCard = lazyPart(() =>
   import('./new-session/workflow-launch-card').then((m) => ({ default: m.WorkflowLaunchCard })),
 )
 import { WorktreeTrayTag } from './worktree/worktree-tag'
@@ -318,6 +326,8 @@ import { ColumnScroller } from './session-states'
 import { StatusGlint, TurnDots } from './turn-dots'
 import { useSessionView } from './use-thread'
 import { isPhoneWindow } from '@renderer/features/shell/narrow'
+
+const glidePickup = rowGlide('.kettu-pickup__row')
 
 function draftHoldsMessage(key: string): boolean {
   const live = draftAttachments(key)
@@ -411,6 +421,7 @@ export function NewSessionView({
   project,
   folder = null,
   noProject = false,
+  scratchFolder = null,
   hostId: chosenHost = null,
   parentId = null,
   botId = null,
@@ -421,6 +432,8 @@ export function NewSessionView({
   /** Chosen source folder within `project` when the project has multiple source folders. */
   folder?: string | null
   noProject?: boolean
+  /** The existing scratch folder a No project session starts in, in place of a new one. */
+  scratchFolder?: string | null
   /** The host chosen before a project, null for this computer; a project decides it once chosen. */
   hostId?: string | null
   /** A sub-session of that session, in its project. */
@@ -481,6 +494,7 @@ export function NewSessionView({
   const draftKey = newSessionDraftId({
     projectPath: startPath,
     noProject: noProject || !!parent?.scratch,
+    scratchFolder,
     hostId,
     parentId,
     botId: selectedBot?.id ?? null,
@@ -553,6 +567,7 @@ export function NewSessionView({
                   project={project}
                   folder={folder}
                   noProject={noProject}
+                  scratchFolder={scratchFolder}
                   parent={parent}
                   selectedBot={selectedBot}
                   draftBridge={draftBridge}
@@ -622,6 +637,7 @@ function DraftComposer({
   project,
   folder,
   noProject,
+  scratchFolder,
   parent,
   selectedBot,
   draftBridge,
@@ -636,6 +652,7 @@ function DraftComposer({
   project: Project | null
   folder: string | null
   noProject: boolean
+  scratchFolder: string | null
   parent: SessionSummary | undefined
   selectedBot: BotView | null
   /** Shared live text bridge so Pick up / StarLine hide in the same commit without re-rendering NewSessionView. */
@@ -1002,7 +1019,7 @@ function DraftComposer({
       return
     }
     let live = true
-    host('projects.worktreeSettings', { path: ownerProjectPath })
+    readWorktreeSettings(ownerProjectPath)
       .then((settings) => {
         if (!live) return
         keepWorktreeSettings(ownerProjectPath, settings)
@@ -1096,8 +1113,11 @@ function DraftComposer({
     [agentId, agentProviderConfig, hostProviders, agentMissingNativeSignIn],
   )
   // Display the active source; pass undefined (not null) to backend unless user explicitly chose official.
+  const draftCleared = hostProviders.some(
+    (p) => p.id === draftProvider?.providerId && providerModelsCleared(p),
+  )
   const effectiveDraftProvider =
-    agentOfficialDisabled && draftProvider === null ? undefined : draftProvider
+    draftCleared || (agentOfficialDisabled && draftProvider === null) ? undefined : draftProvider
   const displayProvider =
     effectiveDraftProvider !== undefined ? effectiveDraftProvider : defaultProviderView
   const providerArg: SessionProviderView | null | undefined =
@@ -1230,10 +1250,10 @@ function DraftComposer({
   useEffect(() => {
     prepareFor(
       !inBotMode && agentId && ready && agentsRead && !signIn
-        ? { hostId, agentId, projectPath, parentId }
+        ? { hostId, agentId, projectPath: projectPath ?? scratchFolder, parentId }
         : null,
     )
-  }, [inBotMode, hostId, agentId, ready, agentsRead, signIn, projectPath, parentId])
+  }, [inBotMode, hostId, agentId, ready, agentsRead, signIn, projectPath, scratchFolder, parentId])
 
   // Without a folder nothing is prepared, so an agent with no options cached reads them once, and
   // the menu lists its models before a project is chosen.
@@ -1301,6 +1321,7 @@ function DraftComposer({
       draftScopeKey,
     )
     const pins = filterStepPinsForWorkflow(scopedOverrides.stepPins, entry.workflow)
+    const stepRoles = filterStepPinsForWorkflow(scopedOverrides.stepRoles, entry.workflow)
     const { maxRounds, maxDurationMinutes, stepModelMode, autoPoolOverride } = scopedOverrides
     const currentDefaultStepAgent = useSettingsStore.getState().settings.workflow.defaultStepAgent
     const usesAutoMode =
@@ -1328,6 +1349,8 @@ function DraftComposer({
           options,
           ...(parent ? { from: { sessionId: parent.id } } : {}),
           ...(pins ? { stepOverrides: pins } : {}),
+          ...(stepRoles ? { stepRoles } : {}),
+          rolesChecked: true,
           stepModel,
           ...(permissionMode ? { permissionMode } : {}),
           ...(maxRounds !== undefined ? { maxRounds } : {}),
@@ -1368,7 +1391,7 @@ function DraftComposer({
   })()
   const rawMode = config?.find((o): o is SelectOption => o.category === 'mode' && isSelect(o))
 
-  const send = async () => {
+  const send = async ({ accountChecked = false } = {}) => {
     if (inBotMode && selectedBot) {
       if (!canSend || sending.current) return
       sending.current = true
@@ -1385,6 +1408,7 @@ function DraftComposer({
           attachments,
           artifacts,
           displaced,
+          onMentionsRemoved: (text) => box.update(text),
           onDraftMoved: () => {
             displacedRef.current = null
             editor.current?.setText('')
@@ -1405,6 +1429,9 @@ function DraftComposer({
     setSubmitting(true)
     box.setError(null)
     try {
+      if (!accountChecked && !(await sharedAccount.ready())) return
+      // A branch prefix still being saved names the branch only once the host has confirmed it.
+      if (workingPath) await worktreeSettingsSettled(ownerProjectPath)
       const providerEffortId = providerArg ? providerEffortOptionId(harnessOf(activeAgentId)) : null
       try {
         await settleOptions(
@@ -1479,6 +1506,17 @@ function DraftComposer({
         )
         if (resolvedPermission === undefined && rawMode && !(rawMode.id in kept)) {
           kept[rawMode.id] = rawMode.value
+        }
+        const planned = aiDraftReady ? aiDraft : null
+        const steps = planned?.workflow ?? workflow?.workflow
+        if (steps && draftScopeKey) {
+          const ready = await rolesReady({
+            hostId,
+            scopeKey: draftScopeKey,
+            workflow: steps,
+            source: planned ? { text: planned.yaml } : { workflowId: workflow!.id },
+          })
+          if (!ready) return
         }
         let targetEntry: WireWorkflowEntry | undefined = workflow
         if (aiDraftReady && aiDraft) {
@@ -1719,7 +1757,7 @@ function DraftComposer({
         role?.ref ?? null,
         hostId,
         paneId,
-        { draft: draftKey, text: baseText },
+        { draft: draftKey, text: baseText, ...(scratchFolder ? { scratchFolder } : {}) },
         providerArg,
       )
     } finally {
@@ -1727,6 +1765,13 @@ function DraftComposer({
       setSubmitting(false)
     }
   }
+
+  const sharedAccount = useSharedAccount({
+    hostId,
+    scope: draftKey,
+    agentId: inBotMode || providerArg ? null : agentId,
+    onContinue: () => void send({ accountChecked: true }),
+  })
 
   const blocked = inBotMode
     ? selectedBotAway
@@ -1795,6 +1840,7 @@ function DraftComposer({
         fromHostId: hostId,
         toDraftKey: nextTarget.draftKey,
         toHostId: nextTarget.hostId,
+        toBotId: change.botId ?? null,
         liveText: editor.current?.text() ?? box.source.text,
         displaced: displacedRef.current,
       })
@@ -1840,6 +1886,9 @@ function DraftComposer({
         }
       } else if (skippedLine) {
         toast(skippedLine, undefined, { tone: 'warning' })
+      }
+      if (result.withheldMentions && change.botId) {
+        toastRemovedMentions(result.withheldMentions, change.botId)
       }
     }
     requestAnimationFrame(() => editor.current?.focus())
@@ -2027,7 +2076,14 @@ function DraftComposer({
       setOption(hostId, targetAgentId, optId, optVal, { sendToPrepared })
     }
     const targetKey = `${hostId ?? ''}:${targetAgentId}`
+    const targetModelOptId =
+      targetAgentId === agentId
+        ? model?.id
+        : optionsOn(useAgentOptionsStore.getState(), hostId)[targetAgentId]?.config.find(
+            (o) => o.category === 'model',
+          )?.id
     if (selection.provider && selection.protocol) {
+      if (targetModelOptId) dropPick(hostId, targetAgentId, targetModelOptId)
       setDraftProviderState({
         key: targetKey,
         value: {
@@ -2040,12 +2096,6 @@ function DraftComposer({
       return
     }
     setDraftProviderState({ key: targetKey, value: null })
-    const targetModelOptId =
-      targetAgentId === agentId
-        ? model?.id
-        : optionsOn(useAgentOptionsStore.getState(), hostId)[targetAgentId]?.config.find(
-            (o) => o.category === 'model',
-          )?.id
     if (targetModelOptId) setOption(hostId, targetAgentId, targetModelOptId, selection.modelId)
     if (targetAgentId !== agentId) choose(targetAgentId)
   }
@@ -2082,6 +2132,11 @@ function DraftComposer({
         data-variant="new"
       >
         <ThemeRegionBackground region="composer" />
+        <AnimatePresence initial={false}>
+          {sharedAccount.notice && (
+            <SharedAccountNotice key="shared-account" {...sharedAccount.notice} />
+          )}
+        </AnimatePresence>
         <ChatComposer
           top={
             (workflowMode && taskPath && selection) ||
@@ -2389,7 +2444,7 @@ function DraftComposer({
       </div>
       {workflowMode && taskPath && (
         <div className="w-full">
-          <Suspense fallback={null}>
+          <PartBoundary>
             <WorkflowLaunchCard
               hostId={hostId}
               projectPath={taskPath}
@@ -2397,7 +2452,7 @@ function DraftComposer({
               sessionPick={sessionPick}
               onSelectChange={() => requestAnimationFrame(() => editor.current?.focus())}
             />
-          </Suspense>
+          </PartBoundary>
         </div>
       )}
       <div className="kettu-start__notes">
@@ -2727,7 +2782,7 @@ function PickUp({ hidden }: { hidden: boolean }) {
       className="kettu-pickup"
       data-hidden={hidden || undefined}
     >
-      <div className="kettu-pickup__body">
+      <div ref={glidePickup} className="kettu-pickup__body">
         <h2 id="new-session-pickup" className="kettu-pickup__label">
           {t('newSession.pickup.title')}
         </h2>

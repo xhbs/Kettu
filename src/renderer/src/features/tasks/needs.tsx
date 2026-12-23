@@ -74,8 +74,7 @@ function useTaskRequest(taskId: string) {
     setBusy(true)
     setError(null)
     try {
-      const view = await request()
-      useTasksStore.getState().receive(view, useTasksStore.getState().hosts[taskId] ?? null)
+      await useTasksStore.getState().request(taskHost(taskId), request)
       return true
     } catch (reason) {
       setError(errorMessage(reason))
@@ -438,7 +437,7 @@ function PersonCard({ view, roundId }: { view: TaskView; roundId: string }) {
               key={draft.id}
               title={draft.error}
               className={cn(
-                'inline-flex max-w-full items-center gap-1 rounded-md px-2 py-0.5 text-[11px]',
+                'inline-flex max-w-full items-center gap-1 rounded-md px-2 py-0.5 text-[calc(11px*var(--ui-scale))]',
                 draft.error
                   ? 'border border-danger/40 bg-(--danger-tint) text-danger'
                   : 'bg-subtle text-primary',

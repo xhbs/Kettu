@@ -29,7 +29,9 @@ export interface SessionImportInfo {
   sourceHarness?: HarnessId
   /** Original native session ID (preserved on fork, Tier B remote ID, or Tier C replica). */
   sourceSessionId?: string
-  /** Canonical config dir key of the source session when different from default. */
+  /** True for a copy made of the source session, which leaves the source itself to be imported. */
+  forked?: true
+  /** Canonical config dir key of the source session; absent means the harness's default one. */
   sourceConfigDir?: string
   /**
    * True for Tier B resumable placeholders (for example ZCode via `--resume`) where earlier
@@ -198,6 +200,13 @@ export interface DiscoveredImportSession {
   imported: boolean
   importedSessionId?: string | null
   importedProjectPath?: string | null
+  /**
+   * Shared by the sessions that are versions of one conversation, as rewinding or forking leaves
+   * them; absent for one without other versions, and from hosts that do not tell.
+   */
+  versionGroup?: string
+  /** True when the host has a newer version, even one this result left out. */
+  earlierVersion?: true
 }
 
 /** Aggregated project entry across discovered sessions, for project-grouped views and batch migration. */
@@ -234,6 +243,25 @@ export interface DiscoveryWarning {
   harnessId: HarnessId
   agentId?: AgentId | null
   message: string
+}
+
+/** Harnesses that open a session in any folder; the others find it only from its own. */
+const OPENS_IN_ANY_FOLDER: readonly HarnessId[] = ['antigravity', 'codex']
+
+/**
+ * The tier a session is imported with into No project, whose scratch folder is never the one the
+ * session had: a harness that would not find it there gets a copy of its history instead.
+ */
+export function noProjectImportTier(
+  session: Pick<
+    DiscoveredImportSession,
+    'harnessId' | 'tier' | 'cwd' | 'channel' | 'historyInOriginalTool'
+  >,
+): SessionImportTier {
+  const copyable = session.channel !== 'protocol' && !session.historyInOriginalTool
+  return copyable && session.cwd !== null && !OPENS_IN_ANY_FOLDER.includes(session.harnessId)
+    ? 'replica'
+    : session.tier
 }
 
 export interface DiscoverImportableParams {
@@ -339,7 +367,8 @@ export interface ImportReplicaPayload {
 /** Parameters for `sessions.import` (backwards-compatible with v1 `{ agentId, projectPath, acpSessionId, fork? }`). */
 export interface SessionImportParams {
   agentId: AgentId
-  projectPath?: string
+  /** Null: No project, in a scratch folder, as is a session that names no folder without one. */
+  projectPath?: string | null
   acpSessionId: string
   fork?: boolean
   /** Explicit import tier override; when omitted the host chooses the best supported tier. */
@@ -368,7 +397,7 @@ export interface SessionImportBatchItem {
   harnessId?: HarnessId
   agentId?: AgentId
   acpSessionId: string
-  projectPath?: string
+  projectPath?: string | null
   overrideCwd?: string
   configDir?: string | null
   fork?: boolean

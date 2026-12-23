@@ -43,6 +43,10 @@ export type SshProbeErrorCode =
   | 'connection_closed'
   | 'ssh_config_missing'
   | 'ssh_client_missing'
+  /** The server asked the user to sign in, which was not completed. */
+  | 'sign_in_needed'
+  /** The server did not accept what the user filled in. */
+  | 'sign_in_rejected'
   | 'unknown'
 export type SshKeyFileValidationStatus =
   | 'valid'
@@ -1140,7 +1144,10 @@ export function findSshServerBySelector(
   const byAlias = active.find((s) => s.alias.toLowerCase() === lower)
   if (byAlias) return byAlias
   const named = normalizeSshServerName(sel).toLowerCase()
-  const byName = active.find((s) => (s.name ?? '').trim().toLowerCase() === named)
+  // Control characters alone clean to nothing, which must not match a server without a name.
+  const byName = named
+    ? active.find((s) => (s.name ?? '').trim().toLowerCase() === named)
+    : undefined
   if (byName) return byName
   const byId = active.find((s) => s.id === sel)
   if (byId) return byId
@@ -1348,7 +1355,8 @@ export function findDuplicateSshServer(
   )
 }
 
-export type SshPasteLineStatus = 'ready' | 'missing_address' | 'invalid' | 'duplicate'
+export type SshPasteLineStatus =
+  'ready' | 'missing_address' | 'invalid' | 'duplicate' | 'name_taken'
 
 /** One line of the Add several list, as it was understood. */
 export interface SshPasteLine {
@@ -1364,7 +1372,8 @@ export interface SshPasteLine {
 
 /**
  * Reads the Add several list, one server per line: `name (optional), user@host:port`. The user
- * defaults to `defaultUser` and the port to 22. Blank lines and `#` comments are skipped.
+ * defaults to `defaultUser` and the port to 22. Blank lines and `#` comments are skipped. Names are
+ * checked as the vault will when the ready lines are saved in order, internal aliases included.
  */
 export function parseSshPasteList(
   text: string,
@@ -1373,6 +1382,13 @@ export function parseSshPasteList(
 ): SshPasteLine[] {
   const out: SshPasteLine[] = []
   const seen = new Map<string, string>()
+  const taken = new Set(
+    servers
+      .filter((s) => !s.deletedAt)
+      .flatMap((s) => [s.alias, (s.name ?? '').trim()])
+      .filter(Boolean)
+      .map((value) => value.toLowerCase()),
+  )
   const lines = text.replace(/\r/g, '').split('\n')
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i]!.trim()
@@ -1403,12 +1419,39 @@ export function parseSshPasteList(
       out.push({ ...base, status: 'duplicate', duplicateOf: sshServerDisplayName(existing) })
     } else if (seen.has(key)) {
       out.push({ ...base, status: 'duplicate', duplicateOf: seen.get(key) })
+    } else if (name && taken.has(name.toLowerCase())) {
+      out.push({ ...base, status: 'name_taken' })
     } else {
       seen.set(key, name || endpoint.host)
+      taken.add(generateSshServerAlias(endpoint.host, taken, endpoint.port).toLowerCase())
+      if (name) taken.add(name.toLowerCase())
       out.push({ ...base, status: 'ready' })
     }
   }
   return out
+}
+
+/**
+ * What stays in the Add several list after its ready lines were saved: the lines that failed or
+ * still need a fix, with each failure under its new line number. Added lines and servers already
+ * there go; empty text means nothing is left to do.
+ */
+export function remainingSshPasteList(
+  text: string,
+  parsed: readonly SshPasteLine[],
+  failed: ReadonlyMap<number, string>,
+): { text: string; errors: string[] } {
+  const open = parsed.filter(
+    (l) => failed.has(l.line) || (l.status !== 'ready' && l.status !== 'duplicate'),
+  )
+  const raw = text.replace(/\r/g, '').split('\n')
+  return {
+    text: open.map((l) => raw[l.line - 1]!.trim()).join('\n'),
+    errors: open.flatMap((l, i) => {
+      const message = failed.get(l.line)
+      return message === undefined ? [] : [`${i + 1}: ${message}`]
+    }),
+  }
 }
 
 /** Which servers use each saved login; a login no server uses maps to an empty list. */
@@ -1522,6 +1565,8 @@ export interface SshDraftProbeParams {
    * or Kettu's known_hosts, the probe stops before authentication and sends no secret.
    */
   trustedKey?: { algorithm: string; fingerprint: string }
+  /** Shows what the server asks only the user, like a one-time code, in the window that asks. */
+  signIn?: boolean
 }
 
 export interface SshDraftProbeResult {

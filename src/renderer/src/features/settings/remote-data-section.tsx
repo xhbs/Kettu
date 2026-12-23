@@ -388,7 +388,7 @@ export function PortDiscoveryRow() {
                       ) : (
                         <button
                           type="button"
-                          className="rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-muted"
+                          className="rounded px-1.5 py-0.5 text-[calc(11px*var(--ui-scale))] font-medium text-primary hover:bg-muted"
                           disabled={busy}
                           onClick={() => void handleOpenTunnel(entry.port)}
                         >
@@ -712,6 +712,7 @@ export function InboxConfirmRow() {
       <span className="ui-sg-label">
         <b>{t('remote.inbox.confirm.name')}</b>
         <small>{t('remote.inbox.confirm.description')}</small>
+        {snapshot.inbox.canAsk === false && <small>{t('remote.inbox.confirm.noApp')}</small>}
       </span>
       <span className="ui-sg-control">
         <ControlError error={error} />

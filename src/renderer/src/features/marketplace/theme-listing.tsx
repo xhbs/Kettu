@@ -54,7 +54,13 @@ import { checkCommunityListingUpdate } from './detail-update-check'
 import { formatPublisherLabel } from './discover-model'
 import type { NeedItem } from './item-page-model'
 import { ItemFactsStrip, ItemHero, type FactItem } from './item-page-parts'
-import { listingFacts, listingTextLanguages, listingReadme } from './item-page-facts'
+import {
+  linkFacts,
+  listingFacts,
+  listingLinks,
+  listingReadme,
+  listingTextLanguages,
+} from './item-page-facts'
 import { ListingReadme, ScreenshotsSection, WhatHappensSection } from './item-page-sections'
 import { publisherItem } from './published-keys'
 import { ReportDialog } from './report-dialog'
@@ -65,7 +71,7 @@ import {
   uninstallMarketplaceTheme,
   useMarketplaceThemeAction,
 } from './theme-hooks'
-import { useThemePreviewImage } from './theme-preview-image'
+import { useThemePreviewImages } from './theme-preview-image'
 import { ThemeStage } from './theme-stage'
 
 const formatRatio = (ratio: number) => (Math.floor(ratio * 100) / 100).toFixed(2)
@@ -197,21 +203,26 @@ export function ThemeListingPage({
             .map((part) => t(`marketplace:themes.parts.${part}`))
             .join(' · '),
         },
-        homepage: {
-          label: t('marketplace:itemPage.facts.fonts'),
-          value: hasCustomFonts
-            ? t('marketplace:itemPage.theme.fontsCustom')
-            : t('marketplace:itemPage.theme.fontsKeepsYours'),
-        },
       },
     },
     t,
   )
+  facts.push(
+    {
+      label: t('marketplace:itemPage.facts.fonts'),
+      value: hasCustomFonts
+        ? t('marketplace:itemPage.theme.fontsCustom')
+        : t('marketplace:itemPage.theme.fontsKeepsYours'),
+    },
+    ...linkFacts(listingLinks(listing), t),
+  )
   const readme = listingReadme(listing)
-  const localLight = useThemePreviewImage(installed?.id ?? null, installed?.theme, 'light')
-  const localDark = useThemePreviewImage(installed?.id ?? null, installed?.theme, 'dark')
-  const imageFor = (mode: ThemeMode): string | null =>
-    (mode === 'light' ? localLight : localDark) ?? themeImage
+  const previewImages = useThemePreviewImages(
+    installed?.id ?? null,
+    installed?.theme,
+    themeImage,
+    activeMode,
+  )
 
   const needs: NeedItem[] = [
     hasCss
@@ -373,7 +384,7 @@ export function ThemeListingPage({
         modes={supportedModes}
         mode={activeMode}
         onMode={setPickedMode}
-        imageFor={imageFor}
+        images={previewImages}
         colorsStyle={stageStyle}
       />
 

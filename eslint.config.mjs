@@ -7,6 +7,8 @@ import globals from 'globals'
 import tseslint from 'typescript-eslint'
 import kettu from './tools/lint/eslint-plugin.mjs'
 
+const LAZY_MESSAGE =
+  'Use lazyPart from @renderer/components/lazy-part: React keeps the fallback of its own lazy for 300 ms.'
 const SDK_MESSAGE = 'Load the SDK with loadClaudeSdk from src/agent-host/claude/sdk.ts.'
 const SDK_PATHS = [{ name: '@anthropic-ai/claude-agent-sdk', message: SDK_MESSAGE }]
 const SDK_PATTERNS = [{ group: ['@anthropic-ai/claude-agent-sdk/*'], message: SDK_MESSAGE }]
@@ -104,6 +106,15 @@ export default defineConfig([
           patterns: SDK_PATTERNS,
         },
       ],
+      // By syntax, since a restricted import name would also refuse `import * as React`.
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector:
+            "ImportDeclaration[source.value='react'] > ImportSpecifier[imported.name='lazy']",
+          message: LAZY_MESSAGE,
+        },
+      ],
     },
   },
   {
@@ -118,6 +129,28 @@ export default defineConfig([
       'kettu/no-unstable-store-selector': 'error',
       'kettu/no-hook-as-state': 'error',
     },
+  },
+  {
+    // A failed host request rejects with a plain object, so its text comes from errorMessage. The
+    // files left out meet only errors of their own work: workers, which cannot load it, the diagram
+    // and image renderers, and the smoke tests' console.
+    files: ['src/renderer/**/*.{ts,tsx}'],
+    ignores: [
+      '**/*.test.{ts,tsx}',
+      '**/*-worker.ts',
+      'src/renderer/src/smoke/**',
+      'src/renderer/src/features/session/markdown/mermaid-render.ts',
+      'src/renderer/src/features/session/composer/image-work.ts',
+    ],
+    plugins: { kettu },
+    rules: { 'kettu/no-raw-error-text': 'error' },
+  },
+  {
+    // A window outlives its page while it closes, and reading either once destroyed ends the app.
+    files: ['src/main/**/*.ts'],
+    ignores: ['src/main/live-contents.ts', '**/*.test.ts'],
+    plugins: { kettu },
+    rules: { 'kettu/no-unguarded-window-contents': 'error' },
   },
   {
     // shadcn/ui components export their variant helpers next to the component.

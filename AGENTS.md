@@ -21,8 +21,14 @@ Kettu is only a GUI: it implements no agent. It drives Claude Code through the C
 ### Interface
 
 - Design every state: loading (`Skeleton`), empty (`Empty`), error, and hover, focus, active and disabled.
-- Check every screen in both light and dark themes, at small and large window sizes.
+- Check every screen in both light and dark themes, at small and large window sizes, and with many items as well as few: lists, cards and graphs stay readable when they are full.
+- Everything follows the theme. Toasts, menus, popovers and floating bars are cards of the page in light and in dark, and their tokens have a value for each. A token belongs to the part it is named after: never borrow another part's token as a fixed color, since it changes with that part. The ink that stays dark in both themes is `--night`.
 - Take colors, radii, sizes and timings from the theme tokens in `src/renderer/src/styles/tokens.css` and `globals.css`; no raw colors or magic numbers. `pnpm lint` rejects a color literal outside the tokens.
+- The hover of a list glides. Rows that can be pointed at, in pages, tables, settings, menus and dialogs alike, share one fill that moves to the row under the pointer, and draw no hover background of their own. Use `attachGlideFill` (`src/renderer/src/lib/glide-fill.ts`), or `GlideList` or `useGlideRows` with `GlideHighlight` (`src/renderer/src/components`), and add no other implementation. Judge it in the running app, moving fast and slowly, since a screenshot does not show it.
+- Hover never shifts the layout, and nothing jumps in front of its neighbors.
+- Cards of one grid have one size, however long their text is: cut the text, never stretch the card.
+- A model provider can be added more than once, each with its own name, address and key. Having one never disables adding another.
+- Picking items from a list is shown by the row's or card's selected state, never by a column of checkboxes. A single yes or no is a switch.
 - Motion is purposeful and restrained, and always honors reduce-motion. Micro-interactions are CSS; Motion handles springs, layout, exits and gestures.
 - Respect platform conventions: macOS traffic lights and `Cmd` shortcuts, `Ctrl` on Windows and Linux.
 
@@ -65,7 +71,7 @@ Cline's `@cline/sdk` is no dependency either: the `cline` package Kettu installs
 | Terminal                    | xterm.js in the renderer, `node-pty` in the terminal host             |
 | Localization                | i18next with react-i18next, catalogs in `src/shared/locales`          |
 
-affectUI items come from its registry with `pnpm shadcn add @affectui/<item> -p src/renderer/src/components/affect`, which needs `AFFECTUI_TOKEN` for Pro items. Pro files keep the license notice at their top and are not under this project's license; change them only where wiring and translated copy need it, and point their color variables at the theme's tokens in `styles/affect.css`.
+affectUI items come from its registry with `pnpm shadcn add @affectui/<item> -p src/renderer/src/components/affect`, which needs `AFFECTUI_TOKEN` for Pro items. Pro files keep the license notice at their top and are not under this project's license; change them only where wiring and translated copy need it, and point their color variables at the theme's tokens in `styles/affect/`.
 
 Never add a library that overlaps one of these. The detailed usage rules are in [CONTRIBUTING.md](./CONTRIBUTING.md); read it before UI work.
 
@@ -146,10 +152,12 @@ Kettu drives agents that run shell commands, so these are not negotiable:
 
 - **Formatting**: Prettier (single quotes, no semicolons, 100 columns) and ESLint own the style; do not format against them.
 - **Imports**: use the `@renderer/*` and `@shared/*` aliases instead of deep relative paths.
+- **File size**: a source file has at most 2,000 lines. The files that already have more are listed in `tools/lint/file-size.json` with a number that only goes down; `pnpm lint` checks both. New code goes into a module of its own, in the folder beside the large file: `sessions/` for `sessions.ts`, `agent-manager/` for `agents.ts`, `host/` for `host.ts`, `styles/affect/` for the styles. A group of a manager's methods is a class that lists what it needs of the manager in an interface, as `src/agent-host/sessions/side-questions.ts` does. After moving code out of a listed file, run `node tools/lint/file-size.mjs --update`.
 - **Shared code**: `src/shared` is a workspace package that clients outside the browser and Node.js run too. It uses only the globals `src/shared/runtime.d.ts` declares, and `pnpm typecheck` checks it against them; its Node.js-only and page-only files are listed in its `tsconfig.json`.
 - **Comments**: English and ASCII only, and only when they say what the code cannot, such as the reason for a workaround or an edge case. No commented-out code.
 - **Dependencies**: ask the maintainer before adding any. Renderer-only libraries go in `devDependencies` because Vite bundles them; only modules a process loads at runtime instead of from the bundle, such as `node-pty` and `electron-updater`, go in `dependencies`. `pnpm shadcn add` installs into `dependencies`, so move what it adds.
 - **Docs**: `README.md` and `README.zh-CN.md` are kept in sync, and so are `ROADMAP.md` and `ROADMAP.zh-CN.md`; change both of a pair together. The README is for users; setup and commands live in `CONTRIBUTING.md`, and plans in the roadmap.
+- **Release notes**: the release notes dialog parses them, and an entry in any other form falls back to a plain list without areas. An entry is `- **Area** Name: one sentence (#N, thanks @login).` under `### New` and `### Improved`, and `- **Area** One sentence (#N, thanks @login).` under `### Fixed`; the Chinese ones, under `## 中文`, end in `（#N，感谢 @login）。`. A space follows the bold area, never a colon (not `**Area**:` or `**区域**：`). Areas are one short name as in the app, an entry says one thing, everyone outside the project who reported or built the change is credited on it, which gives the release its Contributors block, and both languages list the same entries, numbers and credits. `tools/contributors/release-notes.mjs` lists the credits. Check the notes with `node --no-warnings --experimental-transform-types tools/workflow/check-release-notes.mjs notes.md` before the release run, since the signed update files carry them and cannot be corrected later.
 - **Git**: Conventional Commits 1.0.0 in English, with an imperative subject of at most 50 characters and a body that explains why. No tool-generated trailers or attribution lines. Branches are `<type>/<issue>-<slug>` in kebab-case, such as `fix/123-model-menu-close`. A pull request's title follows the same subject rules, because the squash merge makes it the commit on `main`; its description is a sentence or two, `Closes #N` and how it was checked, with no headings.
 - **Language**: everything written into the repository is English (code, comments, commits, pull requests), except Chinese product copy, `README.zh-CN.md` and `ROADMAP.zh-CN.md`.
 

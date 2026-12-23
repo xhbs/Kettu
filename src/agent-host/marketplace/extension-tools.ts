@@ -30,7 +30,6 @@ import {
 } from '@shared/plugins'
 import type { ThemeMarketplaceInstallResult } from '@shared/themes'
 import type {
-  ApprovedWorkflowNotice,
   ExtensionChangeEntry,
   ExtensionChangeOutcome,
   ExtensionInstallPreview,
@@ -42,7 +41,7 @@ import type {
 } from '@shared/thread'
 import type { Caller } from '../artifacts/tools'
 import type { GateAction, GateDecision } from '../permission-gates'
-import type { AgentCall } from '../workflow/agent-approval'
+import type { AgentApproval, AgentCall } from '../workflow/agent-approval'
 import { githubSource } from './tarball'
 
 export const SEARCH_MARKETPLACE = 'search_marketplace'
@@ -305,6 +304,8 @@ export interface ExtensionToolsDeps {
   disabledBuiltinSkills(): readonly string[]
   /** Previews a local skill folder without writing anything to disk. */
   previewLocalSkill(folder: string): Promise<LocalSkillPreview>
+  /** Removes the copy a preview of a .zip left, when its skill is not installed. */
+  releaseLocalSkill(folder: string): Promise<void>
   /** Copies a skill into Kettu's store and returns the MarketSkill entry to persist. */
   addSkill(source: SkillSource): Promise<MarketSkill>
   /** Persists added or updated managed skills in settings and syncs skill links. */
@@ -346,7 +347,7 @@ export interface ExtensionToolsDeps {
     call: AgentCall,
     workflowIds: readonly string[],
     version: string | null,
-  ): Promise<ApprovedWorkflowNotice[]>
+  ): Promise<AgentApproval>
   /** Records a directly applied extension change in the thread with Undo snapshot. */
   recorded(
     sessionId: string,
@@ -1454,18 +1455,22 @@ export class ExtensionTools {
         consumed = true
         const installed = await this.deps.installPlugin(plan.token)
         const workflowIds = installed.kept.workflows
-        const approvedWorkflows =
+        const { approved: approvedWorkflows, held } =
           workflowIds.length > 0
             ? ((await this.deps.approvePluginWorkflows?.(
                 { sessionId, direct: approvesWorkflows },
                 workflowIds,
                 installed.contents.version,
-              )) ?? [])
-            : []
+              )) ?? { approved: [], held: [] })
+            : { approved: [], held: [] }
+        const heldNote =
+          held.length > 0
+            ? ` Workflows with problems were not approved, and any version approved before stays in use: ${held.join('; ')}.`
+            : ''
         const workflowNote =
           approvedWorkflows.length > 0
             ? ` Approved its workflows, as this session's mode lets it: ${approvedWorkflows.map((w) => `"${w.name}"`).join(', ')}.`
-            : workflowIds.length > 0
+            : workflowIds.length > 0 && held.length === 0
               ? ' Its workflows wait for the user to approve them in Marketplace before they can run.'
               : ''
         const needsSetup = missingSettings(installed).map((s) => s.key)
@@ -1482,6 +1487,7 @@ export class ExtensionTools {
             ? `Installed plugin "${installed.contents.title}" (id ${installed.id}).`
             : `Installed plugin "${installed.contents.title}" (id ${installed.id}); the user can undo this from the thread.`) +
           workflowNote +
+          heldNote +
           setupNote
         return {
           text,
@@ -1517,6 +1523,7 @@ export class ExtensionTools {
     const installed = this.deps.listSkills()
 
     let skillSource: SkillSource
+    let discard: (() => void) | undefined
     let preview: ExtensionInstallPreview
     let alwaysAsk: boolean
 
@@ -1651,7 +1658,20 @@ export class ExtensionTools {
         }
       } else {
         const localPreview = await this.deps.previewLocalSkill(source!)
+        if (localPreview.unpackedFrom !== undefined) {
+          discard = () => void this.deps.releaseLocalSkill(localPreview.path)
+        }
+        if (localPreview.needsName) {
+          discard?.()
+          throw new Refusal(
+            `Nothing was done: neither the name "${localPreview.displayName ?? ''}" in the skill's ` +
+              'SKILL.md nor its folder name can be made into a skill name of lowercase letters, ' +
+              'digits and hyphens. Ask the user to add the folder in the Marketplace, which lets ' +
+              'them type one.',
+          )
+        }
         if (localPreview.conflict) {
+          discard?.()
           throw new Refusal(
             `Nothing was done: a skill named "${localPreview.name}" is already installed ` +
               `(id ${localPreview.conflict.id}). Use ${SWITCH_EXTENSION} to manage it.`,
@@ -1664,11 +1684,11 @@ export class ExtensionTools {
           installedId: null,
           listingId: null,
           name: localPreview.name,
-          title: localPreview.name,
+          title: localPreview.displayName ?? localPreview.name,
           publisher: null,
           trust: 'external',
           sourceKind: 'local',
-          sourceLabel: localPreview.path,
+          sourceLabel: localPreview.unpackedFrom ?? localPreview.path,
           risk: 'caution',
           agents,
           ...(localPreview.allowedTools.length > 0
@@ -1683,6 +1703,7 @@ export class ExtensionTools {
       ask: { action: 'install', install: preview, items: [] },
       what: `install skill "${preview.title}"`,
       canDirect,
+      ...(discard ? { discard } : {}),
       apply: async (asked) => {
         const added = await this.deps.addSkill(skillSource)
         const finalSkill: MarketSkill = {
@@ -1695,7 +1716,10 @@ export class ExtensionTools {
           ...preview,
           installedId: finalSkill.id,
           name: finalSkill.name,
-          title: preview.sourceKind === 'kettu' ? preview.title : finalSkill.name,
+          title:
+            preview.sourceKind === 'kettu'
+              ? preview.title
+              : (finalSkill.displayName ?? finalSkill.name),
         }
         const text = asked
           ? `Installed skill "${finalSkill.name}" (id ${finalSkill.id}) for ${this.formatAgents(finalSkill.agents)}.`

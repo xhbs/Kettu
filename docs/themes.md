@@ -9,10 +9,11 @@ This reference documents the tokens and stable DOM selectors exposed by the Kett
 ## Precedence and Boundaries
 
 - **User font sizes stay user-owned**: Base prose size (`--prose-size`, `--thread-prose-size`) and base code size (`--text-code`, `--code-size`, `--code-size-offset`) are controlled exclusively by Settings > Appearance. Themes only adjust type-scale ratios, line heights, letter spacing, and font weights; switching themes never changes the user's chosen text size or code font size.
+- **Interface text size stays user-owned**: Settings > Appearance > Text sets the interface's base size (`--ui-px`, 12 to 16, default 13), and `--ui-scale` is its ratio to 13. Every interface text step, row, control, menu, and dialog width multiplies by `--ui-scale`. Themes cannot set either; the row, control, button, and card header heights a theme gives are its values at 13 px and scale with the rest. Theme CSS that sets its own pixel sizes should multiply them by `var(--ui-scale)`.
 - **Reduce motion wins over themes**: When the operating system enables `prefers-reduced-motion: reduce` or the user sets Settings > Appearance > Reduce motion to `always`, Kettu forces `--motion-scale: 0` and `--motion-none: on` with `!important` and disables JavaScript-driven transitions and animations.
 - **Reduce transparency wins over themes**: When the operating system enables `prefers-reduced-transparency: reduce`, Kettu forces every `--blur-*` token to `0px`, disables `backdrop-filter`, and flattens translucent sidebar, popover, and dialog backgrounds to opaque colors.
 - **Brand marks stay outside themes**: Kettu's app mark (`--app-mark`, `--app-mark-tile`, `--kettu-tile`) and each agent's brand colors (`--brand-*`) are intentionally excluded from `THEME_TOKENS` and `THEME_VALUE_TOKENS`.
-- **Trust surfaces stay in the built-in theme**: Permission and command approvals, install and publish confirmations, plugin permission consent, sign-in and secret entry, delete confirmations, update and install-source prompts, theme error notices, and "Restore default appearance" render in the built-in theme (following only light/dark color mode) inside an isolated Shadow DOM layer above anything themeable. Toasts and non-trust confirmations (archive, discard, undo, unsaved changes, and similar) render in the theme layer and take theme tokens, fonts, and `theme.css`.
+- **Trust surfaces stay in the built-in theme**: Permission and command approvals, install and publish confirmations, plugin permission consent, sign-in and secret entry, delete confirmations, update and install-source prompts, theme error notices, and "Restore default appearance" render in the built-in theme (following only light/dark color mode) inside an isolated Shadow DOM layer above anything themeable. Toasts and non-trust confirmations (archive, discard, undo, unsaved changes, and similar) render in the theme layer and take theme tokens, fonts, and `theme.css`. While a trust dialog is open, or a dialog holds an elevated trust card, toasts show above it in the built-in theme.
 - **All other interface colors derive from theme tokens**: Every other custom property in `tokens.css` is either a documented token in `THEME_TOKENS` / `THEME_VALUE_TOKENS` or derived from one via `color-mix()` or relative colors (`rgb(from ...)` / `oklch(from ...)`), enforced by `pnpm lint`. Palette-only themes therefore theme the whole interface cohesively without specifying every area token.
 - **Component slots fall back to the theme palette**: Every component-slot and area color token defaults to the semantic palette token it derives from, so themes that only define base palette tokens stay cohesive automatically.
 - **Mobile client compatibility**: Mobile clients ignore desktop/web-specific color tokens they do not consume (such as menu bar tray panel, embedded renderer, onboarding, or desktop pane tokens) and fall back to each platform's built-in colors.
@@ -46,22 +47,22 @@ Each key `<name>` in `THEME_VALUE_TOKENS` (`src/shared/theme-tokens.ts`) maps to
 
 ### Elevation and Shadows
 
-| Token                     | Kind     | Default (light)                                                          | Notes                               |
-| ------------------------- | -------- | ------------------------------------------------------------------------ | ----------------------------------- |
-| `elevation-card`          | `shadow` | `0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px rgb(0 0 0 / 5%)`             | Cards and flat raised containers    |
-| `elevation-control`       | `shadow` | `0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px rgb(0 0 0 / 5%)`             | Resting controls and inputs         |
-| `elevation-control-hover` | `shadow` | `0 1px 1px -1px rgb(0 0 0 / 12%), 0 1px 2px rgb(0 0 0 / 6%)`             | Hovered outline controls            |
-| `elevation-raised`        | `shadow` | `0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px rgb(0 0 0 / 5%)`             | Selected rows and raised pills      |
-| `elevation-float`         | `shadow` | `0 1px 2px rgb(0 0 0 / 5%), 0 10px 24px -10px rgb(0 0 0 / 14%)`          | Floating toolbars and composer lift |
-| `elevation-popover`       | `shadow` | `0 12px 28px -10px rgb(0 0 0 / 16%), 0 1px 2px rgb(0 0 0 / 5%)`          | Popovers, menus, and hover cards    |
-| `elevation-dialog`        | `shadow` | `0 24px 56px -16px rgb(0 0 0 / 22%), 0 1px 2px rgb(0 0 0 / 5%)`          | Dialogs and settings modal          |
-| `elevation-toast`         | `shadow` | `0 0 0 1px rgb(255 255 255 / 6%), 0 12px 30px -10px rgb(10 16 24 / 50%)` | Toast stack notifications           |
-| `elevation-primary`       | `shadow` | `0 2px 4px rgb(0 0 0 / 10%)`                                             | Primary action elevation            |
-| `elevation-thumb`         | `shadow` | `0 1px 3px rgb(0 0 0 / 22%)`                                             | Switch and slider thumb shadow      |
-| `elevation-sunk`          | `shadow` | `0 0 #0000`                                                              | Pressed or recessed controls        |
-| `elevation-sheet`         | `shadow` | `0 0 #0000`                                                              | Main workbench sheets               |
-| `elevation-tray-pop`      | `shadow` | `0 -14px 32px -16px rgb(0 0 0 / 22%)`                                    | Upward-expanding composer trays     |
-| `elevation-attention`     | `shadow` | `0 16px 36px -22px rgb(30 45 70 / 25%)`                                  | Attention and approval cards        |
+| Token                     | Kind     | Default (light)                                                 | Notes                               |
+| ------------------------- | -------- | --------------------------------------------------------------- | ----------------------------------- |
+| `elevation-card`          | `shadow` | `0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px rgb(0 0 0 / 5%)`    | Cards and flat raised containers    |
+| `elevation-control`       | `shadow` | `0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px rgb(0 0 0 / 5%)`    | Resting controls and inputs         |
+| `elevation-control-hover` | `shadow` | `0 1px 1px -1px rgb(0 0 0 / 12%), 0 1px 2px rgb(0 0 0 / 6%)`    | Hovered outline controls            |
+| `elevation-raised`        | `shadow` | `0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px rgb(0 0 0 / 5%)`    | Selected rows and raised pills      |
+| `elevation-float`         | `shadow` | `0 1px 2px rgb(0 0 0 / 5%), 0 10px 24px -10px rgb(0 0 0 / 14%)` | Floating toolbars and composer lift |
+| `elevation-popover`       | `shadow` | `0 12px 28px -10px rgb(0 0 0 / 16%), 0 1px 2px rgb(0 0 0 / 5%)` | Popovers, menus, and hover cards    |
+| `elevation-dialog`        | `shadow` | `0 24px 56px -16px rgb(0 0 0 / 22%), 0 1px 2px rgb(0 0 0 / 5%)` | Dialogs and settings modal          |
+| `elevation-toast`         | `shadow` | `0 0 0 1px rgb(0 0 0 / 10%), 0 12px 32px rgb(0 0 0 / 14%)`      | Toast stack notifications           |
+| `elevation-primary`       | `shadow` | `0 2px 4px rgb(0 0 0 / 10%)`                                    | Primary action elevation            |
+| `elevation-thumb`         | `shadow` | `0 1px 3px rgb(0 0 0 / 22%)`                                    | Switch and slider thumb shadow      |
+| `elevation-sunk`          | `shadow` | `0 0 #0000`                                                     | Pressed or recessed controls        |
+| `elevation-sheet`         | `shadow` | `0 0 #0000`                                                     | Main workbench sheets               |
+| `elevation-tray-pop`      | `shadow` | `0 -14px 32px -16px rgb(0 0 0 / 22%)`                           | Upward-expanding composer trays     |
+| `elevation-attention`     | `shadow` | `0 16px 36px -22px rgb(30 45 70 / 25%)`                         | Attention and approval cards        |
 
 ### Backdrop Blur
 
@@ -259,10 +260,10 @@ Kettu draws every scrollbar itself, the same on each platform: nothing at rest, 
 ### 12. Toasts
 
 - **Value tokens**:
-  - `elevation-toast` (`shadow`, default `0 0 0 1px rgb(255 255 255 / 6%), 0 12px 30px -10px rgb(10 16 24 / 50%)`)
+  - `elevation-toast` (`shadow`, default `0 0 0 1px rgb(0 0 0 / 10%), 0 12px 32px rgb(0 0 0 / 14%)`)
   - `blur-surface` (`length`, `0..40`, default `0`)
 - **Color tokens**: `toast` (fallback `bg-surface` when a theme defines `bg-surface`), `toast-foreground` (`text-primary`), `toast-success` (`success`), `toast-warning` (`warning`), `toast-info` (`info`), `toast-muted` (`text-tertiary`).
-- **Selectors**: `[data-kettu-slot="toast"]` (with `[data-toast-placement="bottom" | "top"]`). Toasts always sit below elevated inline trust cards in the Top Layer so themed toast CSS can never cover trust decisions.
+- **Selectors**: `[data-kettu-slot="toast"]` (with `[data-toast-placement="bottom" | "top"]`). Toasts show above every dialog. Themed toast CSS can never cover trust decisions: toasts sit below elevated inline trust cards on the page, and take the built-in theme over a trust dialog.
 
 ## Extended Color Tokens (Embedded Renderers and Interface Areas)
 

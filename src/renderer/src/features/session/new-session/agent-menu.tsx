@@ -22,6 +22,7 @@ import {
 } from '@shared/model-picker-fill'
 import {
   decodeProviderModelChoice,
+  effectiveDefaultSelection,
   encodeProviderModelChoice,
   isKettuManagedModelChoice,
   providerEffortOptionId,
@@ -30,10 +31,15 @@ import {
   type AgentProvidersConfig,
 } from '@shared/agent-providers'
 import { harnessOf } from '@shared/agents'
-import type { ModelProvider } from '@shared/providers'
+import {
+  defaultProviderModelId,
+  offeredProviderModels,
+  type ModelProvider,
+} from '@shared/providers'
 import { booleanConfigValue, type AgentId, type ConfigOption } from '@shared/thread'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { AgentMarkHost } from '@renderer/components/agents/agent-mark-host'
+import { ChooseModelsRows } from '@renderer/components/providers/choose-models'
 import { SegmentedControl } from '@renderer/components/segmented-control'
 import { Button } from '@renderer/components/ui/button'
 import {
@@ -72,10 +78,11 @@ import {
   splitChoiceName,
 } from '@renderer/features/session/composer/model-list'
 import { ModelMark, ProviderModelMark } from '@renderer/features/session/composer/model-mark'
+import { useOptionNames } from '@renderer/features/session/composer/option-names'
 import { SwitchRows } from '@renderer/features/session/composer/switch-rows'
 import { harnessProblem } from '@renderer/features/agents/harness-problem'
 import { FixButton } from '@renderer/features/agents/fix-button'
-import { fixAction } from '@renderer/features/agents/problem-fix'
+import { fixAction, foundBinaryAction } from '@renderer/features/agents/problem-fix'
 import { listedInstalled } from '@renderer/features/agents/readiness'
 import { Ring } from '@renderer/features/session/composer/usage'
 import { planReset } from '@renderer/features/sidebar/plan-usage'
@@ -99,6 +106,7 @@ import {
   type OptionValues,
 } from '@renderer/stores/agent-options'
 import {
+  clearedBoundProvidersFor,
   usableBoundProvidersFor,
   useHostModelProviders,
   type UsableBoundProvider,
@@ -126,6 +134,7 @@ import {
   officialAgentLists,
   parseItemKey,
   preparedConfig,
+  withOwnModels,
   resolveProviderChoiceEffortLabel,
   resolveProviderChoiceLabel,
   startConfig,
@@ -264,6 +273,8 @@ export function AgentMenu({
         officialDisabled: boolean
         usableBound: UsableBoundProvider[]
         hasBoundProvider: boolean
+        cleared: ModelProvider[]
+        defaultSelection: AgentProvidersConfig['defaultSelection']
         noModelSources: boolean
       }
     >()
@@ -281,6 +292,10 @@ export function AgentMenu({
         officialDisabled,
         usableBound,
         hasBoundProvider,
+        cleared: providerCapable
+          ? clearedBoundProvidersFor(status.harnessId, cfg, hostProviders)
+          : [],
+        defaultSelection: effectiveDefaultSelection(cfg, hostProviders),
         noModelSources: officialDisabled && !hasBoundProvider,
       })
     }
@@ -303,7 +318,7 @@ export function AgentMenu({
         const live = preparedFor({ prepared }, hostId, status.id)?.summary?.prepared
         if (live) {
           base = preparedConfig(
-            live.config,
+            withOwnModels(live.config, entry),
             entry?.levels ?? {},
             own,
             entry?.noLevels,
@@ -324,9 +339,7 @@ export function AgentMenu({
 
       const providerChoices: NonNullable<ConfigOption['choices']> = []
       for (const { provider, binding } of usableBound) {
-        const available = provider.models.filter((m) => !m.missingUpstream)
-        const enabled = available.filter((m) => m.enabled)
-        const candidates = enabled.length > 0 ? enabled : available
+        const candidates = offeredProviderModels(provider)
         const list =
           candidates.length > 0
             ? candidates
@@ -352,8 +365,14 @@ export function AgentMenu({
           : modelOptId !== 'model' && typeof own?.model === 'string'
             ? (own.model as string)
             : null
+      // A model picked here earlier goes with its provider's other models once all are unticked; a
+      // caller's own value and a running session's model stay.
+      const pickCleared =
+        rawOwnModel !== null &&
+        !(status.id === agentId && (values || liveOwn)) &&
+        info?.cleared.some((p) => p.id === decodeProviderModelChoice(rawOwnModel)?.providerId)
       const activeVal =
-        rawOwnModel ??
+        (pickCleared ? null : rawOwnModel) ??
         (liveOwn && status.id === agentId && typeof rawModelOpt?.value === 'string'
           ? rawModelOpt.value
           : null)
@@ -372,16 +391,14 @@ export function AgentMenu({
       }
 
       const defaultProviderValue = (() => {
-        const def = info?.config?.defaultSelection
+        const def = info?.defaultSelection
         if (def?.kind === 'provider') {
           const bound = usableBound.find((item) => item.provider.id === def.providerId)
           if (bound) {
             const preferredModel =
               def.model?.trim() ||
               bound.binding.mainModel?.trim() ||
-              bound.provider.models.find((m) => m.enabled && !m.missingUpstream)?.id ||
-              bound.provider.models.find((m) => !m.missingUpstream)?.id ||
-              ''
+              defaultProviderModelId(bound.provider)
             if (preferredModel) {
               const encoded = encodeProviderModelChoice(bound.provider.id, preferredModel)
               if (providerChoices.some((c) => c.value === encoded)) return encoded
@@ -460,9 +477,7 @@ export function AgentMenu({
           activeVal ??
           (officialDisabled
             ? (defaultProviderValue ?? '')
-            : !liveOwn &&
-                info?.config?.defaultSelection?.kind === 'provider' &&
-                defaultProviderValue
+            : !liveOwn && info?.defaultSelection?.kind === 'provider' && defaultProviderValue
               ? defaultProviderValue
               : opt.value)
         return {
@@ -977,6 +992,7 @@ export function AgentMenu({
                     config={shown ? (configs.get(shown) ?? null) : null}
                     officialDisabled={shownInfo?.officialDisabled === true}
                     hasBoundProvider={shownInfo?.hasBoundProvider === true}
+                    cleared={shownInfo?.cleared ?? []}
                     providerById={providerById}
                     agentSupportsEffort={Boolean(
                       shownStatus &&
@@ -1128,7 +1144,11 @@ function resolveButtonLabels({
   fallbackConfig: readonly ConfigOption[] | null | undefined
   values?: OptionValues
   providers: readonly ModelProvider[]
-}): { modelName: string | null; shownModelName: string | null; levelName: string | null } {
+}): {
+  modelName: string | null
+  shownModelName: string | null
+  level: { value: string; name: string } | null
+} {
   const activeConfig = config ?? fallbackConfig
   const model = activeConfig?.find((o) => o.category === 'model')
   const fallbackModel = fallbackConfig?.find((o) => o.category === 'model')
@@ -1163,16 +1183,19 @@ function resolveButtonLabels({
     shownModelName = resolvedChoice ? splitChoiceName(resolvedChoice)[1] : modelName
   }
 
-  let levelName = isSelect(effort) ? shownLevel(effort, String(effort.value)) : null
-  if (!levelName && agentId && rawModelVal && providerLabel) {
+  let level: { value: string; name: string } | null = isSelect(effort)
+    ? shownLevel(effort, String(effort.value))
+    : null
+  if (!level && agentId && rawModelVal && providerLabel) {
     const effortId = providerEffortOptionId(harnessOf(agentId))
     const rawEffort =
       effortId && typeof values?.[effortId] === 'string' ? (values[effortId] as string) : null
     if (rawEffort) {
-      levelName = resolveProviderChoiceEffortLabel(agentId, rawModelVal, rawEffort, providers)
+      const name = resolveProviderChoiceEffortLabel(agentId, rawModelVal, rawEffort, providers)
+      if (name) level = { value: rawEffort, name }
     }
   }
-  return { modelName, shownModelName, levelName }
+  return { modelName, shownModelName, level }
 }
 
 /** What the composer's button shows: the agent, the model it starts with and the level. */
@@ -1194,6 +1217,7 @@ function AgentButtonLabel({
   emptyLabel?: ReactNode
 }) {
   const { t } = useTranslation('session')
+  const names = useOptionNames()
   const start = useStartConfig(agentId, values, hostId)
   if (!agentId) {
     return (
@@ -1202,7 +1226,7 @@ function AgentButtonLabel({
       )
     )
   }
-  const { modelName, shownModelName, levelName } = resolveButtonLabels({
+  const { modelName, shownModelName, level } = resolveButtonLabels({
     agentId,
     config: resolvedConfig ?? liveConfig,
     fallbackConfig: liveConfig ?? start,
@@ -1221,7 +1245,7 @@ function AgentButtonLabel({
           {shownModelName}
         </span>
       )}
-      {levelName && <span className="shrink-0 text-secondary">{levelName}</span>}
+      {level && <span className="shrink-0 text-secondary">{names.level(level)}</span>}
     </>
   )
 }
@@ -1243,8 +1267,9 @@ function ModelButtonLabel({
   hostId: string | null
 }) {
   const { t } = useTranslation('session')
+  const names = useOptionNames()
   const start = useStartConfig(agentId, values, hostId)
-  const { modelName, shownModelName, levelName } = resolveButtonLabels({
+  const { modelName, shownModelName, level } = resolveButtonLabels({
     agentId,
     config: resolvedConfig ?? liveConfig,
     fallbackConfig: liveConfig ?? start,
@@ -1256,7 +1281,7 @@ function ModelButtonLabel({
       <span className="min-w-0 truncate text-secondary" title={modelName ?? undefined}>
         {shownModelName ?? t('newSession.modelMenu.model')}
       </span>
-      {levelName && <span className="shrink-0">{levelName}</span>}
+      {level && <span className="shrink-0">{names.level(level)}</span>}
     </>
   )
 }
@@ -1388,6 +1413,7 @@ function Pane({
   config,
   officialDisabled,
   hasBoundProvider,
+  cleared,
   providerById,
   agentSupportsEffort,
   loaded,
@@ -1411,6 +1437,8 @@ function Pane({
   config: ConfigOption[] | null
   officialDisabled: boolean
   hasBoundProvider: boolean
+  /** The bound providers whose models the user unticked. */
+  cleared: readonly ModelProvider[]
   providerById: ReadonlyMap<string, ModelProvider>
   /** Whether the agent supports adjustable effort on at least some models. */
   agentSupportsEffort: boolean
@@ -1481,8 +1509,10 @@ function Pane({
       )
     } else if (need === 'blocked') {
       const problem = harnessProblem(status)
+      const useFound = foundBinaryAction(status, hostId)
       notice = problem && (
         <Notice text={problem.text} tone="danger">
+          {useFound && <FixButton action={useFound} />}
           {hostId === null && problem.fix && (
             <FixButton action={fixAction(status, problem.fix, hostId, onLeave)} />
           )}
@@ -1528,7 +1558,11 @@ function Pane({
               {tc('agentPicker.noModelSourcesTitle', { agent: name })}
             </p>
             <p className="text-xs leading-relaxed text-muted-foreground">
-              {tc('agentPicker.noModelSourcesDesc')}
+              {tc(
+                cleared.length > 0
+                  ? 'agentPicker.noModelsTickedDesc'
+                  : 'agentPicker.noModelSourcesDesc',
+              )}
             </p>
           </div>
           {hostId === null && (
@@ -1648,10 +1682,10 @@ function Pane({
           ))}
         </div>
       ) : (
-        <div className="relative min-h-0 scroll-fade-y-overlay [--scroll-fade-bg:var(--popover)]">
+        <div className="relative flex min-h-0 flex-col scroll-fade-y-overlay [--scroll-fade-bg:var(--popover)]">
           <ComboboxList
             ref={listRef}
-            className="max-h-72 scroll-py-0 p-0 [scroll-timeline:--scroll-fade-y_y]"
+            className="max-h-72 min-h-0 scroll-py-0 p-0 [scroll-timeline:--scroll-fade-y_y]"
           >
             {(group: MenuGroup) => (
               <ModelGroup
@@ -1667,6 +1701,7 @@ function Pane({
           </ComboboxList>
         </div>
       )}
+      {!searching && <ChooseModelsRows providers={cleared} hostId={hostId} onLeave={onLeave} />}
       {searching && groups.length === 0 && (
         <p className="px-2 py-5 text-center text-small text-muted-foreground">
           {t('newSession.agentMenu.noMatch')}
@@ -1687,7 +1722,7 @@ function Pane({
                 <div className="flex h-7 items-center justify-between gap-2 px-2 text-xs">
                   <span className="font-medium text-muted-foreground">{tc('controls.effort')}</span>
                   <span
-                    className="min-w-0 truncate text-[11px] text-muted-foreground"
+                    className="min-w-0 truncate text-[calc(11px*var(--ui-scale))] text-muted-foreground"
                     title={tc('controls.effortUnsupportedHint')}
                   >
                     {tc('controls.effortUnsupported')}
@@ -1719,6 +1754,7 @@ function Pane({
 /** A model-config select (such as Codex Speed tiers) as a segmented row under the model list. */
 function PaneSelect({ option, onPick }: { option: SelectOption; onPick: (value: string) => void }) {
   const labelId = useId()
+  const names = useOptionNames()
   const value = String(option.value)
   const active = option.choices.find((c) => c.value === value)
   return (
@@ -1727,7 +1763,7 @@ function PaneSelect({ option, onPick }: { option: SelectOption; onPick: (value: 
         id={labelId}
         className="flex h-7 items-center px-2 text-xs font-medium text-muted-foreground"
       >
-        {option.name}
+        {names.option(option)}
       </div>
       <div className="px-2 pt-0.5 pb-1.5">
         <SegmentedControl
@@ -1739,7 +1775,7 @@ function PaneSelect({ option, onPick }: { option: SelectOption; onPick: (value: 
           itemClassName="px-1.5"
         />
         {active?.description && (
-          <p className="mt-1 truncate px-0.5 text-[11px] text-muted-foreground">
+          <p className="mt-1 truncate px-0.5 text-[calc(11px*var(--ui-scale))] text-muted-foreground">
             {active.description}
           </p>
         )}
@@ -1750,23 +1786,22 @@ function PaneSelect({ option, onPick }: { option: SelectOption; onPick: (value: 
 
 /** The shown agent's effort as segments, as the composer's model menu has it. */
 function PaneEffort({ effort, onPick }: { effort: SelectOption; onPick: (value: string) => void }) {
-  const { t } = useTranslation('composer')
+  const names = useOptionNames()
   const labelId = useId()
   const { stops, shown } = dialStops(effort, String(effort.value))
-  const label = effort.name || t('controls.effort')
   return (
     <div>
       <div
         id={labelId}
         className="flex h-7 items-center px-2 text-xs font-medium text-muted-foreground"
       >
-        {label}
+        {names.effort}
       </div>
       <div className="px-2 pt-0.5 pb-1.5">
         <SegmentedControl
           aria-labelledby={labelId}
           value={shown ?? ''}
-          segments={stops.map((s) => ({ value: s.value, label: s.name }))}
+          segments={stops.map((s) => ({ value: s.value, label: names.level(s) }))}
           onChange={onPick}
           wrap
           className="w-full"
@@ -1884,7 +1919,7 @@ export function ModelGroup({
                 role="presentation"
                 data-provider-group={read.provider}
                 title={read.provider}
-                className="truncate px-2 pt-2 pb-0.5 text-[10px] leading-4 font-medium tracking-[0.5px] text-muted-foreground uppercase"
+                className="truncate px-2 pt-2 pb-0.5 text-[calc(10px*var(--ui-scale))] leading-4 font-medium tracking-[0.5px] text-muted-foreground uppercase"
               >
                 {read.provider}
               </div>

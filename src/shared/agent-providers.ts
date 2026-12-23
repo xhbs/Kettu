@@ -4,9 +4,11 @@
 import { canonicalClaudeModel, harnessOf } from './agents'
 import { carriedEffort, modelHasNoLevels } from './effort'
 import {
+  defaultProviderModelId,
   isLoopbackUrl,
   modelProtocols,
   PROVIDER_PROTOCOLS,
+  providerModelsCleared,
   providerProtocols,
   splitGeminiEndpoint,
   type DiscoveredConfigProvider,
@@ -16,6 +18,7 @@ import {
   type ProviderBalanceSpec,
   type ProviderEndpoints,
   type ProviderModel,
+  type ProviderModelSelection,
   type ProviderProtocol,
   type ProviderProtocolTestResult,
   type ProviderStatus,
@@ -790,13 +793,25 @@ export function resolveProviderRoute(
   }
 }
 
-/** Returns whether `agent` has at least one bound provider with a usable route. */
+/** The agent's default source, left out when it is a provider that offers no model any more. */
+export function effectiveDefaultSelection(
+  config: AgentProvidersConfig | null | undefined,
+  providers: readonly (Pick<ModelProvider, 'id'> & Partial<ProviderModelSelection>)[],
+): AgentProvidersConfig['defaultSelection'] {
+  const selection = config?.defaultSelection
+  if (selection?.kind !== 'provider') return selection
+  const provider = providers.find((p) => p.id === selection.providerId)
+  return provider && providerModelsCleared(provider) ? undefined : selection
+}
+
+/** Returns whether `agent` has at least one bound provider with a usable route and a model. */
 export function hasUsableBoundProvider(
   agent: AgentId | HarnessId,
   config: Pick<AgentProvidersConfig, 'bindings'> | null | undefined,
-  providers: readonly (Pick<ModelProvider, 'id' | 'endpoints'> & {
-    status?: Pick<ProviderStatus, 'protocols'> | null
-  })[],
+  providers: readonly (Pick<ModelProvider, 'id' | 'endpoints'> &
+    Partial<ProviderModelSelection> & {
+      status?: Pick<ProviderStatus, 'protocols'> | null
+    })[],
 ): boolean {
   const harnessId = harnessOf(agent)
   if (!supportsModelProviders(harnessId)) return false
@@ -804,7 +819,7 @@ export function hasUsableBoundProvider(
   const byId = new Map(providers.map((provider) => [provider.id, provider]))
   for (const binding of config.bindings) {
     const provider = byId.get(binding.providerId)
-    if (!provider) continue
+    if (!provider || providerModelsCleared(provider)) continue
     if (resolveProviderRoute(harnessId, provider, binding).kind !== 'unavailable') {
       return true
     }
@@ -899,12 +914,15 @@ export function isProviderKeyQuota(
   return balanceSpec?.reader === 'new-api' || balanceSpec?.reader === 'sub2api'
 }
 
-/** Format a provider balance in its own currency without exchange conversion. */
+/**
+ * Format a provider balance in its own currency without exchange conversion. One whose last read
+ * failed keeps the amount read before, so show when that was beside it.
+ */
 export function formatProviderBalance(
   balance: ProviderBalance | null | undefined,
   unlimitedLabel?: string,
 ): string | null {
-  if (!balance || balance.error) return null
+  if (!balance) return null
   if (balance.unlimited) return unlimitedLabel ?? '∞'
   if (balance.total === null || !Number.isFinite(balance.total)) return null
   const code = balance.currency.trim().toUpperCase()
@@ -942,18 +960,50 @@ export function decodeProviderModelChoice(
   }
 }
 
+/**
+ * Points every reference to a model provider in stored data at its new id: `providerId` fields and
+ * encoded model choices. Returns `value` itself when it holds none.
+ */
+export function moveProviderRefs<T>(value: T, fromId: string, toId: string): T {
+  const fromPrefix = encodeProviderModelChoice(fromId, '')
+  const visit = (node: unknown): unknown => {
+    if (typeof node === 'string') {
+      return node.startsWith(fromPrefix)
+        ? encodeProviderModelChoice(toId, node.slice(fromPrefix.length))
+        : node
+    }
+    if (Array.isArray(node)) {
+      const next = node.map(visit)
+      return next.some((item, index) => item !== node[index]) ? next : node
+    }
+    if (typeof node !== 'object' || node === null) return node
+    let changed = false
+    const next: Record<string, unknown> = {}
+    for (const [key, item] of Object.entries(node)) {
+      next[key] = key === 'providerId' && item === fromId ? toId : visit(item)
+      if (next[key] !== item) changed = true
+    }
+    return changed ? next : node
+  }
+  return visit(value) as T
+}
+
 const HERMES_KETTU_MODEL_PREFIX = 'custom:kettu:'
+/** The one model in the config of a Kimi Code process that runs on a model provider. */
+export const KIMI_KETTU_MODEL = 'kettu-model'
 
 /**
  * Whether a raw model identifier comes from a Kettu-managed synthetic provider injection
  * (e.g. `kettu_*` for Pi/OpenCode/Codex/DeepSeek, `custom:kettu:*` for Hermes, `custom:kettu`
- * for Junie/ZCode, `custom:kettu-*` for Droid) rather than an agent's own native catalog.
+ * for Junie/ZCode, `custom:kettu-*` for Droid, `kettu-model` for Kimi Code) rather than an
+ * agent's own native catalog.
  */
 export function isKettuManagedModelValue(value: string): boolean {
   const lower = value.trim().toLowerCase()
   return (
     lower.startsWith('kettu_') ||
     lower === 'custom:kettu' ||
+    lower === KIMI_KETTU_MODEL ||
     lower.startsWith(HERMES_KETTU_MODEL_PREFIX) ||
     lower.startsWith('custom:kettu-')
   )
@@ -1788,7 +1838,10 @@ export function resolveSideChatEffort({
   }
 }
 
-type ProviderRouteCandidate = Pick<ModelProvider, 'id' | 'endpoints' | 'models'> & {
+type ProviderRouteCandidate = Pick<
+  ModelProvider,
+  'id' | 'endpoints' | 'models' | 'modelsPicked'
+> & {
   status?: Pick<ProviderStatus, 'protocols'> | null
 }
 
@@ -1799,18 +1852,12 @@ function pickBindingProviderView(
   preferredModel?: string | null,
 ): SessionProviderView | null {
   const provider = providers.find((p) => p.id === binding.providerId)
-  if (!provider) return null
+  if (!provider || providerModelsCleared(provider)) return null
   const route = resolveProviderRoute(harnessId, provider, binding)
   const protocol = routeUpstreamProtocol(route)
   if (!protocol) return null
-  const available = provider.models.filter((m) => !m.missingUpstream)
   const model =
-    preferredModel?.trim() ||
-    binding.mainModel?.trim() ||
-    available.find((m) => m.enabled)?.id ||
-    available[0]?.id ||
-    provider.models[0]?.id ||
-    ''
+    preferredModel?.trim() || binding.mainModel?.trim() || defaultProviderModelId(provider)
   if (!model) return null
   return { providerId: provider.id, protocol, model }
 }
@@ -1833,7 +1880,7 @@ export function resolveAgentDefaultProviderView({
 }): SessionProviderView | null {
   if (!harnessId || !supportsModelProviders(harnessId)) return null
   if (!providerConfig || providerConfig.bindings.length === 0) return null
-  const def = providerConfig.defaultSelection
+  const def = effectiveDefaultSelection(providerConfig, providers)
   if (def?.kind === 'provider') {
     const binding = providerConfig.bindings.find((b) => b.providerId === def.providerId)
     const picked = binding
@@ -1927,14 +1974,15 @@ export function resolveBotActiveProvider({
     : providerConfig.bindings
   for (const binding of orderedBindings) {
     const provider = providers.find((p) => p.id === binding.providerId)
-    if (!provider || !provider.models.some((m) => m.id === trimmed)) continue
+    if (!provider || providerModelsCleared(provider)) continue
+    if (!provider.models.some((m) => m.id === trimmed)) continue
     const protocol = routeUpstreamProtocol(resolveProviderRoute(harnessId, provider, binding))
     if (protocol) return { providerId: provider.id, protocol, model: trimmed }
   }
   if (officialDisabled || missingNativeSignIn) {
     for (const binding of orderedBindings) {
       const provider = providers.find((p) => p.id === binding.providerId)
-      if (!provider) continue
+      if (!provider || providerModelsCleared(provider)) continue
       const protocol = routeUpstreamProtocol(resolveProviderRoute(harnessId, provider, binding))
       if (protocol) return { providerId: provider.id, protocol, model: trimmed }
     }

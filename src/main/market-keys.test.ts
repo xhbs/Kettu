@@ -102,21 +102,25 @@ const silent: Logger = { debug: () => {}, info: () => {}, warn: () => {}, error:
 let dir: string
 let servers: MarketServer[]
 let pushed: MarketKeysPush[]
+let loaded: MarketKeys[]
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'kettu-market-keys-'))
   servers = [github, notes, linear]
   pushed = []
+  loaded = []
 })
 
 afterEach(async () => {
+  // Loading drops the keys of servers that are gone, which writes the file in the background.
+  await Promise.all(loaded.map((keys) => keys.flush()))
   await rm(dir, { recursive: true, force: true })
 })
 
-function load(
+async function load(
   options: { cipher?: IdentityCipher; plainTextAllowed?: boolean; now?: () => number } = {},
 ): Promise<MarketKeys> {
-  return MarketKeys.load({
+  const keys = await MarketKeys.load({
     file: marketKeysFile(dir),
     cipher: options.cipher ?? cipher(),
     plainTextAllowed: options.plainTextAllowed ?? false,
@@ -125,6 +129,8 @@ function load(
     log: silent,
     ...(options.now ? { now: options.now } : {}),
   })
+  loaded.push(keys)
+  return keys
 }
 
 const fileText = (): Promise<string> => readFile(marketKeysFile(dir), 'utf8')
@@ -1072,6 +1078,39 @@ describe('model provider API keys', () => {
     await reloaded.setProviderKey('deepseek', null)
     expect(reloaded.contentsForHost().providerKeys).toBeUndefined()
     expect((await load()).contentsForHost().providerKeys).toBeUndefined()
+  })
+
+  it('keeps the addresses a key was entered for, and those a sync brings with one (#9003)', async () => {
+    const keys = await load()
+    const addresses = (): unknown => keys.contentsForHost().providerKeyAddresses
+    await keys.setProviderKey('own', 'sk-own-7f3a', [
+      'https://b.example.com',
+      'https://a.example.com',
+    ])
+    await keys.setProviderKey('unknown', 'sk-unknown-7f3a')
+    const own = ['https://a.example.com', 'https://b.example.com']
+    expect((await load()).contentsForHost().providerKeyAddresses).toEqual({ own, unknown: [] })
+
+    await keys.applySyncSecrets({
+      providerKeys: { own: 'sk-own-7f3a', unknown: 'sk-unknown-7f3a', earlier: 'sk-earlier-7f3a' },
+    })
+    expect(addresses()).toEqual({ own, unknown: [], earlier: [] })
+
+    // The same key confirmed elsewhere adds to its addresses; another key starts over.
+    await keys.applySyncSecrets({
+      providerKeys: { own: 'sk-own-7f3a', unknown: 'sk-other-7f3a' },
+      providerKeyAddresses: {
+        own: ['https://c.example.com'],
+        unknown: ['https://d.example.com'],
+      },
+    })
+    expect(addresses()).toEqual({
+      own: [...own, 'https://c.example.com'],
+      unknown: ['https://d.example.com'],
+      earlier: [],
+    })
+    await keys.applySyncSecrets({ providerKeys: { own: 'sk-new-7f3a', unknown: null } })
+    expect(addresses()).toEqual({ own: [], earlier: [] })
   })
 
   it('stores provider keys in an owner-only file when plainTextAllowed (daemon) and refuses when encryption is required', async () => {

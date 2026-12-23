@@ -21,11 +21,11 @@ import type { CustomShortcutOverrides } from '@shared/shortcuts'
 import { sendEvent } from '../events'
 import { writeExportFileAtomic } from '../export-write'
 import { locale, t } from '../i18n'
-import { ArtifactFiles, assertPdfPrintable, parseVersion } from './files'
+import { ArtifactFiles, parseVersion } from './files'
 import { filterArtifactRequests, guardArtifactFrames } from './guards'
 import { ARTIFACT_SCHEME, ArtifactOrigins, originId } from './origins'
 import { WINDOW_PROXY } from './policy'
-import { isStored, serveArtifacts, type ArtifactSource } from './protocol'
+import { serveArtifacts, type ArtifactSource } from './protocol'
 import { parseLayout, parsePage, parseSize, THUMBNAIL_PARTITION, Thumbnails } from './thumbnails'
 import { ViewerFiles } from './viewers'
 import { SHEET_LIMITS } from '@shared/artifact-sheet'
@@ -90,6 +90,7 @@ export interface ArtifactsDeps {
   /** Has the host convert a typed version to one of its type's formats. */
   /** 读取当前自定义快捷键覆写表，供 Artifact 帧转发快捷键使用。 */
   shortcuts?(): CustomShortcutOverrides
+  captureArea?(): string
   exportVersion(
     id: string,
     version: number,
@@ -207,6 +208,7 @@ export class Artifacts {
     guardArtifactFrames(contents, {
       platform: process.platform,
       shortcuts: this.deps.shortcuts,
+      captureArea: this.deps.captureArea,
       blocked: (event) => sendEvent(contents, 'artifact:blocked', event),
       stopped: (event) => sendEvent(contents, 'artifact:stopped', event),
       failed: (event) => sendEvent(contents, 'artifact:frame-failed', event),
@@ -335,8 +337,6 @@ export class Artifacts {
   /** A version's PDF, for a paired device to save: typed PDF-capable versions and HTML pages. */
   async printPdf(id: unknown, version: unknown): Promise<Buffer> {
     const wanted = parseVersion(id, version)
-    const found = await this.deps.content(wanted.id, wanted.version)
-    assertPdfPrintable(found, (file) => isStored(this.source, wanted.id, file))
     return this.thumbnails.print(wanted.id, wanted.version)
   }
 

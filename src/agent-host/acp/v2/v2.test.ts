@@ -1277,6 +1277,56 @@ describe('ACP v2 connection end-to-end', () => {
     conn.close()
   })
 
+  it('keeps agy tool content when the last update has only raw output (#8460)', async () => {
+    const updates = [
+      { toolCallId: 'c1', title: 'Run mcp_figma_shot', status: 'in_progress' },
+      { toolCallId: 'c1', status: 'completed', rawOutput: 'plain' },
+      { toolCallId: 'c2', title: 'Run mcp_figma_shot', status: 'in_progress' },
+      { toolCallId: 'c2', status: 'completed', content: null, rawOutput: 'plain' },
+    ]
+    const app = v2Agent({ name: 'agy-v2-content' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'Antigravity ACP Server', version: '1.6.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 's' }))
+      .onRequest(v2Methods.agent.session.close, () => ({}))
+      .onRequest(v2Methods.agent.session.prompt, (ctx) => {
+        void (async () => {
+          const send = (update: unknown) =>
+            ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: 's',
+              update: update as never,
+            })
+          await send({ sessionUpdate: 'state_update', state: 'running' })
+          for (const update of updates) {
+            await send({ sessionUpdate: 'tool_call_update', ...update })
+            if (update.status !== 'in_progress') continue
+            await send({
+              sessionUpdate: 'tool_call_content_chunk',
+              toolCallId: update.toolCallId,
+              content: { type: 'content', content: { type: 'text', text: 'rich' } },
+            })
+          }
+          await send({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' })
+        })()
+        return { messageId: 'u1' }
+      })
+    const { hooks } = makeHooks({ agentId: 'antigravity', agyCleaner: async () => {} })
+    const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+    await conn.initialize('1.0.0')
+    const { sessionId } = await conn.newSession('/repo')
+    const state = makeTarget()
+    conn.register(sessionId, state.target)
+    await conn.prompt(sessionId, [{ type: 'text', text: 'go' }])
+    expect(state.entries().filter((entry) => entry.kind === 'tool')).toMatchObject([
+      { status: 'completed', content: [{ type: 'markdown', markdown: 'rich' }] },
+      { status: 'completed', content: [{ type: 'markdown', markdown: 'plain' }] },
+    ])
+    conn.close()
+  })
+
   it('guards Antigravity v2 newSession, setConfigOption, and prompt against empty or placeholder models (#4960)', async () => {
     const setCalls: Array<{ sessionId: string; configId: string; value: unknown }> = []
     const promptCalls: string[] = []
@@ -2631,6 +2681,244 @@ describe('ACP v2 connection end-to-end', () => {
     } finally {
       conn.close()
     }
+  })
+
+  describe('ending a turn on an idle state_update (#8451, #8452)', () => {
+    type Update = Record<string, unknown> & { sessionUpdate: string }
+    const RUNNING: Update = { sessionUpdate: 'state_update', state: 'running' }
+    const DONE: Update = { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' }
+    const failed = (message: string): Update => ({
+      sessionUpdate: 'state_update',
+      state: 'idle',
+      stopReason: 'error',
+      error: { code: -32000, message },
+    })
+    const tool = (toolCallId: string, status: string): Update => ({
+      sessionUpdate: 'tool_call_update',
+      toolCallId,
+      title: toolCallId,
+      status,
+    })
+    const chunk = (messageId: string): Update => ({
+      sessionUpdate: 'agent_message_chunk',
+      messageId,
+      content: { type: 'text', text: messageId },
+    })
+
+    /** Drives a scripted peer: what it sends before `session/prompt` answers, and how it answers. */
+    async function withPeer(
+      run: (peer: {
+        send(...updates: Update[]): Promise<void>
+        prompt(before: Update[], reject?: string): Promise<{ outcome: string | null }>
+        /** Lets in-flight messages arrive without letting any quiet time pass. */
+        flush(): Promise<void>
+        load(replay: Update[]): Promise<void>
+      }) => Promise<void>,
+    ): Promise<void> {
+      let client!: { notify(method: string, params: unknown): Promise<void> }
+      let script: { before: Update[]; reject?: string } = { before: [] }
+      let replay: Update[] = []
+      let count = 0
+      const send = async (...updates: Update[]): Promise<void> => {
+        for (const update of updates) {
+          await client.notify(v2Methods.client.session.update, { sessionId: 's-idle', update })
+        }
+      }
+      const app = v2Agent({ name: 'v2-idle' })
+        .onConnect((conn) => {
+          client = conn.client as unknown as typeof client
+        })
+        .onRequest(v2Methods.agent.initialize, () => ({
+          protocolVersion: 2,
+          info: { name: 'idle-agent', version: '1.0.0' },
+          capabilities: { session: {} },
+        }))
+        .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 's-idle' }))
+        .onRequest(v2Methods.agent.session.resume, async () => {
+          await send(...replay, { sessionUpdate: 'replay_complete' })
+          return {}
+        })
+        .onRequest(v2Methods.agent.session.prompt, async () => {
+          await send(...script.before)
+          if (script.reject) throw new V2RequestError(-32000, script.reject)
+          return { messageId: `u-${++count}` }
+        })
+      const flush = async (): Promise<void> => {
+        for (let i = 0; i < 20; i++) await new Promise<void>((resolve) => setImmediate(resolve))
+      }
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const conn = AcpV2Connection.connect(inProcessTransport(app), makeHooks().hooks)
+      try {
+        await conn.initialize('1.0.0')
+        const { sessionId } = await conn.newSession('/repo')
+        conn.register(sessionId, makeTarget().target)
+        await run({
+          send: async (...updates) => {
+            await send(...updates)
+            await flush()
+          },
+          prompt: async (before, reject) => {
+            script = { before, ...(reject ? { reject } : {}) }
+            const turn: { outcome: string | null } = { outcome: null }
+            void conn.prompt(sessionId, [{ type: 'text', text: 'go' }]).then(
+              (result) => (turn.outcome = result.stopReason),
+              (error: Error) => (turn.outcome = `error: ${error.message}`),
+            )
+            await flush()
+            return turn
+          },
+          flush,
+          load: async (updates) => {
+            replay = updates
+            await conn.loadSession(sessionId, '/repo')
+          },
+        })
+      } finally {
+        conn.close()
+        vi.useRealTimers()
+      }
+    }
+
+    it.each([
+      ['the end of a tool call', tool('t-1', 'completed')],
+      ['a closing chunk', chunk('m-1')],
+      [
+        'a plan',
+        { sessionUpdate: 'plan_update', plan: { type: 'items', planId: 'p', entries: [] } },
+      ],
+    ])('keeps a buffered completion when %s trails it', async (_name, trailing) => {
+      await withPeer(async ({ prompt }) => {
+        const afterRunning = await prompt([RUNNING, tool('t-1', 'in_progress'), DONE, trailing])
+        expect(afterRunning.outcome).toBe('end_turn')
+      })
+      await withPeer(async ({ prompt }) => {
+        const afterOutput = await prompt([chunk('m-1'), DONE, trailing])
+        expect(afterOutput.outcome).toBe('end_turn')
+      })
+      await withPeer(async ({ prompt }) => {
+        const withoutProgress = await prompt([DONE, trailing])
+        await vi.advanceTimersByTimeAsync(15_000)
+        expect(withoutProgress.outcome).toBe('end_turn')
+      })
+    })
+
+    it('lets the real completion win when output follows an idle sent before any', async () => {
+      await withPeer(async ({ prompt, send }) => {
+        const turn = await prompt([DONE, chunk('m-1')])
+        await vi.advanceTimersByTimeAsync(5_000)
+        expect(turn.outcome).toBeNull()
+        await send(chunk('m-2'), { ...DONE, stopReason: 'max_tokens' })
+        expect(turn.outcome).toBe('max_tokens')
+      })
+    })
+
+    it.each([
+      ['omitted', {}],
+      ['null', { background: null }],
+      ['an array', { background: [{ type: 'tool_call', toolCallId: 'bg-1' }] }],
+    ])(
+      'reads late updates of background tools as such when background is %s',
+      async (_n, extra) => {
+        await withPeer(async ({ prompt, send }) => {
+          const listed = { background: [{ type: 'tool_call', toolCallId: 'bg-1' }] }
+          const first = await prompt([RUNNING, tool('bg-1', 'in_progress'), { ...DONE, ...listed }])
+          expect(first.outcome).toBe('end_turn')
+          // Not reporting background work does not say that none is running.
+          const turn = await prompt([
+            { sessionUpdate: 'state_update', state: 'idle', ...extra },
+            tool('bg-1', 'in_progress'),
+            { ...DONE, ...extra },
+          ])
+          await vi.advanceTimersByTimeAsync(1_000)
+          expect(turn.outcome).toBeNull()
+          await send(RUNNING)
+          await vi.advanceTimersByTimeAsync(60_000)
+          expect(turn.outcome).toBeNull()
+          await send({ ...DONE, stopReason: 'max_tokens' })
+          expect(turn.outcome).toBe('max_tokens')
+        })
+      },
+    )
+
+    it("keeps this turn's background tool in the background when a state omits the list", async () => {
+      await withPeer(async ({ prompt, send }) => {
+        const listed = { background: [{ type: 'tool_call', toolCallId: 'bg-1' }] }
+        const idle = { sessionUpdate: 'state_update', state: 'idle' }
+        const turn = await prompt([
+          { ...idle, ...listed },
+          idle,
+          tool('bg-1', 'in_progress'),
+          { ...idle, background: null },
+        ])
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(turn.outcome).toBeNull()
+        await send(RUNNING, DONE)
+        expect(turn.outcome).toBe('end_turn')
+      })
+    })
+
+    it('does not take late updates of finished or replayed tools for the new turn', async () => {
+      await withPeer(async ({ prompt, send, load }) => {
+        await load([tool('old-1', 'completed')])
+        const first = await prompt([RUNNING, tool('t-1', 'completed'), DONE])
+        expect(first.outcome).toBe('end_turn')
+        const turn = await prompt([tool('old-1', 'completed'), tool('t-1', 'completed'), DONE])
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(turn.outcome).toBeNull()
+        await send(RUNNING, chunk('m-1'), { ...DONE, stopReason: 'max_tokens' })
+        expect(turn.outcome).toBe('max_tokens')
+      })
+    })
+
+    it.each(['Rate limit exceeded', 'Authentication required'])(
+      'fails each turn that repeats the same error: %s',
+      async (message) => {
+        await withPeer(async ({ prompt, send }) => {
+          expect((await prompt([RUNNING, failed(message)])).outcome).toContain(message)
+          for (const early of [true, false]) {
+            const turn = await prompt(early ? [failed(message)] : [])
+            if (!early) await send(failed(message))
+            await vi.advanceTimersByTimeAsync(2_000)
+            expect(turn.outcome).toContain(message)
+          }
+        })
+      },
+    )
+
+    it('ignores a stale repeat of a turn that ended without running', async () => {
+      await withPeer(async ({ prompt, send }) => {
+        expect((await prompt([failed('Rate limit exceeded')])).outcome).toContain('Rate limit')
+        const turn = await prompt([failed('Rate limit exceeded')])
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(turn.outcome).toBeNull()
+        await send(RUNNING)
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(turn.outcome).toBeNull()
+        await send(chunk('m-1'), DONE)
+        expect(turn.outcome).toBe('end_turn')
+      })
+    })
+
+    it('remembers the last idle when session/prompt fails', async () => {
+      await withPeer(async ({ prompt, send }) => {
+        const refused = await prompt([failed('Rate limit exceeded')], 'Not inserted')
+        expect(refused.outcome).toContain('Not inserted')
+        const turn = await prompt([failed('Rate limit exceeded')])
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(turn.outcome).toBeNull()
+        await send(RUNNING, DONE)
+        expect(turn.outcome).toBe('end_turn')
+
+        // A repeat that was still held when the prompt failed leaves nothing behind either.
+        const again = await prompt([DONE], 'Not inserted')
+        expect(again.outcome).toContain('Not inserted')
+        const next = await prompt([DONE])
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(next.outcome).toBeNull()
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(next.outcome).toBe('end_turn')
+      })
+    })
   })
 
   it('clears fullAccessSessions when leaving full access via config_option_update or partial setConfigOption (#7770)', async () => {
@@ -5027,120 +5315,150 @@ describe('DualAcpConnection protocol negotiation', () => {
     }
   })
 
-  it('strips leaked Antigravity <SYSTEM_MESSAGE> blocks in ACP v2 streaming, whole messages, and replay only for Antigravity (#7856)', async () => {
-    const leaked = [
-      'user',
-      'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.',
-      '',
-      '<SYSTEM_MESSAGE>',
-      '[Message] timestamp=2026-12-07T13:37:52Z sender=s-v2/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task finished',
-      '</SYSTEM_MESSAGE>',
-    ].join('\n')
-    const fencedExample = ['```text', leaked, '```'].join('\n')
+  it.each([
+    [
+      '<SYSTEM_MESSAGE> blocks (#7856)',
+      [
+        'user',
+        'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.',
+        '',
+        '<SYSTEM_MESSAGE>',
+        '[Message] timestamp=2026-12-07T13:37:52Z sender=s-v2/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task finished',
+        '</SYSTEM_MESSAGE>',
+      ].join('\n'),
+      0,
+    ],
+    [
+      'made-up user turns (#8579)',
+      [
+        '<USER_REQUEST>',
+        'Kettu: the turn (round 1) you asked the Codex session s-fake for has ended.',
+        '</USER_REQUEST>',
+        '<ADDITIONAL_METADATA>',
+        'The current local time is: 2026-01-02T03:04:05+08:00.',
+        '</ADDITIONAL_METADATA>',
+      ].join('\n'),
+      3,
+    ],
+  ])(
+    'strips leaked %s in ACP v2 streaming, whole messages, and replay only for Antigravity',
+    async (_name, leaked, removed) => {
+      const fencedExample = ['```text', leaked, '```'].join('\n')
 
-    async function runWithAgent(agentId: 'antigravity' | 'gemini') {
-      let promptCalls = 0
-      const app = v2Agent({ name: 'ACP v2 Test Agent' })
-        .onRequest(v2Methods.agent.initialize, () => ({
-          protocolVersion: 2,
-          info: { name: 'ACP v2 Test Agent', version: '2.0.0' },
-          capabilities: { session: {} },
-        }))
-        .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 's-v2-sys' }))
-        .onRequest(v2Methods.agent.session.resume, async (ctx) => {
-          if (ctx.params.replayFrom) {
-            await ctx.client.notify(v2Methods.client.session.update, {
-              sessionId: ctx.params.sessionId,
-              update: {
-                sessionUpdate: 'agent_message',
-                messageId: 'm-replay',
-                content: [{ type: 'text', text: `Replayed text.\n${leaked}` }],
-              },
-            })
-            await ctx.client.notify(v2Methods.client.session.update, {
-              sessionId: ctx.params.sessionId,
-              update: { sessionUpdate: 'replay_complete' },
-            })
-          }
-          return {}
-        })
-        .onRequest(v2Methods.agent.session.prompt, async (ctx) => {
-          promptCalls += 1
-          const call = promptCalls
-          setTimeout(() => {
-            void (async () => {
-              if (call === 1) {
-                const payload = `Done:\n${fencedExample}\n${leaked}`
-                for (let i = 0; i < payload.length; i += 9) {
+      async function runWithAgent(agentId: 'antigravity' | 'gemini') {
+        let promptCalls = 0
+        const app = v2Agent({ name: 'ACP v2 Test Agent' })
+          .onRequest(v2Methods.agent.initialize, () => ({
+            protocolVersion: 2,
+            info: { name: 'ACP v2 Test Agent', version: '2.0.0' },
+            capabilities: { session: {} },
+          }))
+          .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 's-v2-sys' }))
+          .onRequest(v2Methods.agent.session.resume, async (ctx) => {
+            if (ctx.params.replayFrom) {
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message',
+                  messageId: 'm-replay',
+                  content: [{ type: 'text', text: `Replayed text.\n${leaked}` }],
+                },
+              })
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: { sessionUpdate: 'replay_complete' },
+              })
+            }
+            return {}
+          })
+          .onRequest(v2Methods.agent.session.prompt, async (ctx) => {
+            promptCalls += 1
+            const call = promptCalls
+            setTimeout(() => {
+              void (async () => {
+                if (call === 1) {
+                  const payload = `Done:\n${fencedExample}\n${leaked}`
+                  for (let i = 0; i < payload.length; i += 9) {
+                    await ctx.client.notify(v2Methods.client.session.update, {
+                      sessionId: ctx.params.sessionId,
+                      update: {
+                        sessionUpdate: 'agent_message_chunk',
+                        messageId: 'm-1',
+                        content: { type: 'text', text: payload.slice(i, i + 9) },
+                      },
+                    })
+                  }
+                } else {
                   await ctx.client.notify(v2Methods.client.session.update, {
                     sessionId: ctx.params.sessionId,
                     update: {
-                      sessionUpdate: 'agent_message_chunk',
-                      messageId: 'm-1',
-                      content: { type: 'text', text: payload.slice(i, i + 9) },
+                      sessionUpdate: 'agent_message',
+                      messageId: 'm-2',
+                      content: [{ type: 'text', text: `Whole message.\n${leaked}` }],
                     },
                   })
                 }
-              } else {
                 await ctx.client.notify(v2Methods.client.session.update, {
                   sessionId: ctx.params.sessionId,
-                  update: {
-                    sessionUpdate: 'agent_message',
-                    messageId: 'm-2',
-                    content: [{ type: 'text', text: `Whole message.\n${leaked}` }],
-                  },
+                  update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
                 })
-              }
-              await ctx.client.notify(v2Methods.client.session.update, {
-                sessionId: ctx.params.sessionId,
-                update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
-              })
-            })()
-          }, 0)
-          return { messageId: `u-${call}` }
-        })
+              })()
+            }, 0)
+            return { messageId: `u-${call}` }
+          })
 
-      const state = makeTarget()
-      const { hooks } = makeHooks({ agentId })
-      const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
-      try {
-        await conn.initialize('2.0.0')
-        const { sessionId } = await conn.newSession('/repo')
-        conn.register(sessionId, state.target)
-        await conn.prompt(sessionId, [{ type: 'text', text: 'turn 1' }])
-        await conn.prompt(sessionId, [{ type: 'text', text: 'turn 2' }])
+        const state = makeTarget()
+        const { hooks, logs } = makeHooks({ agentId })
+        const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+        try {
+          await conn.initialize('2.0.0')
+          const { sessionId } = await conn.newSession('/repo')
+          conn.register(sessionId, state.target)
+          await conn.prompt(sessionId, [{ type: 'text', text: 'turn 1' }])
+          await conn.prompt(sessionId, [{ type: 'text', text: 'turn 2' }])
 
-        const replayState = makeTarget()
-        const replayTarget: SessionTarget = {
-          ...replayState.target,
-          context: () => ({ ...replayState.target.context(), replaying: true }),
+          const replayState = makeTarget()
+          const replayTarget: SessionTarget = {
+            ...replayState.target,
+            context: () => ({ ...replayState.target.context(), replaying: true }),
+          }
+          conn.register('s-v2-replay', replayTarget)
+          await conn.loadSession('s-v2-replay', '/repo')
+
+          const markdowns = (t: ReturnType<typeof makeTarget>) =>
+            t
+              .entries()
+              .filter((e): e is Extract<typeof e, { kind: 'agent' }> => e.kind === 'agent')
+              .map((e) => e.markdown)
+
+          const counts = logs
+            .filter((entry) => entry.message === 'agy made-up user turns removed')
+            .map((entry) => entry.data?.['count'] as number)
+          expect(JSON.stringify(logs)).not.toContain('s-fake')
+          return {
+            live: markdowns(state),
+            replay: markdowns(replayState),
+            removed: counts.reduce((sum, count) => sum + count, 0),
+          }
+        } finally {
+          conn.close()
         }
-        conn.register('s-v2-replay', replayTarget)
-        await conn.loadSession('s-v2-replay', '/repo')
-
-        const markdowns = (t: ReturnType<typeof makeTarget>) =>
-          t
-            .entries()
-            .filter((e): e is Extract<typeof e, { kind: 'agent' }> => e.kind === 'agent')
-            .map((e) => e.markdown)
-
-        return { live: markdowns(state), replay: markdowns(replayState) }
-      } finally {
-        conn.close()
       }
-    }
 
-    const agyResult = await runWithAgent('antigravity')
-    expect(agyResult.live).toEqual([`Done:\n${fencedExample}`, 'Whole message.'])
-    expect(agyResult.replay).toEqual(['Replayed text.'])
+      const agyResult = await runWithAgent('antigravity')
+      expect(agyResult.live).toEqual([`Done:\n${fencedExample}`, 'Whole message.'])
+      expect(agyResult.replay).toEqual(['Replayed text.'])
+      expect(agyResult.removed).toBe(removed)
 
-    const geminiResult = await runWithAgent('gemini')
-    expect(geminiResult.live).toEqual([
-      `Done:\n${fencedExample}\n${leaked}`,
-      'Whole message.\n' + leaked,
-    ])
-    expect(geminiResult.replay).toEqual([`Replayed text.\n${leaked}`])
-  })
+      const geminiResult = await runWithAgent('gemini')
+      expect(geminiResult.live).toEqual([
+        `Done:\n${fencedExample}\n${leaked}`,
+        'Whole message.\n' + leaked,
+      ])
+      expect(geminiResult.removed).toBe(0)
+      expect(geminiResult.replay).toEqual([`Replayed text.\n${leaked}`])
+    },
+  )
 
   it('preserves full PowerShell hook failure command, exit code, and stderr from rawOutput when ACP v2 omits content (#7029)', () => {
     const state = makeTarget()
@@ -5334,7 +5652,12 @@ describe('DualAcpConnection protocol negotiation', () => {
     try {
       await conn.initialize('2.0.0')
       const { sessionId } = await conn.newSession('/repo', {
-        mcpServers: [{ type: 'http', name: 'my_docs', url: 'http://127.0.0.1:1/mcp', headers: [] }],
+        mcpServers: ['my_docs', 'figma'].map((name) => ({
+          type: 'http' as const,
+          name,
+          url: 'http://127.0.0.1:1/mcp',
+          headers: [],
+        })),
       })
       conn.register(sessionId, state.target)
       await conn.prompt(sessionId, [{ type: 'text', text: 'go' }])
