@@ -34,7 +34,7 @@ import {
 import { Checkbox } from '@renderer/components/ui/checkbox'
 import { Dialog } from '@renderer/components/ui/dialog'
 import { toast } from '@renderer/components/ui/toast'
-import { errorMessage } from '@renderer/lib/host'
+import { copyText } from '@renderer/lib/copy-text'
 import { isWeb } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import {
@@ -54,7 +54,7 @@ import {
 } from '@renderer/stores/config-sync'
 import { formatStorageBytes } from '@renderer/stores/remote-data-services'
 import { ControlError, Pill, SetButton } from './controls'
-import { syncConflictTitle, syncSnapshotKind } from './sync-labels'
+import { syncConflictBadge, syncConflictTitle, syncSnapshotKind } from './sync-labels'
 import {
   SettingsDialogBody,
   SettingsDialogContent,
@@ -280,7 +280,7 @@ function SyncKeyDialogBody({
   initialHandoffRole?: SyncHandoffDialogRole
   onClose: () => void
 }) {
-  const { t } = useTranslation('settings')
+  const { t } = useTranslation(['settings', 'common'])
   const state = useConfigSyncStore((s) => s.state)
   const busy = useConfigSyncStore((s) => s.busy)
   const actionError = useConfigSyncStore((s) => s.actionError)
@@ -348,14 +348,13 @@ function SyncKeyDialogBody({
 
   const copyRecovery = async () => {
     if (!latestRecovery?.recoveryCode) return
-    try {
-      await navigator.clipboard.writeText(latestRecovery.recoveryCode)
-      setActionError(null)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1800)
-    } catch (error) {
-      setActionError(errorMessage(error))
+    if (!(await copyText(latestRecovery.recoveryCode))) {
+      setActionError(t('common:copyFailed'))
+      return
     }
+    setActionError(null)
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1800)
   }
 
   const handleRestoreSubmit = async () => {
@@ -724,13 +723,7 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
                         <span className="ks-gate-card__title">
                           <Icon icon={File02Icon} size={14} />
                           <span>{syncConflictTitle(t, conflict)}</span>
-                          <Pill className="ks-badge-warn">
-                            {conflict.domain === 'workflows'
-                              ? t('sync.dialogs.conflict.badgeWorkflow')
-                              : conflict.domain === 'settings'
-                                ? t('sync.dialogs.conflict.badgeSetting')
-                                : t('sync.dialogs.conflict.badgeCommand')}
-                          </Pill>
+                          <Pill className="ks-badge-warn">{syncConflictBadge(t, conflict)}</Pill>
                         </span>
                         {ageText && (
                           <span className="ks-gate-card__src">
@@ -753,9 +746,11 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
                         <div className="ks-diff-col">
                           <div className="ks-diff-col__head">
                             <b>
-                              {t('sync.dialogs.conflict.remoteVersion', {
-                                device: conflict.remoteDeviceName,
-                              })}
+                              {conflict.remoteDeviceName
+                                ? t('sync.dialogs.conflict.remoteVersion', {
+                                    device: conflict.remoteDeviceName,
+                                  })
+                                : t('sync.dialogs.conflict.remoteVersionUnnamed')}
                             </b>
                             <span>{formatClockTime(conflict.remoteUpdatedAt)}</span>
                           </div>
@@ -779,8 +774,7 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
                         >
                           {t('sync.dialogs.conflict.useRemote')}
                         </SetButton>
-                        {/* One entry has one value, so there is no keeping both. */}
-                        {!conflict.entry && (
+                        {conflict.canKeepBoth && (
                           <SetButton
                             variant="primary"
                             size="sm"

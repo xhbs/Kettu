@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown01Icon,
   ArrowDown02Icon,
@@ -22,8 +22,10 @@ import {
   WorkflowSquare01Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import { Button } from '@renderer/components/ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@renderer/components/ui/dialog'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { ansiRuns, type AnsiRun } from '@renderer/features/session/entries/shell'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { PaneIcon } from '@renderer/features/shell/panel-button'
@@ -267,6 +269,7 @@ export function CommandLogsDialog({
   const [followLive, setFollowLive] = useState(true)
   const [pausedAt, setPausedAt] = useState<PausedLogPosition | null>(null)
   const [copiedKey, setCopiedKey] = useState<'cmd' | 'log' | 'path' | null>(null)
+  const shownRunId = useRef<string | null>(null)
   const [seenRunId, setSeenRunId] = useState<string | null>(openRunId)
   const [searchIme] = useState(createImeCompositionGuard)
 
@@ -305,7 +308,12 @@ export function CommandLogsDialog({
     setOnlyIssues(false)
     setFollowLive(true)
     setPausedAt(null)
+    setCopiedKey(null)
   }
+
+  useLayoutEffect(() => {
+    shownRunId.current = selectedId
+  }, [selectedId])
 
   useEffect(() => {
     searchIme.reset()
@@ -452,7 +460,11 @@ export function CommandLogsDialog({
 
   const handleCopyText = (key: 'cmd' | 'log' | 'path', value: string | null) => {
     if (!value) return
-    void navigator.clipboard.writeText(value).then(() => setCopiedKey(key))
+    const runId = selectedId
+    void copyOrTell(value, () => {
+      // Another run may be shown by the time the copy ends.
+      if (shownRunId.current === runId) setCopiedKey(key)
+    })
   }
 
   const handleDownloadLog = () => {
@@ -550,28 +562,21 @@ export function CommandLogsDialog({
               </Button>
             </div>
             <div className="kl-seg-wrap">
-              <div className="kl-seg" role="tablist" aria-label={t('logs.title')}>
-                {(
-                  [
-                    ['all', t('logs.filterAll'), runs.length],
-                    ['live', t('logs.filterLive'), liveCount],
-                    ['failed', t('logs.filterFailed'), failedCount],
-                  ] as const
-                ).map(([key, label, count]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    role="tab"
-                    aria-selected={listFilter === key}
-                    className="kl-seg-btn"
-                    data-active={listFilter === key || undefined}
-                    onClick={() => setListFilter(key)}
-                  >
-                    <span>{label}</span>
-                    <span className="kl-seg-num tabular">{count}</span>
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl
+                kind="tabs"
+                variant="tray"
+                size="sm"
+                fullWidth
+                className="ui-segc--row"
+                aria-label={t('logs.title')}
+                value={listFilter}
+                onChange={setListFilter}
+                options={[
+                  { value: 'all', label: t('logs.filterAll'), count: runs.length },
+                  { value: 'live', label: t('logs.filterLive'), count: liveCount },
+                  { value: 'failed', label: t('logs.filterFailed'), count: failedCount },
+                ]}
+              />
             </div>
             <div ref={RUNS_GLIDE} className="kl-list">
               {filteredRuns.length === 0 ? (

@@ -49,11 +49,12 @@ const ArtifactViewer = lazyPart(() => import('@renderer/features/artifacts/artif
 const MarketplacePage = lazyPart(() => import('@renderer/features/marketplace/marketplace-page'))
 const TaskPage = lazyPart(() => import('@renderer/features/tasks/task-page'))
 const WorkflowEditorPage = lazyPart(() => import('@renderer/features/workflows/workflow-editor'))
+const PluginPage = lazyPart(() => import('@renderer/features/slots/plugin-page'))
 const RemoteDesktopHub = lazyPart(
   () => import('@renderer/features/remote-desktop/remote-desktop-hub'),
 )
-const RemoteDesktopViewer = lazyPart(
-  () => import('@renderer/features/remote-desktop/remote-desktop-viewer'),
+const RemoteDesktopPage = lazyPart(
+  () => import('@renderer/features/remote-desktop/remote-desktop-page'),
 )
 
 function mainResetKey(main: MainView): string {
@@ -82,6 +83,8 @@ function mainResetKey(main: MainView): string {
       return 'remote-desktop-hub'
     case 'remote-desktop':
       return `remote-desktop:${main.hostId ?? 'self'}`
+    case 'plugin-page':
+      return `plugin-page:${main.hostId ?? ''}/${main.pluginId}/${main.viewId}`
     default:
       return main.kind
   }
@@ -325,6 +328,7 @@ function MainAreaContent() {
             example={main.example ?? null}
             prefill={main.prefill ?? null}
             hostId={main.hostId ?? null}
+            groupName={main.groupName ?? null}
           />
         </PartBoundary>
       </PageSheet>
@@ -387,10 +391,24 @@ function MainAreaContent() {
     return (
       <PageSheet>
         <PartBoundary>
-          <RemoteDesktopViewer
+          <RemoteDesktopPage
             key={main.hostId ?? 'self'}
             hostId={main.hostId}
             hostName={main.hostName}
+          />
+        </PartBoundary>
+      </PageSheet>
+    )
+  }
+  if (main.kind === 'plugin-page') {
+    return (
+      <PageSheet>
+        <PartBoundary>
+          <PluginPage
+            hostId={main.hostId}
+            pluginId={main.pluginId}
+            viewId={main.viewId}
+            params={main.params}
           />
         </PartBoundary>
       </PageSheet>

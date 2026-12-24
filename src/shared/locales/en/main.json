@@ -70,10 +70,14 @@
     "exportConversation": "Export Conversation",
     "exportUsage": "Export Usage",
     "exportBot": "Export Bot",
+    "exportPlugin": "Export",
+    "exportRuns": "{{name}} would run as a program, so it was not saved",
     "chooseAgentFolder": "Choose Agent Folder",
     "chooseMcpbFile": "Choose MCP Bundle (.mcpb)",
     "chooseExtensionFile": "Choose Extension File (.zip, .json, .yaml, .mcpb)",
     "choosePublishZip": "Choose Archive (.zip)",
+    "chooseFolder": "Choose Folder",
+    "chooseFile": "Choose File",
     "chooseMigrationFolder": "Choose External Tool Folder",
     "chooseMigrationPackage": "Choose Migration Folder or Bot Export (.zip)",
     "chooseEditor": "Choose Editor",
@@ -121,18 +125,20 @@
     "quit": "Quit"
   },
   "notifications": {
-    "stillRunning_one": "{{count}} background task still running · {{body}}",
-    "stillRunning_other": "{{count}} background tasks still running · {{body}}",
+    "stillRunning_one": "Replied, {{count}} background task still running · {{body}}",
+    "stillRunning_other": "Replied, {{count}} background tasks still running · {{body}}",
     "testTitle": "Kettu",
     "testBody": "Notifications are on. This is how an agent that needs you will reach you.",
     "onHost": "{{host}} · {{title}}",
+    "fromPlugin": "{{plugin}} · {{title}}",
     "allowOnce": "Allow once",
     "open": "Open",
     "discoveryTitle": "A device asks to be added",
     "discoveryBody": "{{name}}, signed in to your Kettu account, asks to be added as a device of this computer.",
     "joinedTitle": "{{name}} joined {{host}}",
     "joinedBody": "It can now use this computer. Remove it if you did not add it.",
-    "remove": "Remove"
+    "remove": "Remove",
+    "remindAgain": "Snooze"
   },
   "attachments": {
     "hostDown": "The agent host isn't running. Try again once it has restarted."
@@ -214,8 +220,12 @@
       "sourceTaken": "This folder of the repository is already published as another listing.",
       "sourceChanged": "This listing comes from another folder of a repository. Publish from that one, or give this one another name.",
       "slugTaken": "You already have a listing with the same name, so you can’t claim this one.",
-      "alreadyYours": "This listing is yours already."
+      "alreadyYours": "This listing is yours already.",
+      "noPluginReports": "The Kettu Marketplace can’t take a report of a plugin from GitHub or a folder yet. Try again later."
     }
+  },
+  "nativePlugins": {
+    "recalled": "Kettu recalled this plugin: {{reason}}"
   },
   "agentHost": {
     "down": "The agent host is down",

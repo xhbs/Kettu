@@ -2,6 +2,7 @@
 // host-level actions of the Settings page. The remote host hands each call to its parent, the
 // desktop app's main process or the daemon, which runs it with the checks of the local page.
 
+import type { ThemeComponentSource } from '../theme-components/files'
 import type { ThumbnailPage, ThumbnailPart } from '../artifacts'
 import { DEFAULT_CLI_SETTINGS, resolveCliSettings, type CliSettings } from '../cli-agents'
 import { isComputerApp, isStopShortcut, type ComputerUseStatus } from '../computer-use'
@@ -44,6 +45,7 @@ import type {
   SshBulkUpdatePatch,
   SshCredentialMeta,
   SshCredentialUpsertInput,
+  SshConfigDiscoveryResult,
   SshImportCandidate,
   SshKeyFileInspection,
   SshServerUpsertInput,
@@ -573,6 +575,10 @@ function remoteDesktopOf(
       typeof part.smartModifierMap === 'boolean'
         ? part.smartModifierMap
         : DEFAULT_REMOTE_DESKTOP_SETTINGS.smartModifierMap,
+    shareClipboard:
+      typeof part.shareClipboard === 'boolean'
+        ? part.shareClipboard
+        : DEFAULT_REMOTE_DESKTOP_SETTINGS.shareClipboard,
   }
 }
 
@@ -912,6 +918,10 @@ export interface HostInfo extends AppInfo {
    * before it.
    */
   pinnedModels?: boolean
+  /** Reading an agent's models by hand, with `agents.refreshOptions`; absent from older hosts. */
+  refreshOptions?: boolean
+  /** The most models an agent may have pinned; hosts before it take four. */
+  maxPinnedModels?: number
   /**
    * Session Import 2.0 host engine (`sessions.discoverImportable`, `sessions.previewImportable`,
    * `sessions.importBatch`, `sessions.registerImportConfigDir`); absent from older hosts.
@@ -1095,7 +1105,9 @@ export interface HostAdminContract {
   'remote.pendingDiscovery': { params: undefined; result: DiscoveryRequestEvent | null }
   /**
    * Answers a pending same-account discovery request from a paired native mobile client
-   * (`ios`, `android`, or `harmonyos`); web and desktop clients receive `forbidden`.
+   * (`ios`, `android`, or `harmonyos`) or desktop app; web clients receive `forbidden`. A no from
+   * the client whose yes counted takes that back until the device is stored; older hosts say
+   * `gone` to it and may still add the device.
    */
   'remote.answerDiscovery': {
     params: { requestId: number; add: boolean; name: string }
@@ -1155,6 +1167,9 @@ export interface HostAdminContract {
   /** How many people look at the artifact's page on Kettu now; null when nobody can say. */
   'sharing.visitors': { params: { id: string }; result: number | null }
   'sharing.unpublish': { params: { id: string }; result: SharingResult }
+  /** Since 0.1.102, with `unlinked` in the status: a page no artifact is known to have. */
+  'sharing.openPage': { params: { ref: string }; result: SharingOpenResult }
+  'sharing.stopPage': { params: { ref: string }; result: SharingResult }
   'sharing.setAuto': { params: { enabled: boolean }; result: SharingResult }
   'updates.status': { params: undefined; result: UpdateStatus }
   /** 查询当前宿主上受重启/更新影响的活跃会话、活跃内置终端与后台进程摘要。 */
@@ -1218,6 +1233,7 @@ export interface HostAdminContract {
   }
   /** Validated `theme.css` text (base + tweak) for an installed or tweaked theme on the host. */
   'themes.css': { params: { id: string }; result: string | null }
+  'themes.components': { params: { id: string }; result: ThemeComponentSource[] }
   /** User's tweak `theme.css` text for `id` on the host, or empty string when absent. */
   'themes.readTweakCss': { params: { id: string }; result: string }
   /** Validated package or tweak asset bytes (base64) and MIME type for a theme on the host. */
@@ -1297,7 +1313,7 @@ export interface HostAdminContract {
   'sshVault.deleteCredential': { params: { id: string }; result: SshVaultSnapshot }
   'sshVault.discoverConfig': {
     params: undefined
-    result: { state: 'ok'; candidates: SshImportCandidate[] } | { state: 'failed'; reason: string }
+    result: SshConfigDiscoveryResult
   }
   'sshVault.importServers': {
     params: { candidates: SshImportCandidate[]; options?: SshBatchImportOptions }
@@ -1390,6 +1406,8 @@ const METHODS: Record<HostAdminMethod, true> = {
   'sharing.publish': true,
   'sharing.update': true,
   'sharing.unpublish': true,
+  'sharing.openPage': true,
+  'sharing.stopPage': true,
   'sharing.setAuto': true,
   'sharing.setAccess': true,
   'sharing.setCode': true,
@@ -1421,6 +1439,7 @@ const METHODS: Record<HostAdminMethod, true> = {
   'themes.path': true,
   'themes.installMarketplace': true,
   'themes.css': true,
+  'themes.components': true,
   'themes.readTweakCss': true,
   'themes.asset': true,
   'themes.setTweak': true,

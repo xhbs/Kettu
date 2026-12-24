@@ -7,11 +7,16 @@ import { Trans } from '@renderer/components/trans'
 import { useTokenUnit } from '@renderer/hooks/use-token-unit'
 import { duration, tokens } from '@renderer/lib/format'
 import { isPageHidden, subscribePageVisibility } from '@renderer/lib/page-visibility'
+import { useSeconds } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
+import type { ActiveComponent } from '@renderer/features/theme-components/active'
+import { useThemeComponent } from '@renderer/features/theme-components/hooks'
+import { Themed } from '@renderer/features/theme-components/themed'
 import { useBrowserStore } from '@renderer/stores/browser'
 import { deviceInUse, useDevicesStore } from '@renderer/stores/devices'
 import { terminalInUse, useTerminalsStore } from '@renderer/stores/terminals'
 import { useThreadsStore } from '@renderer/stores/threads'
+import { isRunningPhase } from './turn-dot-patterns'
 import { StatusGlint, TurnDots } from './turn-dots'
 import { askedStep, replicaTurnPhase, replicaWritingId, turnTokens } from './turn-phase'
 
@@ -67,6 +72,55 @@ export function TurnClock({ since }: { since: number }) {
   return <span className="tabular">{duration(elapsed - (elapsed % 1000))}</span>
 }
 
+/** The same line as the theme draws it, which ticks on its own as `TurnClock` does. */
+function ThemedStatus({
+  of,
+  phase,
+  label,
+  waiting,
+  since,
+  tokens: added,
+  thought,
+  silent,
+}: {
+  of: ActiveComponent<'thread.working'>
+  phase: ReturnType<typeof replicaTurnPhase>['phase']
+  label: string
+  waiting: boolean
+  since: number | null
+  tokens: number | null
+  thought: number | null
+  silent: { since: number; error: string | null } | null
+}) {
+  const now = useSeconds()
+  const secondsFrom = (at: number) => Math.max(0, Math.floor((now - at) / 1000))
+  return (
+    <Themed
+      of={of}
+      data={{
+        phase,
+        label,
+        waiting,
+        ...(since === null ? {} : { since: secondsFrom(since) }),
+        ...(added === null ? {} : { tokens: added }),
+        ...(thought === null ? {} : { thinkingTokens: thought }),
+        ...(silent
+          ? {
+              silent: {
+                seconds: secondsFrom(silent.since),
+                ...(silent.error ? { error: silent.error } : {}),
+              },
+            }
+          : {}),
+      }}
+      parts={{ dots: isRunningPhase(phase) && <TurnDots phase={phase} /> }}
+      // Only the phase is announced: the rest changes too often to read out.
+      root={{ role: 'status', 'aria-live': 'off', 'aria-label': label }}
+      fallback={label}
+    />
+  )
+}
+
 /**
  * The running turn's status, the thread's last line at the left, where the reply will start: how
  * long it has run, its tokens and its phase, with the attention dot in place of the running dots
@@ -82,6 +136,7 @@ export const TurnStatus = memo(function TurnStatus({
   afterSent: boolean
 }) {
   const { t } = useTranslation(['session', 'control'])
+  const themed = useThemeComponent('thread.working')
   const tokenUnit = useTokenUnit()
   const startedAt = useThreadsStore(
     (s) => s.replicas[sessionId]?.state?.session.turnStartedAt ?? null,
@@ -91,6 +146,9 @@ export const TurnStatus = memo(function TurnStatus({
     useShallow((s) => replicaTurnPhase(s.replicas[sessionId])),
   )
   const modelWait = useThreadsStore((s) => s.replicas[sessionId]?.state?.session.modelWait ?? null)
+  const thinkingTokens = useThreadsStore(
+    (s) => s.replicas[sessionId]?.state?.session.thinkingTokens ?? 0,
+  )
   const clockOffset = useThreadsStore((s) => s.replicas[sessionId]?.clockOffset ?? 0)
   const writing = useThreadsStore((s) => replicaWritingId(s.replicas[sessionId]) !== null)
   const asked = useThreadsStore((s) => askedStep(s.replicas[sessionId]?.state))
@@ -172,7 +230,32 @@ export const TurnStatus = memo(function TurnStatus({
               : device.state === 'using'
                 ? t('control:status.using.app', { target: device.name })
                 : (modelWaitLabel ?? t(`thread.phase.${phase}`, { count }))
+  // The thought's estimate follows its own label only, never one of an app or a step to do.
+  const thought =
+    phase === 'thinking' &&
+    thinkingTokens > 0 &&
+    !waiting &&
+    page === null &&
+    device.state !== 'using'
+      ? thinkingTokens
+      : null
   const modelWaitError = showsModelWait && modelWait.error ? modelWait.error : null
+  if (themed) {
+    return (
+      <ThemedStatus
+        of={themed}
+        phase={phase}
+        label={text}
+        waiting={waiting}
+        since={startedAt === null ? null : startedAt + clockOffset}
+        tokens={added}
+        thought={thought}
+        silent={
+          showsModelWait ? { since: modelWait.since + clockOffset, error: modelWaitError } : null
+        }
+      />
+    )
+  }
   const statusLine = (
     <div role="status" className="ks-status" data-after-sent={afterSent ? '' : undefined}>
       {waiting ? <span aria-hidden className="ks-status__attn" /> : <TurnDots phase={phase} />}
@@ -209,6 +292,14 @@ export const TurnStatus = memo(function TurnStatus({
         {text}
         {!waiting && <StatusGlint text={text} />}
       </span>
+      {thought !== null && (
+        <>
+          {separator}
+          <span aria-live="off" className="shrink-0 tabular">
+            {t('thread.thinkingTokens', { count: thought, tokens: tokens(thought, tokenUnit) })}
+          </span>
+        </>
+      )}
       {showsModelWait && (
         <>
           {separator}

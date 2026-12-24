@@ -21,11 +21,13 @@ import {
 import { Icon } from '@renderer/components/affect/app-shell'
 import { BrandIcon } from '@renderer/components/brand'
 import { useRefresh } from '@renderer/components/refresh'
+import { Bar } from '@renderer/components/ui/bar'
 import { mediumAgo } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
 import { useHostContext } from '@renderer/lib/host-features'
 import { isWeb, webMode, webVersion } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
+import { useAgentsStore } from '@renderer/stores/agents'
 import { useSettingsStore } from '@renderer/stores/settings'
 import {
   checkForUpdates,
@@ -49,6 +51,7 @@ import {
   CopyAction,
   LinkButton,
   LoadingDots,
+  Pill,
   Segmented,
   SetButton,
   SettingSelect,
@@ -250,16 +253,11 @@ export function UpdateRow({
       title = t('about.updates.downloading', { version: state.version })
       detail = (
         <span className="k-meter">
-          <span
-            role="progressbar"
-            aria-label={t('about.updates.downloadProgress')}
-            aria-valuenow={Math.round(state.percent)}
-            aria-valuemin={0}
-            aria-valuemax={100}
+          <Bar
             className="k-meter__bar k-meter__bar--long"
-          >
-            <span style={{ width: `${state.percent}%` }} />
-          </span>
+            value={state.percent}
+            label={t('about.updates.downloadProgress')}
+          />
           <span className="k-num">{Math.round(state.percent)}%</span>
         </span>
       )
@@ -459,9 +457,7 @@ export function ReleaseChannelRow() {
             <b className="k-row-title">
               <span>{t('about.channel.name')}</span>
               {!cloudOff && (
-                <span className="ui-ss-badge k-beta-points-pill">
-                  {t('about.channel.pointsTag')}
-                </span>
+                <Pill className="k-beta-points-pill">{t('about.channel.pointsTag')}</Pill>
               )}
             </b>
             <small>{t('about.channel.description')}</small>
@@ -577,6 +573,31 @@ export function DownloadSource() {
  * unchanged-permission sandbox plugins, skills, and themes) with rollback preserved.
  * Desktop native plugins and permission expansions always wait for explicit confirmation.
  */
+/** Whether Kettu looks for the agents' newer versions by itself; a check by hand works either way. */
+export function CheckAgentUpdates() {
+  const { t } = useTranslation('settings')
+  const checked = useSettingsStore((s) => s.settings.updates.checkAgents !== false)
+  const [apply, error] = useApply()
+  return (
+    <>
+      <ControlError error={error} />
+      <SettingSwitch
+        label={t('harnesses.checkUpdates.name')}
+        checked={checked}
+        onChange={(next) => {
+          // Off hides what the last check found, which would then read as all up to date.
+          if (!useAgentsStore.getState().updateCheck.running) {
+            useAgentsStore.setState({
+              updateCheck: { running: false, finishedAt: null, error: null },
+            })
+          }
+          apply({ updates: { checkAgents: next } })
+        }}
+      />
+    </>
+  )
+}
+
 export function AutoUpdateSafeExtensions() {
   const { t } = useTranslation('settings')
   const checked = useSettingsStore((s) => s.settings.updates.autoUpdateSafeExtensions !== false)

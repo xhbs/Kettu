@@ -9,11 +9,14 @@ import { forkSession } from '@renderer/app/actions'
 import { MessageActions } from '@renderer/components/affect/message-actions'
 import { ForkIcon } from '@renderer/components/fork-icon'
 import { Spinner } from '@renderer/components/ui/spinner'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { fullTime, longAgo, mediumAgo } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { Glyph } from '@renderer/features/shell/glyph'
+import { MessageSlot } from '@renderer/features/slots/message-slot'
+import { useThemeComponent } from '@renderer/features/theme-components/hooks'
 import { agentsOn, useAgentsStore } from '@renderer/stores/agents'
 import { hostOfSession } from '@renderer/stores/sessions'
 import { useThreadsStore } from '@renderer/stores/threads'
@@ -23,7 +26,8 @@ import { useEntry, useEntryAnimation } from '../use-thread'
 import { ChangesCard } from './changes-card'
 import { useEditable, useEditFrom, useSteeredEditable } from './edit-from-here'
 import { forkBlocked, forkEntry, isCarriedForkEntry } from './helpers'
-import { completedTurnDuration } from './turn-end'
+import { ThemedReplyFooter } from './themed-reply-footer'
+import { completedTurnDuration, turnEndTagText } from './turn-end'
 import { TurnEndTag } from './turn-end-tag'
 import { TurnUsageTrigger } from './turn-usage'
 import { userText } from './user-text'
@@ -142,7 +146,6 @@ export function UserActions({
         label={t('userActions.label')}
         labels={labels}
         copyIcon={COPY_ICON}
-        className={showHoverEdit || showSteeredEdit ? 'ks-user__actions--edit' : undefined}
         leadingActions={
           showHoverEdit
             ? [
@@ -167,6 +170,7 @@ export function UserActions({
                 ]
               : []
         }
+        slot={<MessageSlot sessionId={sessionId} from="user" text={() => userText(content)} />}
       />
       {edit.popover}
     </span>
@@ -214,6 +218,7 @@ export const ReplyFooter = memo(
     latest: boolean
   }) {
     const { t } = useTranslation('session')
+    const themed = useThemeComponent('thread.footer')
     const lastId = agentIds.at(-1)!
     const end = useEntry(sessionId, endId ?? '', 'turn_end')
     const animation = useEntryAnimation(sessionId, endId ?? lastId)
@@ -257,16 +262,15 @@ export const ReplyFooter = memo(
     const hovered = useReplyHover((s) => s.key === replyKey)
     const labels = useCopyLabels(t('replyFooter.copyReply'))
     // Joined when copied, not on every change of the thread.
-    const copyText = () => {
+    const replyText = () => {
       const byId = useThreadsStore.getState().replicas[sessionId]?.state?.byId
-      const text = agentIds
+      return agentIds
         .map((id) => {
           const entry = byId?.[id]
           return entry?.kind === 'agent' ? entry.markdown.trim() : ''
         })
         .filter(Boolean)
         .join('\n\n')
-      navigator.clipboard?.writeText(text).catch(() => {})
     }
     const fork = async () => {
       setForking(true)
@@ -327,11 +331,13 @@ export const ReplyFooter = memo(
           metaNode
         )
       ) : undefined
-    return (
+    const shown = hovered || forking || costOpen
+    const changes = toolIds.length > 0 && (
+      <ChangesCard sessionId={sessionId} projectPath={projectPath} toolIds={toolIds} />
+    )
+    const slot = <MessageSlot sessionId={sessionId} from="agent" text={replyText} />
+    const own = (
       <>
-        {toolIds.length > 0 && (
-          <ChangesCard sessionId={sessionId} projectPath={projectPath} toolIds={toolIds} />
-        )}
         {end && end.stopReason !== 'end_turn' && (
           <TurnEndTag
             stopReason={end.stopReason}
@@ -339,14 +345,11 @@ export const ReplyFooter = memo(
             className={animation}
           />
         )}
-        <div
-          className={cn('ks-reply-foot', animation)}
-          data-shown={hovered || forking || costOpen ? '' : undefined}
-        >
+        <div className={cn('ks-reply-foot', animation)} data-shown={shown ? '' : undefined}>
           <div className="ks-reply-foot__actions">
             <MessageActions
               quiet={false}
-              onCopy={copyText}
+              onCopy={() => copyOrTell(replyText())}
               actions={['copy']}
               label={t('replyFooter.label')}
               labels={labels}
@@ -365,6 +368,7 @@ export const ReplyFooter = memo(
                     ]
                   : []
               }
+              slot={slot}
               after={after}
             />
           </div>
@@ -374,6 +378,54 @@ export const ReplyFooter = memo(
             </span>
           )}
         </div>
+      </>
+    )
+    return (
+      <>
+        {changes}
+        {themed ? (
+          <ThemedReplyFooter
+            of={themed}
+            shown={shown}
+            at={at}
+            took={completedDuration?.label}
+            ended={
+              end && end.stopReason !== 'end_turn'
+                ? turnEndTagText(end.stopReason, end.durationMs)
+                : null
+            }
+            error={error}
+            text={replyText}
+            fork={
+              showFork
+                ? {
+                    label: forkLabel,
+                    tip: forkLabel,
+                    disabled: forking || blocked,
+                    onPress: () => void fork(),
+                  }
+                : null
+            }
+            forking={forking}
+            usage={turnUsage}
+            agentId={session?.agentId ?? null}
+            hostId={hostId}
+            costOpen={costOpen}
+            onCostOpenChange={setCostOpen}
+            className={animation}
+            plugins={
+              <MessageActions
+                quiet={false}
+                actions={[]}
+                label={t('replyFooter.label')}
+                slot={slot}
+              />
+            }
+            fallback={own}
+          />
+        ) : (
+          own
+        )}
       </>
     )
   },

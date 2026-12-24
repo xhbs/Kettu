@@ -511,9 +511,13 @@ export interface RemoteSessionPermission {
   requestedMode?: string | null
 }
 
+/** A paired computer's session; `pinnedAt` is absent when its older version does not say. */
+export type RemoteSessionSummary = Omit<SessionSummary, 'pinnedAt'> &
+  Partial<Pick<SessionSummary, 'pinnedAt'>>
+
 /** One session's details and full latest reply, from `sessions.toolInspect`. */
 export interface RemoteSessionInspect {
-  summary: SessionSummary
+  summary: RemoteSessionSummary
   lastReply: string | null
   mode: RemoteToolOption | null
   /** Effective Bot work permission ceiling when enforced by Kettu; omitted/null otherwise. */
@@ -672,10 +676,33 @@ export interface RemoteHistoryTurn {
   text: string
 }
 
+/** A message to a session from another one's tool. */
+export interface ToolSendParams {
+  sessionId: string
+  text: string
+  from?: FromSession
+  now?: boolean
+  /** The same for a call repeated because its answer was lost, which runs once. */
+  requestId?: string
+}
+
 /** How a cross-session message was delivered, from `sessions.toolSend`. */
 export interface RemoteToolDelivery {
   delivered: 'sent' | 'queued' | 'steered' | 'interrupted'
   reason?: string
+}
+
+/** A session a stop reached on another computer than the one it stopped. */
+export interface RemoteStoppedSession {
+  id: string
+  title: string
+  hostId: string
+  hostName: string
+}
+
+/** One it could not stop there, which may still run. */
+export interface RemoteStopFailure extends RemoteStoppedSession {
+  reason: string
 }
 
 /** What `sessions.toolStop` stopped, cascade included. */
@@ -685,6 +712,9 @@ export interface RemoteToolStopResult {
   stoppedSubagents: { id: string; title: string }[]
   stoppedSessions: { id: string; title: string }[]
   stoppedTasks: string[]
+  /** What the stopped sessions had started on further computers; absent before 0.1.100. */
+  remoteStopped?: RemoteStoppedSession[]
+  remoteFailed?: RemoteStopFailure[]
   alreadyIdle: boolean
 }
 

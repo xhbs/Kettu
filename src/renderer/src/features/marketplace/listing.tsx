@@ -26,6 +26,7 @@ import { backTo } from '@renderer/app/history'
 import { Dropdown, Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { toast } from '@renderer/components/ui/toast'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { SettingSwitch } from '@renderer/features/settings/controls'
 import { i18n } from '@renderer/lib/i18n'
 import { scopeOfHost, useHostScope } from '@renderer/stores/host-scope'
@@ -80,7 +81,14 @@ import { isPluginItem } from './plugin-model'
 import { PublishReviewPage } from './publish-review'
 import { PublishedListingPage } from './published-listing'
 import { PublisherPage } from './publisher-page'
-import { previewIdOf, publishIdOf, publishedIdOf, publisherHandleOf } from './published-keys'
+import {
+  previewIdOf,
+  publishIdOf,
+  publishedIdOf,
+  publisherHandleOf,
+  sharedAddressOf,
+} from './published-keys'
+import { SharedLinkPage } from './shared-link-page'
 import { SkillListing } from './skills'
 import { ThemeHome } from './theme-home'
 import { useListingWorkflow } from './workflow-actions'
@@ -135,6 +143,8 @@ export function ListingPage({
   const { t } = useTranslation('marketplace')
   const ref = parseItem(item)
   const back = () => leave(tab, subtab)
+  const shared = sharedAddressOf(item)
+  if (shared) return <SharedLinkPage address={shared} back={back} />
   const publishedId = publishedIdOf(item)
   if (publishedId) return <PublishedListingPage id={publishedId} back={back} />
   const publishId = publishIdOf(item)
@@ -274,7 +284,7 @@ function McpListing({ id, tab, back }: { id: string; tab: MarketplaceTab; back: 
       label: t('redesign.item.copyEndpoint'),
       icon: Copy01Icon,
       onSelect: () => {
-        void navigator.clipboard.writeText(specRuns(listing.spec)).then(() => {
+        void copyOrTell(specRuns(listing.spec), () => {
           toast(t('connect.copied'), undefined, { tone: 'success' })
         })
       },
@@ -284,6 +294,7 @@ function McpListing({ id, tab, back }: { id: string; tab: MarketplaceTab; back: 
   return (
     <ListingFrame back={back} label={backLabel} crumb={listing.title} rise>
       <ItemHero
+        kind="mcp"
         tile={<ItemTile subject={serverSubject(listing)} size="big" />}
         name={listing.title}
         publisher={publisherName}

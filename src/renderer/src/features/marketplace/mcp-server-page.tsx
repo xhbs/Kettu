@@ -29,13 +29,14 @@ import {
   type McpValue,
 } from '@shared/marketplace'
 import { MCP_TERMINAL_APPS, terminalApp } from '@shared/mcp-terminal'
-import type { McpCallRecord, McpToolInfo } from '@shared/mcp-insight'
+import { changedCount, type McpCallRecord, type McpToolInfo } from '@shared/mcp-insight'
 import { Dropdown, Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { TextField } from '@renderer/components/affect/text-field'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Dialog } from '@renderer/components/ui/dialog'
 import { toast } from '@renderer/components/ui/toast'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { SetButton, SettingSwitch } from '@renderer/features/settings/controls'
 import { useMarketplaceCatalogOffHere } from '@renderer/features/settings/use-cloud-off-here'
 import {
@@ -67,18 +68,22 @@ import { formatCatalogPublisher } from '@shared/marketplace-discover'
 import { linkFacts, listingLinks } from './item-page-facts'
 import { InstalledStatePill, ItemFactsStrip } from './item-page-parts'
 import { glideListRows } from './list-glide'
-import { VerifiedBadge } from './market-card'
+import { InstalledItemPart } from './item-parts'
+import { VerifiedBadge } from './verified-badge'
 import { McpConnectionStage } from './mcp-connection-stage'
 import { McpSignIn } from './mcp-sign-in'
 import { McpCallsTab, McpLogsTab, McpProjectsChoice, McpRunning } from './mcp-server-tabs'
 import { TerminalManageDialog } from './mcp-terminal'
 import { McpToolChangesBanner, McpToolChangesDialog } from './mcp-tool-changes'
 import { asksFirst, oauthFlow, updateFor, type Listing } from './model'
-import { usePluginItemOff } from './plugin-hooks'
-import { isPluginItem } from './plugin-model'
+import { usePluginItemOff, useWaitingSecrets } from './plugin-hooks'
+import { openPluginSetting } from './plugin-landing'
+import { isPluginItem, missingWords } from './plugin-model'
 import { FromPlugin } from './plugin-ui'
 import { RunSettings } from './run-settings'
 import { serverSubject } from './tile-art'
+import { useInstalledLine } from './share-hooks'
+import { SourceCopyLink } from './share-link'
 import { ItemTile } from './tiles'
 
 const INITIAL_TOOLS_SHOWN = 5
@@ -131,6 +136,7 @@ export function McpInstalledPage({
   const { t } = useTranslation(['marketplace', 'common'])
   const scope = useHostScope()
   const catalogOff = useMarketplaceCatalogOffHere()
+  const installedLine = useInstalledLine()
   const hostName = useHostName()
   const agentName = useAgentName()
   const allAgents = useChoosableAgents()
@@ -151,6 +157,7 @@ export function McpInstalledPage({
   )
   const fromPlugin = isPluginItem(server.id) || server.source === 'plugin'
   const pluginOff = usePluginItemOff(server.id)
+  const waiting = useWaitingSecrets(server)
   const locale = currentLocale()
 
   const [reviewingTools, setReviewingTools] = useState(false)
@@ -195,13 +202,19 @@ export function McpInstalledPage({
     (check?.state === 'needs-sign-in' ||
       (hasOAuth && Boolean(connection) && connection!.state !== 'connected'))
   const signInExpired = connection?.state === 'needs-reconnect'
-  const hasError = server.on && check?.state === 'error'
-  const changeCount = changes
-    ? changes.added.length + changes.changed.length + changes.removed.length
-    : 0
+  const hasError = server.on && !waiting && check?.state === 'error'
+  const changeCount = changedCount(changes)
 
   const statePill: { label: string; tone?: 'ok' | 'warn' | 'bad' | 'info' } = (() => {
     if (!server.on) return { label: t('marketplace:installed.off') }
+    if (waiting) {
+      return {
+        label: t('marketplace:redesign.installed.waitingFor', {
+          what: missingWords(waiting.settings),
+        }),
+        tone: 'warn',
+      }
+    }
     if (hasError) return { label: t('marketplace:redesign.installed.connError'), tone: 'bad' }
     if (needsSignIn) {
       return {
@@ -436,7 +449,7 @@ export function McpInstalledPage({
       icon: Copy01Icon,
       divider: true,
       onSelect: () => {
-        void navigator.clipboard.writeText(specRuns(server.spec)).then(() => {
+        void copyOrTell(specRuns(server.spec), () => {
           toast(t('marketplace:connect.copied'), undefined, { tone: 'success' })
         })
       },
@@ -476,66 +489,105 @@ export function McpInstalledPage({
       ? listingLinks(communityListingPage.listing)
       : authorLinks({ homepage: listing.website, repository: listing.repository })
 
+  const listedUpdate =
+    kettuListingId && !catalogOff ? updateFor(communityStanding, server.version) : null
+  const installedNote = listedUpdate ? installedLine(server.version, listedUpdate) : null
+
+  const icon = tile ?? <ItemTile subject={serverSubject(listing)} size="big" />
+  const actions = (
+    <>
+      {inlineUpdateAction}
+      {needsSignIn && !hasOAuth && <McpSignIn server={server} />}
+      {waiting && (
+        <Button
+          size="sm"
+          variant="primary"
+          onClick={() => openPluginSetting(waiting.plugin.id, waiting.settings[0]!.key)}
+        >
+          {t('marketplace:v5.installed.steps.openSettings')}
+        </Button>
+      )}
+      {!waiting && !needsSignIn && changes && (
+        <Button size="sm" variant="primary" onClick={() => setReviewingTools(true)}>
+          {t('marketplace:mcp.review')}
+        </Button>
+      )}
+      {!needsSignIn && !changes && hasError && (
+        <Button size="sm" variant="primary" onClick={checkConnection}>
+          {t('common:actions.retry')}
+        </Button>
+      )}
+      <InstalledStatePill label={heroPillLabel} tone={heroPillTone} />
+      <SettingSwitch
+        label={t('marketplace:listing.switch', { name: server.title })}
+        checked={server.on}
+        disabled={pluginOff}
+        onChange={(on) => void setServerOn(scope, server.id, on)}
+      />
+      <SourceCopyLink listingId={kettuListingId} size="sm" />
+      <Dropdown
+        align="end"
+        items={moreItems}
+        trigger={({ open, toggle }) => (
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<Icon icon={MoreHorizontalIcon} size={16} />}
+            aria-label={t('marketplace:listing.more', { name: server.title })}
+            aria-haspopup="menu"
+            aria-expanded={open}
+            onClick={toggle}
+          />
+        )}
+      />
+    </>
+  )
+
   return (
     <div className="mx-installed-page">
-      <header className="mx-hero">
-        {tile ?? <ItemTile subject={serverSubject(listing)} size="big" />}
-        <div className="mx-hero__text">
-          <h1>{server.title}</h1>
-          <div className="mx-hero__by">
-            {effectivePublisher && (
-              <span className="mx-hero__pub">
-                {effectivePublisher}
-                {effectiveVerified && <VerifiedBadge />}
-              </span>
-            )}
-            <span>{t('marketplace:kind.mcp')}</span>
-            {fromPlugin && <FromPlugin itemId={server.id} />}
-          </div>
-          {cleanDesc && <p className="mx-hero__desc">{cleanDesc}</p>}
-          {lastUsedText && (
-            <div className="mx-hero__state">
-              <span>{lastUsedText}</span>
+      <InstalledItemPart
+        place="page"
+        kind="mcp"
+        kindName={t('marketplace:kind.mcp')}
+        name={server.title}
+        publisher={effectivePublisher}
+        verified={effectiveVerified}
+        description={cleanDesc}
+        note={lastUsedText}
+        on={server.on}
+        status={heroPillLabel}
+        tone={heroPillTone === 'bad' ? 'warn' : heroPillTone}
+        parts={{ icon, about: fromPlugin && <FromPlugin itemId={server.id} />, actions }}
+      >
+        <header className="mx-hero">
+          {icon}
+          <div className="mx-hero__text">
+            <h1>{server.title}</h1>
+            <div className="mx-hero__by">
+              {effectivePublisher && (
+                <span className="mx-hero__pub">
+                  {effectivePublisher}
+                  {effectiveVerified && <VerifiedBadge />}
+                </span>
+              )}
+              <span>{t('marketplace:kind.mcp')}</span>
+              {fromPlugin && <FromPlugin itemId={server.id} />}
             </div>
-          )}
-        </div>
-        <div className="mx-hero__act">
-          {inlineUpdateAction}
-          {needsSignIn && !hasOAuth && <McpSignIn server={server} />}
-          {!needsSignIn && changes && (
-            <Button size="sm" variant="primary" onClick={() => setReviewingTools(true)}>
-              {t('marketplace:mcp.review')}
-            </Button>
-          )}
-          {!needsSignIn && !changes && hasError && (
-            <Button size="sm" variant="primary" onClick={checkConnection}>
-              {t('common:actions.retry')}
-            </Button>
-          )}
-          <InstalledStatePill label={heroPillLabel} tone={heroPillTone} />
-          <SettingSwitch
-            label={t('marketplace:listing.switch', { name: server.title })}
-            checked={server.on}
-            disabled={pluginOff}
-            onChange={(on) => void setServerOn(scope, server.id, on)}
-          />
-          <Dropdown
-            align="end"
-            items={moreItems}
-            trigger={({ open, toggle }) => (
-              <Button
-                size="sm"
-                variant="ghost"
-                icon={<Icon icon={MoreHorizontalIcon} size={16} />}
-                aria-label={t('marketplace:listing.more', { name: server.title })}
-                aria-haspopup="menu"
-                aria-expanded={open}
-                onClick={toggle}
-              />
+            {cleanDesc && <p className="mx-hero__desc">{cleanDesc}</p>}
+            {installedNote && (
+              <div className="mx-hero__state" role="status">
+                <span>{installedNote}</span>
+              </div>
             )}
-          />
-        </div>
-      </header>
+            {lastUsedText && (
+              <div className="mx-hero__state">
+                <span>{lastUsedText}</span>
+              </div>
+            )}
+          </div>
+          <div className="mx-hero__act">{actions}</div>
+        </header>
+      </InstalledItemPart>
 
       <ItemFactsStrip facts={linkFacts(links, t)} />
 

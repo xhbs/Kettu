@@ -1,23 +1,13 @@
+import { closeBehavior, closeBehaviorPatch, type CloseBehavior } from '@shared/close-behavior'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import type {
-  SyncPutResult,
-  SyncRemoteGetResult,
-  SyncRemoteItemMeta,
-  SyncStorageBackend,
-} from '@shared/config-sync'
 import { decryptSyncJson, encryptSyncJson, InMemorySyncKeyStore } from './crypto'
-import {
-  ConfigSyncManager,
-  type LocalSyncAdapter,
-  type SyncApplyBatch,
-  type SyncRunOptions,
-} from './manager'
+import { ConfigSyncManager, type SyncRunOptions } from './manager'
 import { compareLwwClock } from './merge'
-import { applyPortableSettings, type ExportedSyncItems } from './provider'
 import type { SettingFields } from './settings-merge'
+import { FakeVault, SettingsAdapter } from './testing/fakes'
 
 const TITLES = 'general.sessionTitleConstraints'
 const tempDirs: string[] = []
@@ -25,132 +15,6 @@ const tempDirs: string[] = []
 afterEach(async () => {
   for (const dir of tempDirs.splice(0)) await rm(dir, { recursive: true, force: true })
 })
-
-type Stored = Omit<Extract<SyncRemoteGetResult, { deleted: false }>, 'deleted'> & {
-  deleted: boolean
-}
-
-/** A vault that lets a test act just before an upload arrives or an item is read. */
-class FakeVault implements SyncStorageBackend {
-  readonly id = 'fake'
-  readonly store = new Map<string, Stored>()
-  generation = 1
-  revision = 0
-  puts = 0
-  beforePut: (() => Promise<void>) | null = null
-  beforeGet: (() => void) | null = null
-
-  async status() {
-    return {
-      enabled: true,
-      vaultGeneration: this.generation,
-      cursor: this.revision,
-      usedBytes: 0,
-      quotaBytes: null,
-    }
-  }
-
-  async list(params?: { since?: number }) {
-    const items: SyncRemoteItemMeta[] = [...this.store.values()]
-      .filter((entry) => entry.revision > (params?.since ?? 0))
-      .map((entry) => ({ ...entry, sizeBytes: entry.ciphertext.byteLength }))
-    return { vaultGeneration: this.generation, nextCursor: this.revision, items }
-  }
-
-  async get(_: string, itemId: string): Promise<SyncRemoteGetResult> {
-    const act = this.beforeGet
-    this.beforeGet = null
-    act?.()
-    return (this.store.get(itemId) as SyncRemoteGetResult | undefined) ?? null
-  }
-
-  async put(params: Parameters<SyncStorageBackend['put']>[0]): Promise<SyncPutResult> {
-    const race = this.beforePut
-    this.beforePut = null
-    await race?.()
-    const existing = this.store.get(params.itemId)
-    if (existing && existing.etag !== params.ifMatch) {
-      return { ok: false, reason: 'etag_mismatch', currentEtag: existing.etag }
-    }
-    this.puts += 1
-    this.revision += 1
-    const stored: Stored = {
-      deleted: false,
-      domain: params.domain,
-      itemId: params.itemId,
-      schemaVersion: params.schemaVersion,
-      vaultGeneration: this.generation,
-      etag: `"${this.revision}"`,
-      revision: this.revision,
-      updatedAt: this.revision,
-      ciphertext: new Uint8Array(params.ciphertext),
-    }
-    this.store.set(params.itemId, stored)
-    return { ...stored, ok: true }
-  }
-
-  async delete(
-    params: Parameters<SyncStorageBackend['delete']>[0],
-  ): ReturnType<SyncStorageBackend['delete']> {
-    const existing = this.store.get(params.itemId)
-    if (!existing) return { ok: false, reason: 'not_found' }
-    if (params.ifMatch && existing.etag !== params.ifMatch) {
-      return { ok: false, reason: 'etag_mismatch', currentEtag: existing.etag }
-    }
-    this.revision += 1
-    const { domain, itemId } = params
-    const updatedAt = 1_720_000_000_000 + this.revision
-    const gone = { etag: `"${this.revision}"`, revision: this.revision, updatedAt }
-    this.store.set(itemId, { ...existing, ...gone, domain, itemId, deleted: true })
-    return { ok: true, ...gone, vaultGeneration: this.generation }
-  }
-
-  async reset() {
-    this.store.clear()
-    this.revision = 0
-    this.generation += 1
-    return { vaultGeneration: this.generation, usedBytes: 0 }
-  }
-}
-
-class SettingsAdapter implements LocalSyncAdapter {
-  failApplies = 0
-  readonly commands = new Map<string, string>()
-
-  constructor(public settings: Record<string, unknown>) {}
-
-  async readLocalInput() {
-    return {
-      settings: structuredClone(this.settings),
-      commandsRoles: [...this.commands].map(([id, content]) => ({
-        id,
-        kind: 'command' as const,
-        name: id,
-        content,
-      })),
-    }
-  }
-
-  async applyRemoteChanges(batch: SyncApplyBatch) {
-    if (this.failApplies > 0) {
-      this.failApplies -= 1
-      throw new Error('disk full')
-    }
-    this.settings = applyPortableSettings(this.settings, batch.settings)
-    for (const { value } of batch.upserts) {
-      const { id, content } = value as { id: string; content: string }
-      this.commands.set(id, content)
-    }
-    for (const { itemId } of batch.deletes) this.commands.delete(itemId.replace('command:', ''))
-  }
-
-  async restoreBackupState(state: ExportedSyncItems) {
-    this.settings = applyPortableSettings(this.settings, state.settings)
-    for (const { id, content } of Object.values(state['commands-roles'])) {
-      this.commands.set(id, content)
-    }
-  }
-}
 
 type Settings = Record<string, Record<string, unknown>>
 
@@ -446,7 +310,9 @@ describe('settings sync between devices (#8680)', () => {
       b.set(TITLES, 'b'.repeat(300))
       await b.sync()
       const { conflicts } = await a.sync()
-      await expect(a.manager.resolveConflict(conflicts[0]!.id, 'both')).rejects.toThrow('longer')
+      await expect(a.manager.resolveConflict(conflicts[0]!.id, 'both')).rejects.toThrow(
+        'one of them',
+      )
       expect(await a.manager.listConflicts()).toHaveLength(1)
       await a.manager.resolveConflict(conflicts[0]!.id, 'remote')
       expect((await a.manager.listBackups()).length).toBeGreaterThan(0)
@@ -855,6 +721,65 @@ describe('settings newer than 0.1.96 (#9593)', () => {
       expect((await cloud('usage'))['usage.indicators']?.value).toEqual(['context'])
     },
   )
+})
+
+describe('what closing the window does, with a device on 0.1.96 (#8675)', () => {
+  const startWith = (choice: CloseBehavior): Settings => ({
+    general: { ...closeBehaviorPatch(choice).general, trayIcon: true },
+    remote: { enabled: false },
+  })
+  const choiceOf = (settings: Record<string, unknown>) => closeBehavior(settings as never)
+
+  it('reaches it as running in the background, beside a key it skips', async () => {
+    const { vault, device, cloud } = setup()
+    const a = await device('dev_a', startWith('quit'))
+    const b = await device('dev_b', startWith('quit'))
+    for (const [choice, background] of [
+      ['minimize', true],
+      ['quit', false],
+      ['hide', true],
+    ] as const) {
+      const { general } = closeBehaviorPatch(choice)
+      for (const [name, value] of Object.entries(general!)) a.set(`general.${name}`, value)
+      await a.sync()
+      await settle(vault, [a, b])
+      expect(choiceOf(b.adapter.settings)).toBe(choice)
+      const fields = await cloud('general')
+      expect(fields['general.background']?.value).toBe(background)
+      expect(fields['general.minimizeOnClose']?.value).toBe(choice === 'minimize')
+    }
+  })
+
+  it('takes what 0.1.96 writes, which knows only running in the background', async () => {
+    const { vault, device, cloud } = setup()
+    const a = await device('dev_a', startWith('minimize'))
+    await a.sync()
+    let lamport = 90
+    const oldWrites = (background: boolean) =>
+      cloud('general', (fields) => ({
+        ...fields,
+        'general.background': {
+          value: background,
+          lamport: ++lamport,
+          updatedAt: 1_730_000_000_000 + lamport,
+          deviceId: 'dev_old',
+        },
+      }))
+    await oldWrites(false)
+    await settle(vault, [a])
+    expect(choiceOf(a.adapter.settings)).toBe('quit')
+    await oldWrites(true)
+    await settle(vault, [a])
+    expect(choiceOf(a.adapter.settings)).toBe('minimize')
+
+    // Settings that never held the new key, as a vault only 0.1.96 wrote, hide the window.
+    const c = setup()
+    const old = await c.device('dev_old', { general: { background: true, trayIcon: true } })
+    await old.sync()
+    const d = await c.device('dev_d', startWith('quit'))
+    await d.sync()
+    expect(choiceOf(d.adapter.settings)).toBe('hide')
+  })
 })
 
 describe('the days 0.1.96 deletes archived Bot work after (#9615)', () => {

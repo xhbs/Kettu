@@ -1,3 +1,5 @@
+import { snoozeFromNotification } from '@renderer/features/reminders/notices'
+import { completeReminder } from '@renderer/stores/reminders'
 import { useEffect } from 'react'
 import {
   createDeepLinkNavigationCoordinator,
@@ -7,6 +9,7 @@ import { emitAppEvent } from '@renderer/app/events'
 import { toast } from '@renderer/components/ui/toast'
 import { openBotChat } from '@renderer/features/bots/open-bot-chat'
 import { askRemoveDevice } from '@renderer/features/settings/device-remove'
+import { openMarketplaceLink } from '@renderer/features/marketplace/open-link'
 import { openOverviewDecision } from '@renderer/features/overview/use-overview'
 import { toggleActiveSidePanel } from '@renderer/features/shell/open-surfaces'
 import { openUpdatesFromCommand } from '@renderer/features/updates/open-updates'
@@ -20,12 +23,14 @@ import {
   hydrateSessionSummaryResult,
 } from '@renderer/stores/archived-sessions'
 import { useConnectionStore } from '@renderer/stores/connection'
+import { openPlacedLine } from '@renderer/features/slots/placed-line'
 import { confirmDebugRestart } from '@renderer/stores/debug'
 import { useHostsStore } from '@renderer/stores/hosts'
 import { useProjectsStore } from '@renderer/stores/projects'
 import { queuePendingProviderImport } from '@renderer/stores/providers'
 import { showQuitHint } from '@renderer/stores/quit-hint'
 import { openReport } from '@renderer/stores/report'
+import { takeScreenBack } from '@renderer/stores/screen-windows'
 import { revealMessage } from '@renderer/stores/reveal'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
@@ -243,6 +248,14 @@ export function useAppCommands(): void {
           break
         case 'open-session':
           coordinator.submit(command)
+          if (command.reminderId) {
+            const { sessionId, reminderId: id } = command
+            void completeReminder({ sessionId, id }, 'opened').catch(() => {})
+          }
+          break
+        case 'snooze-reminder':
+          coordinator.cancel()
+          snoozeFromNotification(command.sessionId, command.title)
           break
         case 'open-project-target':
           coordinator.submit(command)
@@ -263,9 +276,17 @@ export function useAppCommands(): void {
           coordinator.cancel()
           openArtifacts()
           break
+        case 'open-plugin-line':
+          coordinator.cancel()
+          void openPlacedLine(command.entry, command.item)
+          break
         case 'open-marketplace':
           coordinator.cancel()
           openMarketplace()
+          break
+        case 'open-marketplace-listing':
+          coordinator.cancel()
+          openMarketplaceLink(command.address)
           break
         case 'open-updates':
           coordinator.cancel()
@@ -273,6 +294,10 @@ export function useAppCommands(): void {
           break
         case 'open-task':
           coordinator.submit(command)
+          break
+        case 'show-screen':
+          coordinator.cancel()
+          takeScreenBack(command.handover)
           break
         // The menu and native swipe/app-command events share these commands; keep Settings openable.
         case 'go-back':

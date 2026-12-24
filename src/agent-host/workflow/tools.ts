@@ -37,6 +37,7 @@ import {
 } from '@shared/workflow'
 import { kettuId, listingIdOf } from '@shared/market-community'
 import type { Platform } from '@shared/platform'
+import { pluginOfCaller } from '@shared/plugin-caller'
 import type { AgentId, ApprovedWorkflowNotice } from '@shared/thread'
 import type { Caller } from '../artifacts/tools'
 import { HostError } from '../errors'
@@ -652,7 +653,8 @@ function formatStepPin(pin: StepPick | undefined) {
     agent: pin.agentId,
     model: pin.model,
     effort: pin.effort,
-    ...(pin.fast !== undefined ? { fast: pin.fast } : {}),
+    ...(pin.fast !== undefined && !pin.serviceTier ? { fast: pin.fast } : {}),
+    ...(pin.serviceTier ? { service_tier: pin.serviceTier } : {}),
     ...(pin.permissionMode !== undefined ? { permission_mode: pin.permissionMode } : {}),
     ...(pin.host !== undefined ? { host: pin.host } : {}),
     ...(pin.project !== undefined ? { project: pin.project } : {}),
@@ -1686,8 +1688,10 @@ export class WorkflowTools {
         if (saved && 'problems' in saved) return refused(saved.problems)
         if (saved) {
           return result(
-            `Saved "${saved.name}" to the user's library and approved it, as this session's mode ` +
-              'lets it. The thread shows it with Undo.',
+            `Saved "${saved.name}" to the user's library and approved it` +
+              (pluginOfCaller(sessionId) === null
+                ? ", as this session's mode lets it. The thread shows it with Undo."
+                : '.'),
             { saved: true, workflow_id: saved.id, name: saved.name },
           )
         }

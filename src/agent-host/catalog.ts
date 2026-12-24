@@ -191,6 +191,10 @@ export interface AgentDefinition {
   id: HarnessId
   name: string
   registryId: string
+  /** The plugin that added it, for one that is not Kettu's own. */
+  plugin?: NonNullable<AgentStatus['plugin']>
+  /** Variables its process gets and no command line shows, since they may hold secrets. */
+  launchEnv?: Readonly<Record<string, string>>
   /** The protocol it speaks; ACP when not given. */
   protocol?: AgentProtocol
   /**
@@ -293,9 +297,10 @@ export interface AgentDefinition {
   sharesSignIn?: true
   /**
    * A sign-in method that reads a key Kettu keeps from `variable`: shown as a key, and run once the
-   * key is set, since the agent switches to the key only through `authenticate`.
+   * key is set, since the agent switches to the key only through `authenticate`. `name` is what the
+   * agent calls it, for before its first start, when it has declared no methods yet.
    */
-  keySignIn?: { method: string; variable: string }
+  keySignIn?: { method: string; variable: string; name: string }
   /** Its sign-in runs the program itself in a terminal, in place of the declared `replaces`. */
   terminalSignIn?: { replaces: readonly string[] }
   /**
@@ -990,6 +995,8 @@ function cliProblem(
         reason: {
           kind: 'cannot-run',
           why: t('detect.why.versionUnread', { command: cli.command, reason: problem.reason }),
+          ...(problem.output ? { output: problem.output } : {}),
+          ...(problem.cause ? { cause: problem.cause } : {}),
         },
       }
     case 'too-old':

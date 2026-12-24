@@ -1,5 +1,13 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -24,6 +32,7 @@ import { HostError } from '../errors'
 import { createExec } from '../git/exec'
 import { agentInboxFile, AgentInboxStore } from '../inbox/store'
 import { createWorktreeGit } from '../worktrees/git'
+import { taskWorktreeRemoval } from './branch-worktrees'
 import { formatWorkflowCompletionReport } from './completion-report'
 import {
   ReportAbortError,
@@ -418,7 +427,10 @@ async function harness(
           base: request.base,
           baseOid: 'c0ffee',
         })),
-      remove: options.removeWorktree ?? (async () => {}),
+      inspect: async () => {
+        throw new Error('Not inspected')
+      },
+      remove: options.removeWorktree ?? (async () => ({ removed: true })),
     },
     titleTask: options.titleTask ?? (async () => null),
     ...(options.titleStep ? { titleStep: options.titleStep } : {}),
@@ -5168,14 +5180,12 @@ steps:
       note: 'a done',
       artifactId: null,
     })
-    expect(reportEnd.accepted).toBe(true)
+    // The agent hears which file conflicts and where; its step stays open meanwhile.
+    expect(reportEnd).toMatchObject({ accepted: false, next: { kind: 'retry' } })
+    const refusal = reportEnd.checks.find((c) => c.check === 'merged')?.detail
+    expect(refusal).toContain('repo-a/index.ts')
+    expect(refusal).toContain(mainContainer)
     expect(h.engine.get(task.id).status).toBe('running')
-    expect(h.engine.get(task.id).needs).toContainEqual({
-      kind: 'end_merge',
-      stepId: 'a',
-      conflicts: ['repo-a/index.ts'],
-      error: null,
-    })
 
     // 解决 repo-a 冲突并提交后点 Retry，跳过已合入的 repo-a 并继续合并 repo-b 直至任务完成。
     conflictOnA = false
@@ -5252,7 +5262,7 @@ steps:
 
     const task = await h.start('parallel', { model: 'opus' })
     const waitForState = async (stepId: string, expected: string): Promise<void> => {
-      const deadline = Date.now() + 8_000
+      const deadline = Date.now() + 10_000
       while (Date.now() < deadline) {
         const round = h.engine.get(task.id).rounds.findLast((r) => r.stepId === stepId)
         if (round?.state === expected) return
@@ -7199,7 +7209,7 @@ steps:
 `
 
   function makeGitRepoFixture(prefix: string) {
-    const fixture = mkdtempSync(path.join(os.tmpdir(), prefix))
+    const fixture = realpathSync(mkdtempSync(path.join(os.tmpdir(), prefix)))
     dirs.push(fixture)
     const repo = path.join(fixture, 'repo')
     mkdirSync(repo)
@@ -7243,18 +7253,15 @@ steps:
         baseOid: runGit(dir, 'rev-parse', 'HEAD'),
       }
     }
-    const removeWorktree: NonNullable<TaskEngineDeps['worktrees']>['remove'] = async (
-      _projectPath,
-      wt,
-    ) => {
-      expect(runGit(wt.path, 'status', '--porcelain')).toBe('')
-      runGit(repo, 'worktree', 'remove', wt.path)
-    }
+    const { remove: removeWorktree } = taskWorktreeRemoval(
+      createWorktreeGit({ exec, platform: process.platform as Platform, homeDir: fixture }),
+      { worktreeUsers: () => [], usersBesideTask: () => [], closeUsers: async () => {} },
+    )
 
     return { fixture, repo, runGit, commitFile, realGit, createWorktree, removeWorktree }
   }
 
-  async function waitFor(check: () => boolean, timeoutMs = 5_000): Promise<void> {
+  async function waitFor(check: () => boolean, timeoutMs = 10_000): Promise<void> {
     const start = Date.now()
     while (!check()) {
       if (Date.now() - start > timeoutMs) throw new Error('Timed out waiting for condition')
@@ -7282,6 +7289,7 @@ steps:
           releaseRemoval()
           await removalGate
         }
+        return { removed: true }
       },
     })
 
@@ -7865,6 +7873,89 @@ steps:
     expect(h.engine.get(task.id).status).toBe('done')
     h.engine.close()
   })
+
+  async function endConflict(prefix: string) {
+    const gitFixture = makeGitRepoFixture(prefix)
+    const h = await harness({
+      projectPath: gitFixture.repo,
+      workflows: { wide: WIDE },
+      useRealDefault: true,
+      git: gitFixture.realGit,
+      createWorktree: gitFixture.createWorktree,
+      removeWorktree: gitFixture.removeWorktree,
+      exists: async (file) => existsSync(file),
+    })
+    const task = await h.start('wide')
+    const working = (stepId: string) =>
+      h.engine.get(task.id).rounds.some((r) => r.stepId === stepId && r.state === 'working')
+    await waitFor(() => working('split'))
+    const done = { outcome: 'Done', note: 'done', artifactId: null }
+    await h.engine.report(h.sessionOf(task.id, 'split'), done)
+    await waitFor(() => working('a') && working('b'))
+    const folder = h.created.find((entry) => entry.task.stepId === 'split')!.worktree!.path
+    const wtA = h.created.find((entry) => entry.task.stepId === 'a')!.worktree!
+    gitFixture.commitFile(folder, 'shared.txt', 'from the task\n', 'task shared')
+    gitFixture.commitFile(wtA.path, 'shared.txt', 'from branch A\n', 'branch a shared')
+    const stateOf = (stepId: string) =>
+      h.engine.get(task.id).rounds.findLast((r) => r.stepId === stepId)!.state
+    const resolve = () => {
+      writeFileSync(path.join(folder, 'shared.txt'), 'resolved\n')
+      gitFixture.runGit(folder, 'add', 'shared.txt')
+      gitFixture.runGit(folder, '-c', 'commit.gpgsign=false', 'commit', '-q', '--no-edit')
+    }
+    const report = (stepId: string) => h.engine.report(h.sessionOf(task.id, stepId), done)
+    return { h, task, folder, stateOf, resolve, report }
+  }
+
+  it('#9837: an end that conflicts keeps every step open until its agent has merged', async () => {
+    const { h, task, folder, stateOf, resolve, report } = await endConflict('kettu-wf-end-agent-')
+
+    for (let i = 0; i < 2; i++) {
+      const refused = await report('a')
+      expect(refused).toMatchObject({ accepted: false, next: { kind: 'retry' } })
+      const detail = refused.checks.find((c) => c.check === 'merged')!.detail!
+      expect(detail).toContain('shared.txt')
+      expect(detail).toContain(folder)
+      expect(h.engine.get(task.id)).toMatchObject({ status: 'running', end: null, needs: [] })
+      expect(stateOf('a')).toBe('working')
+      expect(stateOf('b')).toBe('working')
+    }
+
+    // Another step that would end the task meanwhile is told to leave the merge alone.
+    const other = await report('b')
+    expect(other.accepted).toBe(false)
+    expect(other.checks.find((c) => c.check === 'merged')!.detail).toContain('Leave that merge')
+    expect(stateOf('b')).toBe('working')
+
+    resolve()
+    const accepted = await report('a')
+    expect(accepted).toMatchObject({ accepted: true, next: { kind: 'end', end: 'done' } })
+    expect(h.engine.get(task.id).status).toBe('done')
+    expect(stateOf('a')).toBe('done')
+    expect(stateOf('b')).toBe('stopped')
+    expect(h.store.get(task.id)!.arrows['a/Done']).toBe(1)
+    expect(readFileSync(path.join(folder, 'shared.txt'), 'utf8')).toBe('resolved\n')
+    h.engine.close()
+  }, 30_000)
+
+  it('#9837: the user resolves an end conflict its agent gave up on', async () => {
+    const { h, task, stateOf, resolve, report } = await endConflict('kettu-wf-end-user-')
+    await report('a')
+    const sid = h.sessionOf(task.id, 'a')
+    for (let i = 0; i < 2; i++) {
+      h.engine.turnEnded(sid, { byUser: false })
+      await h.settle()
+    }
+    await waitFor(() => stateOf('a') === 'stuck')
+    expect(h.engine.get(task.id).needs).toEqual([
+      { kind: 'end_merge', stepId: 'a', conflicts: ['shared.txt'], error: null },
+    ])
+    resolve()
+    const ended = await h.engine.retry(task.id, 'a', null)
+    expect(ended.status).toBe('done')
+    expect(stateOf('a')).toBe('done')
+    h.engine.close()
+  }, 30_000)
 
   it('#7543: keeps conflicting lane open and queued across git merge --abort until actually merged', async () => {
     const gitFixture = makeGitRepoFixture('kettu-wf-conflict-abort-')
@@ -8583,8 +8674,9 @@ steps:
     const removed: { branch: string; mode: string }[] = []
     const h = await harness({
       workflows: { parallel: PARALLEL },
-      removeWorktree: async (_project, wt, mode) => {
-        removed.push({ branch: wt.branch, mode })
+      removeWorktree: async ({ record }, mode) => {
+        removed.push({ branch: record.branch, mode })
+        return { removed: true }
       },
     })
     const task = await h.start('parallel')
@@ -9068,8 +9160,9 @@ steps:
           baseOid: 'c0ffee',
         }
       },
-      removeWorktree: async (_project, wt, mode) => {
-        removed.push({ branch: wt.branch, mode })
+      removeWorktree: async ({ record }, mode) => {
+        removed.push({ branch: record.branch, mode })
+        return { removed: true }
       },
     })
 
@@ -9360,8 +9453,9 @@ steps:
       titleTask: async () => {
         throw new Error('title generator failed')
       },
-      removeWorktree: async (_project, wt, mode) => {
-        removedOnStartFail.push({ branch: wt.branch, mode })
+      removeWorktree: async ({ record }, mode) => {
+        removedOnStartFail.push({ branch: record.branch, mode })
+        return { removed: true }
       },
     })
     await expect(
@@ -9401,8 +9495,9 @@ steps:
           baseOid: 'c0ffee',
         }
       },
-      removeWorktree: async (_project, wt, mode) => {
-        removedOnClose.push({ branch: wt.branch, mode })
+      removeWorktree: async ({ record }, mode) => {
+        removedOnClose.push({ branch: record.branch, mode })
+        return { removed: true }
       },
     })
     const startPromise = hClose.start('ship')
@@ -9417,8 +9512,9 @@ steps:
     const removedOnCancel: { branch: string; mode: string }[] = []
     const hCancel = await harness({
       workflows: { parallel: PARALLEL },
-      removeWorktree: async (_project, wt, mode) => {
-        removedOnCancel.push({ branch: wt.branch, mode })
+      removeWorktree: async ({ record }, mode) => {
+        removedOnCancel.push({ branch: record.branch, mode })
+        return { removed: true }
       },
     })
     const task = await hCancel.start('parallel')

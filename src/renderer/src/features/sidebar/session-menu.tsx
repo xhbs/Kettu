@@ -1,7 +1,9 @@
+import { ReminderMenu } from '@renderer/features/reminders/reminder-menu'
+import { useRemindable } from '@renderer/features/reminders/use-remindable'
 import { type CSSProperties, Fragment, type ReactNode, useEffect, useRef, useState } from 'react'
 import {
   Add01Icon,
-  Archive01Icon,
+  Archive03Icon,
   ArrowMoveDownRightIcon,
   Cancel01Icon,
   CancelCircleIcon,
@@ -30,6 +32,7 @@ import {
 import { useTranslation } from 'react-i18next'
 import { Trans } from '@renderer/components/trans'
 import { useShallow } from 'zustand/react/shallow'
+import { resumeCommand } from '@shared/resume-command'
 import type { SessionSummary } from '@shared/agent-host'
 import { botWorkVisibility, isActiveBotRequest, resolveShownBotChatSession } from '@shared/bots'
 import { canStartNewSessionInWorktree } from '@shared/existing-worktree'
@@ -86,8 +89,12 @@ import {
   evaluateSessionsForComposer,
   findFrontComposer,
 } from '@renderer/features/session/composer/composer-targets'
-import { exportConversation } from '@renderer/features/session/export-conversation'
+import {
+  exportConversation,
+  exportedConversation,
+} from '@renderer/features/session/export-conversation'
 import { sessionLinkProps } from '@renderer/features/session/open-link'
+import { ExportFormats, MenuSlot } from '@renderer/features/slots/menu-slot'
 import { ProjectScriptsMenu } from '@renderer/features/session/project-scripts-menu'
 import type { SessionWorkspaceModel } from '@renderer/features/session/session-header-hooks'
 import { TurnDots } from '@renderer/features/session/turn-dots'
@@ -150,7 +157,6 @@ import {
   multiSessionMenuGroups,
   PIN_SECONDARY,
   QUICK_DELETE,
-  resumeCommand,
   rootSessionIds,
   rowCopyItems,
   rowWorktreeItems,
@@ -309,6 +315,10 @@ export function SessionMenuItems({
       : false,
   )
   const botWorkVisibility = useBotWorkVisibility(summary)
+  const remind = useRemindable(
+    summary,
+    summary.origin === 'bot_work' && botWorkVisibility !== 'project',
+  )
   const canToggleBotWorkVisibility = useProjectsStore((s) =>
     Boolean(
       summary.origin === 'bot_work' &&
@@ -671,41 +681,57 @@ export function SessionMenuItems({
             <DropdownMenuSubContent>{worktreeItems.map(item)}</DropdownMenuSubContent>
           </DropdownMenuSub>
         )
+      case 'remindMenu':
+        return <ReminderMenu key={name} summary={summary} />
       case 'copyMenu':
         return (
-          <DropdownMenuSub key={name}>
-            <DropdownMenuSubTrigger>
-              <MenuGlyph icon={Copy01Icon} />
-              {t('rowMenu.copy')}
-            </DropdownMenuSubTrigger>
-            <DropdownMenuSubContent>
-              {copyItems.map((copyItem) =>
-                copyItem === 'copyResume' ? (
-                  resume && (
+          <Fragment key={name}>
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger>
+                <MenuGlyph icon={Copy01Icon} />
+                {t('rowMenu.copy')}
+              </DropdownMenuSubTrigger>
+              <DropdownMenuSubContent
+                onKeyDown={(event) => runSessionMenuAccelerator(event, isMac)}
+              >
+                {copyItems.map((copyItem) =>
+                  copyItem === 'copyResume' ? (
+                    resume && (
+                      <DropdownMenuItem
+                        key={copyItem}
+                        onClick={() => copyWithToast(resume, t('row.copiedResume'))}
+                      >
+                        <MenuGlyph icon={ComputerTerminal01Icon} />
+                        {t('rowMenu.copyResume')}
+                      </DropdownMenuItem>
+                    )
+                  ) : copyItem === 'copySessionId' ? (
                     <DropdownMenuItem
                       key={copyItem}
-                      onClick={() => copyWithToast(resume, t('row.copiedResume'))}
+                      onClick={() =>
+                        copyWithToast(summary.acpSessionId ?? summary.id, t('row.copiedSessionId'))
+                      }
                     >
-                      <MenuGlyph icon={ComputerTerminal01Icon} />
-                      {t('rowMenu.copyResume')}
+                      <MenuGlyph icon={Copy01Icon} />
+                      {t('rowMenu.copySessionId')}
                     </DropdownMenuItem>
-                  )
-                ) : copyItem === 'copySessionId' ? (
-                  <DropdownMenuItem
-                    key={copyItem}
-                    onClick={() =>
-                      copyWithToast(summary.acpSessionId ?? summary.id, t('row.copiedSessionId'))
-                    }
-                  >
-                    <MenuGlyph icon={Copy01Icon} />
-                    {t('rowMenu.copySessionId')}
-                  </DropdownMenuItem>
-                ) : (
-                  item(copyItem)
-                ),
-              )}
-            </DropdownMenuSubContent>
-          </DropdownMenuSub>
+                  ) : (
+                    item(copyItem)
+                  ),
+                )}
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
+            {/* Export's key works from the top level as well, through this inert stand-in. */}
+            <span
+              hidden
+              data-accelerator={ACCELERATORS.exportConversation}
+              onClick={(event) => {
+                event.stopPropagation()
+                exportConversation(summary)
+                onClose?.()
+              }}
+            />
+          </Fragment>
         )
       case 'subagents':
         return (
@@ -867,11 +893,14 @@ export function SessionMenuItems({
         )
       case 'exportConversation':
         return (
-          <DropdownMenuItem key={name} {...props} onClick={() => exportConversation(summary)}>
-            <MenuGlyph icon={Download04Icon} />
-            {t('export.menu')}
-            {shortcut}
-          </DropdownMenuItem>
+          <Fragment key={name}>
+            <DropdownMenuItem {...props} onClick={() => exportConversation(summary)}>
+              <MenuGlyph icon={Download04Icon} />
+              {t('export.menu')}
+              {shortcut}
+            </DropdownMenuItem>
+            <ExportFormats hostId={hostId} exported={() => exportedConversation(summary)} />
+          </Fragment>
         )
       case 'showInParent':
         return (
@@ -907,7 +936,7 @@ export function SessionMenuItems({
               disabled
               title={t('row.archiveBotWorkRunningTooltip')}
             >
-              <MenuGlyph icon={Archive01Icon} />
+              <MenuGlyph icon={Archive03Icon} />
               {t('row.archive')}
               <span className="ml-auto pl-3 text-xs text-tertiary">
                 {t('row.archiveBotWorkRunningHint')}
@@ -919,7 +948,7 @@ export function SessionMenuItems({
         const archiveIcon = archivePending ? (
           <RingSpinner aria-hidden className="size-3.5" />
         ) : (
-          <MenuGlyph icon={Archive01Icon} />
+          <MenuGlyph icon={Archive03Icon} />
         )
         if (subSessions === 0) {
           return (
@@ -1038,6 +1067,7 @@ export function SessionMenuItems({
     canToggleBotWorkVisibility,
     restart: restart !== null,
     scripts: place === 'more' && scripts !== undefined,
+    remind,
   }
   const worktreeItems = rowWorktreeItems({
     topLevel: summary.parentId === null && summary.origin !== 'task',
@@ -1046,12 +1076,21 @@ export function SessionMenuItems({
     newInWorktree: context.newInWorktree,
     removeWorktree: context.removeWorktree,
   })
-  const copyItems = rowCopyItems({ resume: context.resume, rename: context.rename })
+  const copyItems = rowCopyItems({ resume: context.resume })
+  const groups = sessionMenuGroups(summary, context)
   return (
     <>
       {what && <MenuWhat name={sessionTitle(summary)} hostId={hostId} />}
-      {sessionMenuGroups(summary, context).map((group, index) => (
+      {groups.map((group, index) => (
         <DropdownMenuGroup key={group[0]}>
+          {index === groups.length - 1 && (
+            <MenuSlot
+              place="session"
+              hostId={hostId}
+              sessionId={id}
+              subject={() => ({ kind: 'session', id })}
+            />
+          )}
           {index > 0 && <DropdownMenuSeparator />}
           {group.map(item)}
         </DropdownMenuGroup>
@@ -1297,7 +1336,7 @@ export function MultiSessionMenuItems({
                 const archiveIcon = archivePending ? (
                   <RingSpinner aria-hidden className="size-3.5" />
                 ) : (
-                  <MenuGlyph icon={Archive01Icon} />
+                  <MenuGlyph icon={Archive03Icon} />
                 )
                 if (subSessions === 0) {
                   return (

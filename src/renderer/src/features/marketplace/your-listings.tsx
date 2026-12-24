@@ -36,6 +36,7 @@ import { LEGACY_OFFICIAL } from '@shared/workflow'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { Bar } from '@renderer/components/ui/bar'
 import { toast } from '@renderer/components/ui/toast'
 import { identityOf, type Identity } from '@renderer/features/account/model'
 import { bytes, count, monthDay } from '@renderer/lib/format'
@@ -56,6 +57,7 @@ import { useInstalledPlugins } from './plugin-hooks'
 import { isPluginItem, pluginTitle } from './plugin-model'
 import { ListingDialogs, type ListingDialog } from './publish-dialogs'
 import { openPublishFolder, openPublishReview, openPublishSheet } from './publish-flow'
+import { problemLine } from './publish-review-model'
 import { usePublishedIcon, usePublishedStore } from './published-hooks'
 import { publishedItem } from './published-keys'
 import { askAgent, folderShown, harnessName, isHarness, listingSubject } from './published-model'
@@ -408,6 +410,8 @@ function DraftCard({ draft, listing }: { draft: PublishDraft; listing: MineListi
   const icon = usePublishedIcon(draft.listingId)
   const { manifest } = draft
   const refused = draft.error !== null
+  const [first, ...others] = draft.problems
+  const reason = first ? problemLine(first) : draft.error
   const agentId = manifest.agent ?? draft.agentId?.split('~')[0]
   const agent = harnessName(agentId)
   const shown = folderShown(hostId, draft.path)
@@ -433,11 +437,9 @@ function DraftCard({ draft, listing }: { draft: PublishDraft; listing: MineListi
         </>
       }
       detail={
-        draft.error || draft.problems[0]?.text || draft.problems[0]?.message
-          ? t('publishPage.list.reason', {
-              reason: draft.error || draft.problems[0]?.text || draft.problems[0]?.message,
-            })
-          : null
+        others.length > 0
+          ? t('publishPage.list.reasons', { reason, count: others.length })
+          : reason && t('publishPage.list.reason', { reason })
       }
       action={
         <Button size="sm" variant="primary" onClick={review}>
@@ -684,7 +686,7 @@ function useLocalPublishCandidates(): LocalPublishCandidate[] {
     }
 
     for (const plugin of installedPlugins ?? []) {
-      if (plugin.source.kind !== 'local') continue
+      if (!plugin.development || plugin.source.kind !== 'local') continue
       const name = pluginTitle(plugin.contents, locale)
       const localPath = plugin.source.path
       items.push({
@@ -1001,13 +1003,11 @@ function Listings({ published, error }: { published: ReadyMarketPublished; error
                   <Stat
                     label={t('publishFlow.listings.storage')}
                     below={
-                      <span className="pf-meter" aria-hidden="true">
-                        <i
-                          style={{
-                            width: `${Math.max(2, Math.min(100, (storage.bytes / storage.limit) * 100))}%`,
-                          }}
-                        />
-                      </span>
+                      <Bar
+                        className="pf-meter"
+                        value={(storage.bytes / storage.limit) * 100}
+                        least={2}
+                      />
                     }
                   >
                     {bytes(storage.bytes)}{' '}

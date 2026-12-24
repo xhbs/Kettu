@@ -38,6 +38,7 @@ import { useWorkflowsStore, workflowsKey } from '@renderer/stores/workflows'
 import { InstalledView, YourListingsPage } from './lazy-views'
 import { Directory } from './directory'
 import { useAttentionSummary } from './hooks'
+import { useLinkHeld } from './link-held'
 import { SkillSheetHost } from './skill-sheet'
 import { BotAvatarChooserHost } from './bot-avatar-chooser'
 import { QuickAgentsHost } from './install-dialogs'
@@ -192,7 +193,11 @@ function MarketplaceShell({
     .map((h) => h.id ?? '')
     .join('\0')
 
+  // A link opened while the catalog is off is asked about first: nothing is read from the network.
+  const linkHeld = useLinkHeld(item)
+
   useEffect(() => {
+    if (linkHeld) return
     if (scopeInfo.hasMultipleComputers) {
       for (const target of scopeInfo.allHosts) {
         if (!target.online) continue
@@ -226,6 +231,7 @@ function MarketplaceShell({
     scope.hostId,
     chosenOffline,
     isListing,
+    linkHeld,
   ])
 
   // Account & publisher status for the Publishing group in the rail.
@@ -235,6 +241,7 @@ function MarketplaceShell({
   const published = publishedStore((s) => s.published)
 
   useEffect(() => {
+    if (linkHeld) return
     const state = publishedStore.getState()
     if (state.account === undefined) void state.loadAccount()
     else if (
@@ -244,7 +251,7 @@ function MarketplaceShell({
     ) {
       void state.load()
     }
-  }, [publishedStore, hostAccount])
+  }, [publishedStore, hostAccount, linkHeld])
 
   const localSignedIn = scope.hostId === null && accountStatus?.state === 'signed-in' && !cloudOff
   const signedIn = localSignedIn || Boolean(hostAccount)
@@ -312,11 +319,19 @@ function MarketplaceShell({
       pluginRuntime,
       pluginSort,
     } = useMarketplaceStore.getState()
-    return `${scope.hostId ?? ''}|dir|${tab}|${subtab ?? ''}|${currentQuery}|${skillPublisher}|${pluginRuntime}|${pluginSort}`
+    // An item opened from the results comes back under its own kind's tab; the results are the same.
+    const place = currentQuery.trim() ? 'search' : `${tab}|${subtab ?? ''}`
+    return `${scope.hostId ?? ''}|dir|${place}|${currentQuery}|${skillPublisher}|${pluginRuntime}|${pluginSort}`
   }
 
   // Restore saved scroll position on history back, or reset to top when opening a new page.
-  const prevRoute = useRef<{ scope: typeof scope; tab: MarketplaceTab; searching: boolean }>({
+  const prevRoute = useRef<{
+    item: string | null
+    scope: typeof scope
+    tab: MarketplaceTab
+    searching: boolean
+  }>({
+    item,
     scope,
     tab,
     searching,
@@ -398,9 +413,11 @@ function MarketplaceShell({
   // Reset scroll position to top when switching rail sections or toggling search.
   useLayoutEffect(() => {
     const prev = prevRoute.current
-    prevRoute.current = { scope, tab, searching }
+    prevRoute.current = { item, scope, tab, searching }
     if (
       item !== null ||
+      // Leaving an item page is the effect above's to place.
+      prev.item !== null ||
       prev.scope !== scope ||
       (prev.tab === tab && prev.searching === searching)
     ) {
@@ -453,6 +470,8 @@ function MarketplaceShell({
             ref={scroller}
             aria-busy={reading || undefined}
             className="k-mkt-scroll"
+            // The page's elevated notices go back under the drawer while it is open.
+            data-protected-suppressed={effectiveDrawerOpen ? '' : undefined}
             onScroll={(event) => {
               const key = scrollKey()
               const top = event.currentTarget.scrollTop

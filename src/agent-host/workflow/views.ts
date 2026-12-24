@@ -20,6 +20,7 @@ import {
 import type { AgentId, TaskDeliveryEntry } from '@shared/thread'
 import { collectStepRoundSessions } from '@shared/workflow-step-rows'
 import { currentLocale } from '../i18n'
+import { keptWorktrees } from './branch-worktrees'
 import { arrowKey, stepOf } from './graph'
 import type { LaneRecord, RoundRecord, TaskRecord } from './model'
 
@@ -45,6 +46,12 @@ function latestRound(task: TaskRecord, stepId: string): RoundRecord | undefined 
   return task.rounds.findLast((round) => round.stepId === stepId)
 }
 
+/** Whether the agent of the step that ends the task is resolving the merge the end waits on. */
+function agentMerges(task: TaskRecord): boolean {
+  const round = task.rounds.find((r) => r.id === task.ending?.roundId)
+  return task.ending?.byAgent === true && round !== undefined && WORKING.has(round.state)
+}
+
 function stepState(task: TaskRecord, stepId: string): StepState {
   const waiting = task.waiting.find((w) => w.stepId === stepId)
   const round = latestRound(task, stepId)
@@ -55,7 +62,7 @@ function stepState(task: TaskRecord, stepId: string): StepState {
     return 'waiting'
   }
   if (!round) return 'not_reached'
-  if (task.ending?.roundId === round.id) {
+  if (task.ending?.roundId === round.id && !agentMerges(task)) {
     return task.ending.conflicts.length > 0 || task.ending.error !== null ? 'error' : 'done'
   }
   switch (round.state) {
@@ -101,7 +108,13 @@ export function needsOf(task: TaskRecord): TaskNeed[] {
       maxDurationMinutes: task.circuitBreaker.maxDurationMinutes,
     })
   }
+  const endMerge =
+    task.ending !== null &&
+    (task.ending.conflicts.length > 0 || task.ending.error !== null) &&
+    !agentMerges(task)
   for (const round of task.rounds) {
+    // The merge its end waits on is what this round needs now.
+    if (endMerge && round.id === task.ending!.roundId) continue
     if (round.state === 'person') {
       needs.push({ kind: 'person', stepId: round.stepId, roundId: round.id })
     } else if (round.state === 'reviewing') {
@@ -142,7 +155,7 @@ export function needsOf(task: TaskRecord): TaskNeed[] {
       needs.push({ kind: 'blocked', stepId: waiting.stepId, reason: waiting.blocked })
     }
   }
-  if (task.ending && (task.ending.conflicts.length > 0 || task.ending.error !== null)) {
+  if (task.ending && endMerge) {
     const round = task.rounds.find((r) => r.id === task.ending!.roundId)
     needs.push({
       kind: 'end_merge',
@@ -357,6 +370,7 @@ export function deliverablesOf(
 
 export function viewOf(task: TaskRecord, pullRequests: readonly string[] = []): TaskView {
   const pins = structuredClone(task.pins)
+  const kept = keptWorktrees(task)
   return {
     ...summaryOf(task),
     text: task.text,
@@ -387,6 +401,7 @@ export function viewOf(task: TaskRecord, pullRequests: readonly string[] = []): 
       ? { circuitBreaker: task.circuitBreaker ? structuredClone(task.circuitBreaker) : null }
       : {}),
     deliverables: deliverablesOf(task, pullRequests),
+    ...(kept.length > 0 ? { keptWorktrees: kept } : {}),
   }
 }
 

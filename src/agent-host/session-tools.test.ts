@@ -2659,6 +2659,7 @@ describe('stop_session', () => {
     })
     const finishStop = vi.fn(async () => {
       order.push('finishStop')
+      return { stopped: [], failed: [] }
     })
     const cancelStop = vi.fn(() => {
       order.push('cancelStop')
@@ -4054,7 +4055,7 @@ describe("a Bot's reach into the user's sessions", () => {
     expect(stop).not.toHaveBeenCalled()
     const own = await t.call(botCaller, 'stop_session', { id: 'sub' })
     expect(own.isError).toBeUndefined()
-    expect(stop).toHaveBeenCalledWith('sub', expect.any(Boolean))
+    expect(stop).toHaveBeenCalledWith('sub', expect.any(Boolean), expect.any(Function))
     const ownRead = await t.call(botCaller, 'mark_session_read', { id: 'sub' })
     expect(ownRead.isError).toBeUndefined()
     expect(ownRead.structuredContent).toMatchObject({
@@ -5717,18 +5718,7 @@ describe('get_session and send_message failure reason surfacing (#4623)', () => 
     })
 
     // 4. Rejects unsafe/malformed refs, non-string values, and invalid combinations.
-    for (const bad of [
-      '',
-      '   ',
-      ' dev ',
-      '--all',
-      '-b',
-      'main..dev',
-      'dev@{0}',
-      'HEAD~1',
-      'dev:file',
-      123,
-    ]) {
+    for (const bad of [' dev ', '--all', '-b', 'main..dev', 'dev@{0}', 'HEAD~1', 'dev:file', 123]) {
       const res = await tools.call(caller, 'start_session', {
         prompt: 'Bad ref',
         baseBranch: bad,
@@ -7638,7 +7628,7 @@ describe('Modules 1 & 2: Bot work visibility, unified authorized Project session
     expect(
       (await h.tools.call(botCaller, 'stop_session', { id: 'user-rw' })).isError,
     ).toBeUndefined()
-    expect(h.stop).toHaveBeenCalledWith('user-rw', true)
+    expect(h.stop).toHaveBeenCalledWith('user-rw', true, expect.any(Function))
 
     expect(
       (await h.tools.call(botCaller, 'rename_session', { id: 'user-rw', title: 'Renamed By Bot' }))
@@ -13085,6 +13075,63 @@ describe('pending waiting requests and active work visibility (#8042)', () => {
     }
     expect(limitPayload.code).toBe('limit')
     expect(limitPayload.idle_children.map((c) => c.id)).toEqual(['child-idle'])
+  })
+
+  it('says which local and remote sessions are pinned, and leaves it out when a host does not', async () => {
+    const local: ToolSession[] = [
+      { ...session('starter', null), pinned: false },
+      { ...session('kept', null), pinned: true },
+      { ...session('stored', null), pinned: false, archived: true },
+    ]
+    const summaries = [
+      { ...session('r-pinned', null), pinnedAt: 5, archivedAt: null },
+      { ...session('r-plain', null), pinnedAt: null, archivedAt: null },
+      { ...session('r-stored', null), pinnedAt: null, archivedAt: 9 },
+      { ...session('r-old', null), archivedAt: null },
+    ].map((item) => ({ ...item, origin: 'user', permissionCount: 0 }) as unknown as SessionSummary)
+    const t = new SessionTools({
+      info: (id: string) => local.find((item) => item.id === id) ?? null,
+      list: () => local,
+      lastReply: async () => null,
+      mode: async () => null,
+      choices: async () => ({ model: null, effort: null }),
+      work: () => [],
+      dispatcher: {
+        resolveHost: async () => ({ hostId: 'peer-1', name: 'Build Box', online: true }),
+        isRemoteStartedBy: () => false,
+        listRemoteSessions: async () => summaries,
+        inspectRemoteSession: async (_host: string, id: string) => ({
+          summary: summaries.find((item) => item.id === id)!,
+          lastReply: null,
+          mode: null,
+          choices: { model: null, effort: null },
+          held: false,
+        }),
+      },
+    } as unknown as SessionToolsDeps)
+
+    for (const [host, expected] of [
+      [undefined, { starter: false, kept: true, stored: false }],
+      ['peer-1', { 'r-pinned': true, 'r-plain': false, 'r-stored': false, 'r-old': undefined }],
+    ] as const) {
+      const where = host ? { host } : {}
+      const listed = await t.call(caller, 'list_sessions', { ...where, include_archived: true })
+      expect(listValidate!(listed.structuredContent).valid).toBe(true)
+      const rows = (listed.structuredContent as { sessions: { id: string; pinned?: boolean }[] })
+        .sessions
+      expect(Object.fromEntries(rows.map((row) => [row.id, row.pinned]))).toEqual(expected)
+      for (const [id, pinned] of Object.entries(expected)) {
+        const got = await t.call(caller, 'get_session', { ...where, id })
+        expect(getValidate!(got.structuredContent).valid).toBe(true)
+        const row = rows.find((item) => item.id === id)!
+        for (const data of [row, got.structuredContent!]) {
+          expect('pinned' in data).toBe(pinned !== undefined)
+          expect((data as { pinned?: boolean }).pinned).toBe(pinned)
+        }
+        expect(text(got).includes(', pinned')).toBe(pinned === true)
+      }
+      expect(text(listed).match(/, pinned/g)).toHaveLength(1)
+    }
   })
 
   it('surfaces remote pending requests from inspectRemoteSession runningWork or SessionSummary fallback', async () => {

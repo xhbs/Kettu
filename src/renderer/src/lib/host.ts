@@ -1,3 +1,4 @@
+import { withArtifactTypes } from './artifact-types-asked'
 import type {
   HostEvent,
   HostMethod,
@@ -21,6 +22,7 @@ import type {
   TerminalParams,
   TerminalResult,
 } from '@shared/terminal-host'
+import { hostDownReason, qualifyFolderAnswer, qualifyFolderChange } from './host-folder-change'
 import { hostOfPath, hostPath, onHost } from './host-paths'
 import { i18n } from './i18n'
 import { readJson, writeJson } from './storage'
@@ -536,8 +538,9 @@ export function host<M extends HostMethod>(
 export function hostAt<M extends HostMethod>(
   hostId: string | null,
   method: M,
-  params: HostParams<M>,
+  given: HostParams<M>,
 ): Promise<HostResult<M>> {
+  const params = withArtifactTypes(method, given)
   const contextSessionId =
     typeof params === 'object' &&
     params !== null &&
@@ -607,6 +610,7 @@ async function showOnHosts(
 ): Promise<void> {
   const payload = (ids: string[]): HostParams<'sessions.show'> => ({
     sessionIds: ids,
+    ...(ids.length > 0 ? { reminders: true } : {}),
     ...(focused !== undefined && ids.length > 0 ? { focused } : {}),
     ...(opened !== undefined && ids.length > 0
       ? { opened: opened.filter((id) => ids.includes(id)) }
@@ -633,7 +637,7 @@ export function toHost(method: string, params: unknown, depth: number): unknown 
         (key === 'cwd' && method === 'sessions.previewImportable') ||
         (key === 'project' && method.startsWith('memory.')) ||
         ((key === 'folderPath' || key === 'filePath') && method === 'attachments.add') ||
-        ((key === 'path' || key === 'before') && isProjectCall(method)) ||
+        ((key === 'path' || key === 'before' || key === 'to') && isProjectCall(method)) ||
         (key === 'repositoryPath' &&
           (method === 'worktrees.addRepository' || method === 'projects.addRepository')))
     ) {
@@ -651,7 +655,7 @@ export function toHost(method: string, params: unknown, depth: number): unknown 
     } else if (typeof value === 'string' && key === 'routineId' && method.startsWith('routines.')) {
       copy[key] = rawRoutineId(value)
     } else if (
-      ((key === 'botIds' && method === 'bots.dismissIdle') ||
+      ((key === 'botIds' && (method === 'bots.dismissIdle' || method === 'bots.createGroup')) ||
         (key === 'exceptions' && method === 'bots.update')) &&
       Array.isArray(value)
     ) {
@@ -740,6 +744,7 @@ export function fromHost(
       added.repositoryPath = onHost(hostId, added.repositoryPath)
     }
   }
+  qualifyFolderAnswer(hostId, method, result)
   if (method === 'git.repositories') qualifyRepositorySummaries(hostId, result)
   if (method === 'sessions.importBatch' && result && typeof result === 'object') {
     const batch = result as { addedProjects?: unknown }
@@ -855,6 +860,7 @@ export function fromHostEvent(hostId: string, event: HostEvent): HostEvent {
     return event
   }
   if (event.type === 'projects.changed') qualifyProjects(hostId, event.projects)
+  if (event.type === 'projects.folderChangeChanged') qualifyFolderChange(hostId, event.change)
   if (event.type === 'routine.changed') qualifyRoutines(hostId, event.routine)
   if (
     event.type === 'projects.deepScanProgress' &&
@@ -1145,6 +1151,12 @@ export function fromLocalHostEvent(event: HostEvent): HostEvent {
   return event
 }
 
+function learnChatHosts(hostId: string, chats: unknown): void {
+  for (const chat of Array.isArray(chats) ? (chats as { sessionId?: unknown }[]) : []) {
+    if (typeof chat?.sessionId === 'string') sessionHosts.set(chat.sessionId, hostId)
+  }
+}
+
 /** The Bots, requests and Bot sessions a host's result or event names, learned as that host's. */
 function learnBots(hostId: string, value: unknown): void {
   if (typeof value !== 'object' || value === null) return
@@ -1157,12 +1169,14 @@ function learnBots(hostId: string, value: unknown): void {
     bots?: unknown
     botId?: unknown
     channels?: unknown
+    chats?: unknown
     displayPath?: unknown
     request?: unknown
     requests?: unknown
     sessionId?: unknown
     botSessionId?: unknown
   }
+  learnChatHosts(hostId, record.chats)
   const bots = Array.isArray(record.bots) ? record.bots : [record.bot ?? value]
   for (const bot of bots) {
     const item = bot as {
@@ -1177,11 +1191,7 @@ function learnBots(hostId: string, value: unknown): void {
     const scopedId = item.id as string
     learnBotHost(scopedId, hostId)
     if (typeof item.mainSessionId === 'string') sessionHosts.set(item.mainSessionId, hostId)
-    if (Array.isArray(item.chats)) {
-      for (const chat of item.chats as { sessionId?: unknown }[]) {
-        if (typeof chat?.sessionId === 'string') sessionHosts.set(chat.sessionId, hostId)
-      }
-    }
+    learnChatHosts(hostId, item.chats)
     if (typeof item.workspacePath === 'string') {
       learnBotWorkspaceHost(scopedId, item.workspacePath, hostId)
     }
@@ -1932,7 +1942,9 @@ export function reloadAppWindow(): void {
 export function errorMessage(error: unknown): string {
   // The preload cannot translate, so its one error a user meets is worded here.
   if (errorCode(error) === 'window_revoked') return i18n.t('errors.windowRevoked')
-  if (errorCode(error) === 'host_restarted') return i18n.t('errors.hostRestarted')
+  if (errorCode(error) === 'host_restarted') {
+    return hostDownReason(error) ?? i18n.t('errors.hostRestarted')
+  }
   if (errorCode(error) === 'host_offline') return i18n.t('errors.hostOffline')
   if (errorCode(error) === 'timeout') return i18n.t('errors.hostTimeout')
   if (errorCode(error) === 'terminal_not_allowed') return i18n.t('errors.terminalNotAllowed')

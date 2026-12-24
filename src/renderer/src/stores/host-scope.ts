@@ -64,6 +64,7 @@ import {
   createMarketplaceStore,
   marketConnectionChanged,
   marketKeysChanged,
+  skillProgressed,
   marketPluginsChanged,
   useMarketplaceStore,
   type MarketplaceStoreHook,
@@ -99,6 +100,7 @@ export interface ScopeApi {
     | 'chooseMcpbFile'
     | 'chooseExtensionFile'
     | 'choosePublishZip'
+    | 'choosePath'
     | 'chooseAgentBinary'
     | 'useFoundBinary'
     | 'chooseShell'
@@ -572,6 +574,9 @@ export function hostScopeEvent(hostId: string, event: HostEvent | HostAdminEvent
       if (other.scope.useMarketplaceStore.getState().terminal)
         void other.scope.useMarketplaceStore.getState().loadTerminal()
       break
+    case 'market.skillProgress':
+      skillProgressed(event, other.scope.useMarketplaceStore)
+      break
     case 'market.skillTerminalChanged':
       if (other.scope.useMarketplaceStore.getState().skillTerminal)
         void other.scope.useMarketplaceStore.getState().loadSkillTerminal()
@@ -1006,6 +1011,8 @@ function createScope(hostId: string): OtherScope {
     openLink: (id) => admin('sharing.openLink', { id }),
     visitors: (id) => admin('sharing.visitors', { id }),
     unpublish: (id) => admin('sharing.unpublish', { id }),
+    openPage: (ref) => admin('sharing.openPage', { ref }),
+    stopPage: (ref) => admin('sharing.stopPage', { ref }),
     setAuto: (enabled) => admin('sharing.setAuto', { enabled }),
     onChanged: (listener) => listen('sharing.changed', (event) => listener(event.status)),
   }
@@ -1035,6 +1042,7 @@ function createScope(hostId: string): OtherScope {
         chooseMcpbFile: () => Promise.resolve(null),
         chooseExtensionFile: () => Promise.resolve(null),
         choosePublishZip: () => Promise.resolve(null),
+        choosePath: (kind, current = null) => askPath(kind, current),
         openProject: () => askPath('project', null),
         chooseScratchRoot: (defaultPath = null) => askPath('scratchRoot', defaultPath ?? null),
         chooseAgentBinary: (harnessId: HarnessId) =>

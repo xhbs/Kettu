@@ -2,7 +2,8 @@
 // The store selector and hook-as-state rules guard against crashes TypeScript accepts and only
 // React reports at runtime (error #185, and hooks called as initializers or updaters), and the
 // window contents rule against one that ends the app. The error text rule guards against a failed
-// host request shown as "[object Object]".
+// host request shown as "[object Object]", the replacement text rule against content that breaks an
+// exported file, and the one way out rule against a request that misses the proxy.
 import { RuleTester } from 'eslint'
 import tseslint from 'typescript-eslint'
 import { describe, it } from 'vitest'
@@ -310,5 +311,95 @@ tester.run('no-raw-error-text', rules['no-raw-error-text'], {
     rawError("try { await run() } catch (error) { toast('Failed: ' + error) }"),
     rawError('run().then(done, (reason) => toast(String(reason)))'),
     rawError('run().catch(function (reason) { toast(String(reason)) })'),
+  ],
+})
+
+/** @param {string} code @param {string} messageId */
+const handMade = (code, messageId) => ({ code, errors: [{ messageId }] })
+
+tester.run('shared-parts', rules['shared-parts'], {
+  valid: [
+    '<Ring value={share} className="meter" />',
+    '<circle cx="8" cy="8" r="6" strokeDasharray="4 4" />',
+    // A donut chart, one of its parts.
+    '<circle r={r} strokeDasharray={`${part} ${length}`} strokeDashoffset={-start} />',
+    '<path d={line} strokeDasharray={dashed ? "4 3" : undefined} />',
+    '<Glyph icon={RefreshIcon} spin={busy ? "animate-spin" : undefined} />',
+    '<div role="radiogroup" className="theme-cards">{cards}</div>',
+    '<span className="limit-segments">{parts}</span>',
+  ],
+  invalid: [
+    handMade('<circle r={r} strokeDasharray={`${share * c} ${c}`} />', 'ring'),
+    handMade(
+      '<div role="progressbar" aria-valuenow={percent}><i style={{ width }} /></div>',
+      'bar',
+    ),
+    handMade('<span className="size-3 animate-spin rounded-full border" />', 'spinner'),
+    handMade("<span className={cn('inline-flex', busy && 'animate-spin')} />", 'spinner'),
+    handMade('<div className="diag__seg" role="group">{levels}</div>', 'segmented'),
+    handMade('<div role="tablist" className="logs-segmented">{tabs}</div>', 'segmented'),
+  ],
+})
+
+/** @param {string} code */
+const expands = (code) => ({ code, errors: [{ messageId: 'text' }] })
+
+tester.run('no-replacement-text', rules['no-replacement-text'], {
+  valid: [
+    'xml = xml.replace(/<a\\/>/, () => filter)',
+    'xml.replaceAll(short, function () { return long })',
+    "text.replace(/&/g, '&amp;').replace(/(a)(b)/, '$2$1')",
+    'types.replace("</Types>", `<Override PartName="x"/></Types>`)',
+    "const END = '</Types>'; types.replace(/x/, `<Override/>${END}`)",
+    'const mark = (c) => `<${c}>`; text.replace(/x/g, mark)',
+    'function mark(c) { return c } text.replace(/x/g, mark)',
+    'href.replace(/[()]/g, encodeURIComponent)',
+    // A store's own replace, with one argument.
+    'history.replace(entry)',
+  ],
+  invalid: [
+    // #9842: a filter's text, already escaped for XML.
+    expands('const filter = filterXml(sheet.filter); xml = xml.replace(/<a\\/>/, filter)'),
+    expands('function put(xml, part) { return xml.replace("</Types>", part) }'),
+    expands('types.replace("</Types>", `<Override PartName="/${part.path}"/></Types>`)'),
+    expands("xml.replaceAll('NAME', escapeXml(name))"),
+    expands("xml?.replace('NAME', '<b>' + sheet.name)"),
+    expands("let end = '</a>'; xml.replace('x', end)"),
+    expands("xml.replace('x', (on ? name.text : '') as string)"),
+  ],
+})
+
+/** @param {string} code @param {number} [count] */
+const past = (code, count = 1) => ({
+  code,
+  errors: Array.from({ length: count }, () => ({ messageId: 'past' })),
+})
+
+tester.run('one-way-out', rules['one-way-out'], {
+  valid: [
+    "import { hostFetch } from './network'; await hostFetch(url)",
+    'function read(fetch) { return fetch(url) }',
+    'interface Deps { fetch?: typeof globalThis.fetch; other: typeof fetch }',
+    'const { fetch } = this.deps; await fetch(url)',
+    'await this.deps.fetch(url)',
+    "import http from 'node:http'; http.createServer(answer)",
+    "import type { ClientRequest } from 'node:http'; import { createServer } from 'node:http'",
+    "import type { WebSocket } from 'ws'; let socket: WebSocket",
+    "import WebSocket from 'ws'; socket.readyState === WebSocket.OPEN",
+    "import type { Fetch } from './proxy-fetch'; import { isLoopback } from './proxy-fetch'",
+  ],
+  invalid: [
+    past('await fetch(url)'),
+    past('const net = options.fetch ?? fetch'),
+    past('function read(fetcher = fetch) { return fetcher(url) }'),
+    past('await globalThis.fetch(url)'),
+    past("import http from 'node:http'; http.request(url)"),
+    past("import * as https from 'https'; https.get(url)"),
+    past("import { request } from 'node:https'"),
+    past("import { fetch } from 'undici'"),
+    past("import { proxyFetch } from '../proxy-fetch'"),
+    past("import { createProxyAgent, resolveProxyForUrl } from './proxy-resolve'", 2),
+    past("import WebSocket from 'ws'; new WebSocket(url)"),
+    past('new WebSocket(url)'),
   ],
 })

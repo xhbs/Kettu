@@ -108,7 +108,7 @@ import { getReenterableRemoteDesktopSession } from '@renderer/stores/remote-desk
 import type { RoutineExampleId } from '@renderer/features/routines/examples'
 import type { RoutineDuplicateDraft } from '@renderer/features/routines/model'
 import type { BotAvatar, BotCreatedBy, BotExampleId, BotGrant, BotLimits } from '@shared/bots'
-import { isPhoneWindow, NARROW_WINDOW } from '@renderer/features/shell/narrow'
+import { isNarrowWindow, isPhoneWindow, NARROW_WINDOW } from '@renderer/features/shell/narrow'
 import { armStopGuard } from '@renderer/features/session/composer/stop-guard'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { readJson, writeRaw } from '@renderer/lib/storage'
@@ -134,6 +134,7 @@ export interface BotPrefillDraft {
   effort: string | null
   grants: BotGrant[]
   limits: BotLimits
+  description?: string
   roleMarkdown: string
   createdBy?: BotCreatedBy
   /** Originating proposal card so Create on New Bot settles it and resumes the proposing turn. */
@@ -184,6 +185,8 @@ type PageView =
       prefill?: BotPrefillDraft
       /** The host a new Bot is made on, null being this computer. */
       hostId?: string | null
+      /** The name of the sidebar group the new Bot goes into. */
+      groupName?: string
     }
   // The Artifacts page, opened from the sidebar; with `deleted`, its Recently deleted view.
   | { kind: 'artifacts'; deleted?: true }
@@ -208,6 +211,14 @@ type PageView =
   | { kind: 'remote-desktop-hub' }
   // Built-in desktop & web Remote Desktop viewer targeting a paired host (or connected host on web).
   | { kind: 'remote-desktop'; hostId: string | null; hostName?: string }
+  // A view of a plugin on a page of its own; `hostId` is the computer the plugin is on.
+  | {
+      kind: 'plugin-page'
+      hostId: string | null
+      pluginId: string
+      viewId: string
+      params?: PluginViewParams
+    }
 
 /** A session as a place to return to. */
 export type SessionView = Extract<PaneView, { kind: 'session' }>
@@ -595,6 +606,8 @@ interface ViewStore {
    * device, separate from per-host `botOrder`.
    */
   globalBotOrder: string[]
+  /** Where the user put the merged list's Bot groups, by the keys of their computers' groups. */
+  globalBotGroupOrder: string[]
   /** 用户在侧边栏中手动展开子对话列表的 Bot ID 集合。 */
   expandedBots: Record<string, boolean>
   /** Parent sessions the user collapsed or expanded; others follow activity. */
@@ -677,6 +690,7 @@ interface Persisted {
   hostOrder?: string[]
   botOrder?: Record<string, string[]>
   globalBotOrder?: string[]
+  globalBotGroupOrder?: string[]
   expandedBots?: Record<string, boolean>
   expandedParents: Record<string, boolean>
   familyFinishedExpanded?: Record<string, boolean>
@@ -757,6 +771,9 @@ export const useViewStore = create<ViewStore>()(() => ({
   botOrder: savedBotOrder(saved.botOrder),
   globalBotOrder: Array.isArray(saved.globalBotOrder)
     ? saved.globalBotOrder.filter((id): id is string => typeof id === 'string')
+    : [],
+  globalBotGroupOrder: Array.isArray(saved.globalBotGroupOrder)
+    ? saved.globalBotGroupOrder.filter((id): id is string => typeof id === 'string')
     : [],
   expandedBots: savedBooleanMap(saved.expandedBots),
   expandedParents: saved.expandedParents ?? {},
@@ -1173,6 +1190,7 @@ function serializePersistedView(state: ViewStore): string {
     hostOrder: state.hostOrder,
     botOrder: state.botOrder,
     globalBotOrder: state.globalBotOrder,
+    globalBotGroupOrder: state.globalBotGroupOrder,
     expandedBots: state.expandedBots,
     // Limit persisted expanded parents so 500+ parent sessions do not bloat localStorage.
     expandedParents: remembered(state.expandedParents),
@@ -1236,6 +1254,7 @@ useViewStore.subscribe((state, previous) => {
     state.hostOrder === previous.hostOrder &&
     state.botOrder === previous.botOrder &&
     state.globalBotOrder === previous.globalBotOrder &&
+    state.globalBotGroupOrder === previous.globalBotGroupOrder &&
     state.expandedBots === previous.expandedBots &&
     state.expandedParents === previous.expandedParents &&
     state.familyFinishedExpanded === previous.familyFinishedExpanded &&
@@ -1989,7 +2008,7 @@ export function registerOpenAgainListener(listener: OpenAgainListener): void {
   openAgainListener = listener
 }
 
-function guardViewChange(
+export function guardViewChange(
   proceed: () => void,
   options?: { leavesSettings?: boolean; leavesMain?: boolean },
 ): boolean {
@@ -3084,11 +3103,13 @@ export function openBotEditor(
     example,
     prefill,
     hostId = null,
+    groupName,
   }: {
     replace?: boolean
     example?: BotExampleId
     prefill?: BotPrefillDraft
     hostId?: string | null
+    groupName?: string
   } = {},
 ): void {
   if (botId !== null) {
@@ -3104,6 +3125,7 @@ export function openBotEditor(
           ...(example ? { example } : {}),
           ...(prefill ? { prefill } : {}),
           ...(botId === null && hostId !== null ? { hostId } : {}),
+          ...(groupName ? { groupName } : {}),
         },
         settings: { ...s.settings, open: false },
       }))
@@ -3282,6 +3304,18 @@ export function unpinMarketplaceHost(): void {
         ...(nextMain !== s.main ? { main: nextMain } : {}),
         ...(nextLast !== s.lastMarketplaceView ? { lastMarketplaceView: nextLast } : {}),
       }
+    }),
+  )
+}
+
+/** Shows `next` in place of the listing `item`, as no step of the history; nothing once it was left. */
+export function replaceMarketplaceItem(item: string, next: string): void {
+  inPlace(() =>
+    useViewStore.setState((s) => {
+      const swap = <V extends { item?: string }>(view: V): V => ({ ...view, item: next })
+      const main = s.main.kind === 'marketplace' && s.main.item === item ? swap(s.main) : s.main
+      const last = s.lastMarketplaceView
+      return { main, lastMarketplaceView: last?.item === item ? swap(last) : last }
     }),
   )
 }
@@ -4090,9 +4124,23 @@ export function setSidebarView(sidebarView: SidebarView): void {
 
 /** Toggles the sidebar body between the Activity view and the project list. */
 export function toggleSidebarActivity(): void {
+  // Out of sight, the sidebar opens on Activity whatever it showed before.
+  if (!sidebarInView(useViewStore.getState(), isNarrowWindow())) {
+    setSidebarView('activity')
+    setSidebarPanelOpen(true)
+    return
+  }
   useViewStore.setState((s) => ({
     sidebarView: s.sidebarView === 'activity' ? 'projects' : 'activity',
   }))
+}
+
+/** Whether the sidebar's list is on screen: shown for good, floating, or as a narrow window's drawer. */
+export function sidebarInView(
+  s: Pick<ViewStore, 'sidebarCollapsed' | 'sidebarDrawer' | 'sidebarPeek'>,
+  narrow: boolean,
+): boolean {
+  return narrow ? s.sidebarDrawer : !s.sidebarCollapsed || s.sidebarPeek !== null
 }
 
 /** The panes with `panel` set to `pane`, or closed when null; the last changed comes last. */
@@ -5573,6 +5621,8 @@ export function viewKey(view: HistoryView): string {
       return 'remote-desktop-hub'
     case 'remote-desktop':
       return `remote-desktop:${view.hostId ?? 'self'}`
+    case 'plugin-page':
+      return `plugin-page:${view.hostId ?? ''}/${view.pluginId}/${view.viewId}`
     default:
       return view.kind
   }

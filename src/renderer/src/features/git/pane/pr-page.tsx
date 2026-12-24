@@ -20,6 +20,7 @@ import {
   isMergeRequest,
   pullRequestNumberPrefix,
   remoteHostOf,
+  type ChangedFile,
   type CheckRun,
   type GitStatus,
   type GitTools,
@@ -28,6 +29,7 @@ import {
 import { Button, buttonVariants } from '@renderer/components/ui/button'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { Spinner } from '@renderer/components/ui/spinner'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { sessionLinkProps, useLinkSessionId } from '@renderer/features/session/open-link'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { longAgo, shortDuration } from '@renderer/lib/format'
@@ -56,6 +58,8 @@ export function PullRequestPage({
   pr,
   gh,
   glab = null,
+  files,
+  changesError,
   panel,
   onHandOff,
 }: {
@@ -63,6 +67,10 @@ export function PullRequestPage({
   pr: PullRequest | null
   gh: GitTools['gh']['state'] | null
   glab?: GitTools['gh']['state'] | null
+  /** Every changed file, null while they load. */
+  files: readonly ChangedFile[] | null
+  /** Non-null when the latest load of the changes failed. */
+  changesError: string | null
   panel: string
   onHandOff: (text: string) => void
 }) {
@@ -176,7 +184,9 @@ export function PullRequestPage({
       </div>
     )
   }
-  return <CreatePullRequest status={status} panel={panel} />
+  return (
+    <CreatePullRequest status={status} files={files} changesError={changesError} panel={panel} />
+  )
 }
 
 function Loading() {
@@ -336,17 +346,14 @@ function CopyLink({ url }: { url: string }) {
   }, [])
 
   const copy = (): void => {
-    void navigator.clipboard.writeText(url).then(
-      () => {
-        setCopied(true)
-        if (timer.current !== null) clearTimeout(timer.current)
-        timer.current = setTimeout(() => {
-          setCopied(false)
-          timer.current = null
-        }, 1500)
-      },
-      () => {},
-    )
+    void copyOrTell(url, () => {
+      setCopied(true)
+      if (timer.current !== null) clearTimeout(timer.current)
+      timer.current = setTimeout(() => {
+        setCopied(false)
+        timer.current = null
+      }, 1500)
+    })
   }
 
   return (

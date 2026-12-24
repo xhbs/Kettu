@@ -582,6 +582,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
   private readonly workflowsDir: string
   private readonly workflowsStateFile: string
   private botSyncContext: DesktopBotSyncContext | null = null
+  private loggedFailedThemes = ''
 
   constructor(private readonly deps: DesktopLocalSyncAdapterDeps) {
     this.commandsDir = join(deps.userDataPath, USER_COMMANDS_DIR)
@@ -671,9 +672,12 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
       ? await this.deps.themes.syncTweakInputs()
       : []
     const failedThemeIds = this.deps.themes?.failedThemeIds?.() ?? []
-    if (failedThemeIds.length > 0) {
+    const failedThemes = failedThemeIds.join(', ')
+    const loggedBefore = failedThemes === this.loggedFailedThemes
+    this.loggedFailedThemes = failedThemes
+    if (failedThemeIds.length > 0 && !loggedBefore) {
       this.deps.log?.warn(
-        `Skipping deletion check for ${failedThemeIds.length} theme(s) that failed to load: ${failedThemeIds.join(', ')}`,
+        `Skipping deletion check for ${failedThemeIds.length} theme(s) that failed to load: ${failedThemes}`,
       )
     }
 
@@ -844,12 +848,34 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
           : {}),
       },
       ...(hostSnapshot?.memories ? { memories: hostSnapshot.memories } : {}),
+      ...(hostSnapshot?.deletedMemories ? { deletedMemories: hostSnapshot.deletedMemories } : {}),
+      ...(hostSnapshot?.memoryProjects ? { memoryProjects: hostSnapshot.memoryProjects } : {}),
       ...(hostSnapshot?.memoryProviders ? { memoryProviders: hostSnapshot.memoryProviders } : {}),
       ...(secretsVault ? { secretsVault } : {}),
       hostsNetwork,
       ...(hostSnapshot?.projectMetas ? { tasksBoard: hostSnapshot.projectMetas } : {}),
       ...(unavailableScopes.length > 0 ? { unavailableScopes } : {}),
     }
+  }
+
+  async listFileIds(domain: 'commands-roles' | 'workflows'): Promise<string[]> {
+    const stems = async (dir: string, extension: RegExp): Promise<string[]> => {
+      const names = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return []
+        throw error
+      })
+      return names.filter((name) => extension.test(name)).map((name) => name.replace(extension, ''))
+    }
+    if (domain === 'commands-roles') {
+      const commands = await stems(this.commandsDir, /\.md$/i)
+      const roles = await stems(this.rolesDir, /\.md$/i)
+      return [...commands.map((id) => `command:${id}`), ...roles.map((id) => `role:${id}`)]
+    }
+    const host = await this.deps.agentHost?.readSnapshot().catch(() => null)
+    return [
+      ...(await stems(this.workflowsDir, /\.(?:ya?ml|md)$/i)),
+      ...(await readPluginWorkflowIdsFromState(this.workflowsStateFile, host?.pluginWorkflowIds)),
+    ]
   }
 
   async applyRemoteChanges(batch: SyncApplyBatch): Promise<SyncApplyResult> {
@@ -1232,7 +1258,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
           routineUpserts.push({ ...structuredClone(opt), enabled: false })
           routineUpsertIds.push(upsert.itemId)
         } else if (opt.kind === 'model_provider') {
-          modelProviderUpserts.push(structuredClone(opt))
+          modelProviderUpserts.push({ ...structuredClone(opt), replaces: upsert.replaces === true })
           modelProviderUpsertIds.push(upsert.itemId)
         }
         continue
@@ -2974,7 +3000,7 @@ export class DesktopLocalSyncAdapter implements LocalSyncAdapter {
         ) {
           continue
         }
-        batch.upserts.push({ domain, itemId, value })
+        batch.upserts.push({ domain, itemId, value, replaces: true })
       }
     }
 

@@ -57,6 +57,7 @@ import { Skeleton } from '@renderer/components/ui/skeleton'
 import { Textarea } from '@renderer/components/ui/textarea'
 import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { GitHostContext } from '@renderer/features/git/gh-reference-data'
 import { Markdown } from '@renderer/features/session/markdown'
 import { pastedImages, utf8ByteLength } from '@renderer/features/session/composer/attachments'
@@ -83,6 +84,7 @@ import { TurnDots } from '@renderer/features/session/turn-dots'
 import { PaneBody, PaneContext, PaneIcon, PanelButton } from '@renderer/features/shell/panel-button'
 import { bytes } from '@renderer/lib/format'
 import { errorMessage, host } from '@renderer/lib/host'
+import { sendErrorMessage } from '@renderer/lib/send-once'
 import { formatShortcut, isMac, isMod } from '@renderer/lib/platform'
 import { useFormattedShortcut } from '@renderer/lib/shortcuts'
 import {
@@ -110,6 +112,7 @@ import {
   setSideDraft,
   steerSide,
   storedImageInputs,
+  takeSideChatFocus,
   unqueueSide,
   useSideChatStore,
   type SideDraftImage,
@@ -121,6 +124,7 @@ import { SideChatControls } from './side-chat-controls'
 import { sideModelLabel, sideOverridesDifferFromSession } from './side-chat-options'
 import './side-chat.css'
 import { rowGlide } from '@renderer/lib/row-glide'
+import { useLevelName } from '@renderer/features/session/composer/level-name'
 
 const QUEUE_GLIDE = rowGlide('.kc-qi', ':has(:focus-visible)')
 
@@ -196,6 +200,7 @@ const SideDraftTextarea = memo(function SideDraftTextarea({
       value={text}
       placeholder={placeholder}
       aria-label={ariaLabel}
+      data-side-chat-input={sessionId}
       onChange={onChange}
       onKeyDown={onKeyDown}
       onPaste={onPaste}
@@ -369,8 +374,8 @@ const SideChat = memo(function SideChat({
   const atImageLimit = draftImages.length >= SIDE_IMAGE_LIMIT
 
   useEffect(() => {
-    if (focusAsked > 0) input.current?.focus()
-  }, [focusAsked])
+    if (focusAsked > 0 && takeSideChatFocus(sessionId)) input.current?.focus()
+  }, [focusAsked, sessionId])
 
   // Follows the newest answer while the reader is at the bottom, and always to a new question.
   const count = entries.length
@@ -473,6 +478,10 @@ const SideChat = memo(function SideChat({
       runningNow ? mode : undefined,
       images,
       askOverrides,
+      () => {
+        if (submittedDraft) clearSubmittedSideDraft(targetSessionId, submittedDraft)
+        setError(null)
+      },
     )
       .then((result) => {
         if (submittedDraft) {
@@ -483,7 +492,7 @@ const SideChat = memo(function SideChat({
           toast(t('sideChat.steerFallbackQueued'), undefined, { tone: 'info' })
         }
       })
-      .catch((reason: unknown) => setError(errorMessage(reason)))
+      .catch((reason: unknown) => setError(sendErrorMessage(reason)))
       .finally(() => setSending(false))
   }
 
@@ -636,7 +645,7 @@ const SideChat = memo(function SideChat({
         'queue',
         storedImageInputs(item.images),
         itemOverrides,
-      ).catch((reason: unknown) => offerUndo(item, errorMessage(reason)))
+      ).catch((reason: unknown) => offerUndo(item, sendErrorMessage(reason)))
     } else {
       const block = queuedSideBlock(sessionId, item)
       if (block !== null) {
@@ -1146,6 +1155,7 @@ const SideEntry = memo(function SideEntry({
   canRetry: boolean
 }) {
   const { t } = useTranslation('session')
+  const levelName = useLevelName()
   const allOptions = useAgentOptionsStore((s) => optionsOn(s, hostId))
   const { providers: hostProviders } = useHostModelProviders(hostId)
   const [copied, setCopied] = useState(false)
@@ -1165,7 +1175,7 @@ const SideEntry = memo(function SideEntry({
           hostProviders,
         )
       : null,
-    entry.effort ?? null,
+    entry.effort ? levelName(entry.effort) : null,
     entry.fast === true
       ? t('sideChat.controls.fast')
       : entry.fast === false
@@ -1198,7 +1208,7 @@ const SideEntry = memo(function SideEntry({
   }
 
   const copy = () => {
-    void navigator.clipboard.writeText(entry.answer).then(() => {
+    void copyOrTell(entry.answer, () => {
       setCopied(true)
       setTimeout(() => setCopied(false), 1500)
     })

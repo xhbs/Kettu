@@ -1,24 +1,22 @@
-// Webhook calls with a `sessionKey` in their body: one persistent outside session per key, the line
-// of calls behind a running one, when a new session takes the key over, and what never crosses
-// between keys, webhooks and the owner's own permissions.
+// Webhook calls with a key: one session per key, the line of calls behind a running one, when a new
+// session takes the key over, at which permission each call runs, and what never crosses between
+// keys, webhooks and the owner's own permissions.
 
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentStatus } from '@shared/agent-host'
-import {
-  BOT_QUEUE_MAX,
-  BOT_WEBHOOK_SESSIONS_MAX,
-  type BotRemoteCall,
-  type BotWebhookInput,
-} from '@shared/bots'
+import type { BotRemoteCall, BotRequest, BotTemporaryGrant, BotWebhookInput } from '@shared/bots'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import type { FromSession } from '@shared/thread'
+import { BOT_WEBHOOK_CALLS_LOADED } from './bot-records'
 import { BotManager } from './manager'
 import type { BotManagerDeps, BotSessionBridge } from './manager-deps'
 import { BotStorage } from './storage'
-import { signWebhookBody, webhookSessionOf, type WebhookCall } from './webhooks'
+import { webhookKeyOf } from './webhook-sessions'
+import { signWebhookBody, type WebhookCall } from './webhooks'
 
 const MINUTE = 60_000
 
@@ -107,9 +105,10 @@ interface FakeSession {
   endedAt: number | null
   archivedAt: number | null
   outsideOnly: boolean
+  outsideTurns: boolean
 }
 
-describe('webhook calls with a session key', () => {
+describe('webhook calls with a key', () => {
   let dir: string
   let clock: number
   let seq: number
@@ -182,6 +181,7 @@ describe('webhook calls with a session key', () => {
           endedAt: null,
           archivedAt: null,
           outsideOnly: true,
+          outsideTurns: true,
         })
         return { sessionId, branch: null }
       }),
@@ -219,6 +219,7 @@ describe('webhook calls with a session key', () => {
           workPending: false,
           agentId: session.agentId,
           ...(session.outsideOnly ? { outsideOnly: true as const } : {}),
+          ...(session.outsideTurns ? { outsideTurns: true as const } : {}),
           ...(session.archivedAt !== null ? { archivedAt: session.archivedAt } : {}),
         }
       },
@@ -305,26 +306,51 @@ describe('webhook calls with a session key', () => {
 
   const ACCEPTED = { status: 'accepted' }
 
-  it('takes a key of plain printable characters up to its limit, from the body alone', () => {
-    const of = (body: unknown, headers: Record<string, string> = {}) =>
-      webhookSessionOf({ headers, body: Buffer.from(JSON.stringify(body)) })
-    expect(of({ sessionKey: 'chat:42/a' })).toEqual({ kind: 'key', key: 'chat:42/a', reset: false })
-    expect(of({ sessionKey: 'a', sessionReset: true })).toMatchObject({ reset: true })
-    expect(of({ sessionKey: 'a', sessionReset: 'yes' })).toMatchObject({ reset: false })
+  it('takes one key: from its header, then the address, then the body', () => {
+    const of = (body: unknown, headers: Record<string, string> = {}, query?: string) =>
+      webhookKeyOf({
+        headers,
+        body: Buffer.from(JSON.stringify(body)),
+        ...(query ? { query } : {}),
+      })
+    const all = { sessionKey: 'body' }
+    expect(of(all, { 'x-kettu-key': 'header' }, 'kettu_key=query')).toEqual({
+      kind: 'key',
+      key: 'header',
+    })
+    expect(of(all, {}, 'kettu_key=query')).toEqual({ kind: 'key', key: 'query' })
+    expect(of(all)).toEqual({ kind: 'key', key: 'body' })
+    // The header and the address take any text, as they always did.
+    expect(of({}, { 'x-kettu-key': 'order 42, 客户' }).kind).toBe('key')
     expect(of({ sessionKey: 'k'.repeat(128) }).kind).toBe('key')
     for (const key of ['', 'k'.repeat(129), 'a b', 'a\nb', '客户', 7, {}, []]) {
       expect(of({ sessionKey: key }).kind).toBe('bad')
     }
-    for (const body of [{}, { sessionKey: null }, { sessionReset: true }, 'text', [1]]) {
+    for (const body of [{}, { sessionKey: null }, 'text', [1]]) {
       expect(of(body).kind).toBe('none')
     }
+  })
+
+  it('leads to one session whichever way the key came, and names it in every callback', async () => {
+    const { hookId } = await botWith({ callbackUrl: 'https://shop.example.test/reply' })
+    await send(hookId, { n: 1 }, { 'x-kettu-key': 'c1' })
+    await finish(created[0]!.sessionId)
+    await send(hookId, { sessionKey: 'c1', n: 2 })
+    await finish(created[0]!.sessionId)
+    const viaAddress = call(hookId, { n: 3 })
+    await manager.handleWebhookCall({ ...viaAddress, query: 'kettu_key=c1' })
+    await finish(created[0]!.sessionId)
+    expect(created).toHaveLength(1)
+    expect(sent).toHaveLength(2)
+    await vi.waitFor(() => expect(posted).toHaveLength(3))
+    expect(posted.map((body) => JSON.parse(body).key)).toEqual(['c1', 'c1', 'c1'])
   })
 
   it('opens a session per call without a key, as before', async () => {
     const { hookId } = await botWith()
     await send(hookId, { n: 1 })
     await finish(created[0]!.sessionId)
-    await send(hookId, { n: 2, sessionReset: true })
+    await send(hookId, { n: 2 })
     expect(created).toHaveLength(2)
     expect(created[1]!.prompt).toContain('Each call opens a session of its own.')
     expect(sent).toEqual([])
@@ -382,11 +408,65 @@ describe('webhook calls with a session key', () => {
     expect(created).toHaveLength(1)
   })
 
+  describe('whose webhook is removed while a call is handed over', () => {
+    const REMOVED = { status: 'rejected', reason: 'This webhook was removed.' }
+    type Kept = { byRequest: Map<string, unknown>; bots: Map<string, { followUps: unknown }> }
+    const kept = () => (manager as unknown as { webhookSessions: Kept }).webhookSessions
+
+    /** Holds what `method` does until the returned function is called. */
+    function hold(method: 'createWorkSession' | 'sendMessage') {
+      const run = vi.mocked(bridge[method]).getMockImplementation() as (...a: unknown[]) => unknown
+      let go = () => {}
+      const gate = new Promise<void>((resolve) => (go = resolve))
+      vi.mocked(bridge[method] as (...a: unknown[]) => unknown).mockImplementation(
+        async (...args) => {
+          await gate
+          return run(...args)
+        },
+      )
+      return go
+    }
+
+    it('says so, and lets the work it opened go on', async () => {
+      const { botId, hookId } = await botWith()
+      const go = hold('createWorkSession')
+      const answer = send(hookId, { sessionKey: 'c1', n: 1 })
+      await vi.waitFor(() => expect(bridge.createWorkSession).toHaveBeenCalledTimes(1))
+      await manager.removeWebhook(botId, hookId)
+      expect(await answer).toEqual(REMOVED)
+      go()
+      await manager.webhookSessionsSettled()
+      expect(kept().byRequest.size).toBe(0)
+      expect((await manager.workOf(botId)).map((item) => item.status)).toEqual(['running'])
+      expect(stopped).toEqual([])
+      await finish(created[0]!.sessionId)
+      const [work] = await manager.workOf(botId)
+      expect(work).toMatchObject({ status: 'delivered', summary: 'Answer of work-2' })
+      expect((await manager.get(botId)).webhookDeliveries ?? []).toEqual([])
+    })
+
+    it('counts no call that went on in its session', async () => {
+      const { botId, hookId } = await botWith()
+      await send(hookId, { sessionKey: 'c1', n: 1 })
+      await finish(created[0]!.sessionId)
+      const go = hold('sendMessage')
+      const answer = send(hookId, { sessionKey: 'c1', n: 2 })
+      await vi.waitFor(() => expect(bridge.sendMessage).toHaveBeenCalledTimes(1))
+      await manager.removeWebhook(botId, hookId)
+      expect(await answer).toEqual(REMOVED)
+      go()
+      await manager.webhookSessionsSettled()
+      expect(sent).toHaveLength(1)
+      expect(created).toHaveLength(1)
+      expect(kept().byRequest.size).toBe(0)
+      expect(kept().bots.get(botId)?.followUps ?? null).toBeNull()
+    })
+  })
+
   it.each([
     ['archived', (id: string) => void (live.get(id)!.archivedAt = 1)],
     ['deleted', (id: string) => void live.delete(id)],
     ['switched to another agent', (id: string) => void (live.get(id)!.agentId = 'codex')],
-    ['widened by the owner', (id: string) => void (live.get(id)!.outsideOnly = false)],
   ])('opens a new session under the key once the old one was %s', async (_what, change) => {
     const { hookId } = await botWith()
     await send(hookId, { sessionKey: 'c1', n: 1 })
@@ -412,40 +492,51 @@ describe('webhook calls with a session key', () => {
     expect(live.get(created[1]!.sessionId)?.agentId).toBe('codex')
   })
 
-  it('starts over on sessionReset, in its turn behind what came before it', async () => {
+  it('goes on in it however long ago the last call was', async () => {
     const { hookId } = await botWith()
-    await send(hookId, { sessionKey: 'c1', n: 1 })
-    const first = created[0]!.sessionId
-    await send(hookId, { sessionKey: 'c1', n: 2 })
-    await send(hookId, { sessionKey: 'c1', n: 3, sessionReset: true })
-    await finish(first)
-    expect(sent.map((item) => item.sessionId)).toEqual([first])
-    expect(created).toHaveLength(1)
-    await finish(first)
-    expect(created).toHaveLength(2)
-    expect(created[1]!.prompt).toContain('"n":3')
-    expect(archived).toEqual([first])
-  })
-
-  it('renews after the idle time the webhook sets, and never on its own without one', async () => {
-    const { botId, hookId } = await botWith()
     await send(hookId, { sessionKey: 'c1' })
     await finish(created[0]!.sessionId)
     clock += 40 * 24 * 60 * MINUTE
     await send(hookId, { sessionKey: 'c1', n: 2 })
     expect(created).toHaveLength(1)
-    await finish(created[0]!.sessionId)
-    await manager.updateWebhook(botId, hookId, { sessionIdleMinutes: 30 })
-    clock += 29 * MINUTE
-    await send(hookId, { sessionKey: 'c1', n: 3 })
-    expect(created).toHaveLength(1)
-    await finish(created[0]!.sessionId)
-    clock += 31 * MINUTE
-    await send(hookId, { sessionKey: 'c1', n: 4 })
-    expect(created).toHaveLength(2)
+    expect(sent).toHaveLength(1)
   })
 
-  it('lets no call into a session above the lowered level, waiting calls included', async () => {
+  it('goes on in a session the owner uses too, after their turn and at its own level', async () => {
+    const { hookId } = await botWith({ maxLevel: 'read' })
+    await send(hookId, { sessionKey: 'c1', n: 1 })
+    const id = created[0]!.sessionId
+    await finish(id)
+    // The owner gives the session full access and is at work in it.
+    Object.assign(live.get(id)!, { outsideOnly: false, status: 'running' })
+    await send(hookId, { sessionKey: 'c1', n: 2 })
+    expect(sent).toEqual([])
+    await finish(id)
+    expect(created).toHaveLength(1)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toMatchObject({
+      sessionId: id,
+      from: { outside: true, bot: { level: 'read' } },
+    })
+    expect(sent[0]!.text).toContain("waits for the owner's approval")
+  })
+
+  it('leaves it on a computer that would run the call at the session’s own level', async () => {
+    const { hookId } = await botWith()
+    await send(hookId, { sessionKey: 'c1', n: 1 })
+    const first = created[0]!.sessionId
+    live.get(first)!.outsideTurns = false
+    await finish(first)
+    await send(hookId, { sessionKey: 'c1', n: 2 })
+    expect(created).toHaveLength(1)
+    await finish(first)
+    live.get(first)!.outsideOnly = false
+    await send(hookId, { sessionKey: 'c1', n: 3 })
+    expect(created).toHaveLength(2)
+    expect(sent).toHaveLength(1)
+  })
+
+  it('stops work above a lowered level, and runs what comes next at the new one', async () => {
     const { botId, hookId } = await botWith({ maxLevel: 'full' })
     await send(hookId, { sessionKey: 'busy', n: 1 })
     await send(hookId, { sessionKey: 'idle', n: 1 })
@@ -456,15 +547,31 @@ describe('webhook calls with a session key', () => {
 
     await manager.updateWebhook(botId, hookId, { maxLevel: 'read' })
     expect(stopped).toEqual([busy])
-    expect([...archived].sort()).toEqual([busy, idle].sort())
     await manager.webhookSessionsSettled()
-    expect(created).toHaveLength(3)
-    expect(created[2]).toMatchObject({ level: 'read' })
-    expect(created[2]!.prompt).toContain('"n":2')
-
     await send(hookId, { sessionKey: 'idle', n: 2 })
-    expect(created[3]).toMatchObject({ level: 'read' })
+    expect(sent.map((item) => [item.sessionId, item.from?.bot?.level])).toEqual([
+      [busy, 'read'],
+      [idle, 'read'],
+    ])
+    await finish(idle)
+    await manager.updateWebhook(botId, hookId, { maxLevel: 'full' })
+    await send(hookId, { sessionKey: 'idle', n: 3 })
+    expect(sent.at(-1)?.from?.bot?.level).toBe('full')
+    expect(created).toHaveLength(2)
+    expect(archived).toEqual([])
+  })
+
+  it('lets no call into a session above the lowered level where it would run at it', async () => {
+    const { botId, hookId } = await botWith({ maxLevel: 'full' })
+    await send(hookId, { sessionKey: 'c1', n: 1 })
+    const first = created[0]!.sessionId
+    live.get(first)!.outsideTurns = false
+    await finish(first)
+    await manager.updateWebhook(botId, hookId, { maxLevel: 'read' })
+    await send(hookId, { sessionKey: 'c1', n: 2 })
     expect(sent).toEqual([])
+    expect(created[1]).toMatchObject({ level: 'read' })
+    expect(archived).toEqual([first])
   })
 
   it('starts a call still in line at the level the webhook has by then', async () => {
@@ -482,7 +589,7 @@ describe('webhook calls with a session key', () => {
     }
     const after = created.filter((item) => item.level !== 'full')
     expect(after.at(-1)).toMatchObject({ level: 'read' })
-    expect(after.at(-1)!.prompt).toContain('level="read')
+    expect(after.at(-1)!.prompt).toContain('level="asks first')
   })
 
   it('takes nothing a call says about its level, session, agent or folder', async () => {
@@ -515,13 +622,13 @@ describe('webhook calls with a session key', () => {
     expect(sent.map((item) => item.sessionId)).toEqual([created[0]!.sessionId])
   })
 
-  it('answers alike for a new and a known key once the line is full', async () => {
+  it('answers alike for a new and a known key however many calls wait', async () => {
     const { hookId } = await botWith()
     await send(hookId, { sessionKey: 'c1' })
-    for (let n = 0; n < BOT_QUEUE_MAX; n++) await send(hookId, { sessionKey: 'c1', n })
+    for (let n = 0; n < 25; n++) await send(hookId, { sessionKey: 'c1', n })
     const known = await send(hookId, { sessionKey: 'c1', n: 'more' })
     const fresh = await send(hookId, { sessionKey: 'c2' })
-    expect(known.status).toBe('rejected')
+    expect(known).toEqual(ACCEPTED)
     expect(fresh).toEqual(known)
   })
 
@@ -574,20 +681,30 @@ describe('webhook calls with a session key', () => {
     expect(sent).toEqual([])
   })
 
-  it('replaces the key unused the longest once a webhook keeps too many', async () => {
+  it('takes a redelivered call again only when its work could not start', async () => {
     const { hookId } = await botWith()
-    for (let n = 0; n < BOT_WEBHOOK_SESSIONS_MAX; n++) {
-      await send(hookId, { sessionKey: `c${n}` })
-      await finish(created[n]!.sessionId)
-    }
-    await send(hookId, { sessionKey: 'c0', n: 2 })
-    await finish(created[0]!.sessionId)
-    await send(hookId, { sessionKey: 'one-more' })
+    const delivery = { 'x-kettu-delivery': 'd-1' }
+    vi.mocked(bridge.createWorkSession).mockRejectedValueOnce(new Error('No such agent'))
+    const failed = await send(hookId, { sessionKey: 'c1' }, delivery)
+    expect(failed).toMatchObject({ status: 'rejected' })
+    clock += 5_000
+    expect(await send(hookId, { sessionKey: 'c1' }, delivery)).toEqual(ACCEPTED)
+    expect(created).toHaveLength(1)
+    // The work started this time, so it is a repeat whatever became of it.
+    const id = created[0]!.sessionId
+    live.get(id)!.status = 'ready'
+    await manager.onLocalSessionUpdate({
+      sessionId: id,
+      status: 'failed',
+      permissionCount: 0,
+      error: 'The model stopped',
+    })
     await manager.webhookSessionsSettled()
-    expect(archived).toEqual([created[1]!.sessionId])
-    await send(hookId, { sessionKey: 'c0', n: 3 })
-    expect(sent.map((item) => item.sessionId)).toEqual(Array(2).fill(created[0]!.sessionId))
-  }, 30_000)
+    clock += 5_000
+    expect(await send(hookId, { sessionKey: 'c1' }, delivery)).toEqual(ACCEPTED)
+    expect(created).toHaveLength(1)
+    expect(sent).toEqual([])
+  })
 
   it('keeps every session of more than 100 ended calls, here and on a paired computer', async () => {
     const { botId, hookId } = await botWith()
@@ -648,6 +765,173 @@ describe('webhook calls with a session key', () => {
     expect(sent.at(-1)?.sessionId).toBe(two)
   })
 
+  describe('that left the latest calls while it waited', () => {
+    /** Calls recorded after one until it is no longer in memory; each only repeats the first. */
+    async function pushOut(hookId: string) {
+      const again = call(hookId, { note: 'again' })
+      for (let n = 0; n <= BOT_WEBHOOK_CALLS_LOADED; n++) {
+        await manager.handleWebhookCall({ ...again, deliveryId: `wh_again_${n}` })
+      }
+    }
+    async function listed(botId: string, webhookId: string, id: string) {
+      const { calls } = await manager.pages.webhookCalls({ botId, webhookId, limit: 100 })
+      return calls.find((item) => item.id === id)
+    }
+
+    it('keeps the work it led to, its result and its callback across a restart', async () => {
+      const { botId, hookId } = await botWith({ callbackUrl: 'https://ci.example.test/done' })
+      await send(hookId, { sessionKey: 'c1', n: 1 })
+      await send(hookId, { sessionKey: 'c1', n: 2 })
+      const id = `wh_${callSeq}`
+      await pushOut(hookId)
+      const session = created[0]!.sessionId
+      await finish(session)
+      expect(sent.map((item) => item.sessionId)).toEqual([session])
+      const request = (await manager.workOf(botId)).find((item) => item.sessionId === session)!
+      await vi.waitFor(async () =>
+        expect(await listed(botId, hookId, id)).toMatchObject({ requestId: request.id }),
+      )
+      await finish(session)
+      const whole = { requestId: request.id, result: 'done', callback: 'sent' }
+      await vi.waitFor(async () => expect(await listed(botId, hookId, id)).toMatchObject(whole))
+      await manager.dispose()
+      manager = makeManager()
+      await manager.load()
+      expect(await listed(botId, hookId, id)).toMatchObject(whole)
+    })
+
+    it('keeps why it was dropped', async () => {
+      const { botId, hookId } = await botWith()
+      await send(hookId, { sessionKey: 'c1', n: 1 })
+      await send(hookId, { sessionKey: 'c1', n: 2 })
+      const id = `wh_${callSeq}`
+      await pushOut(hookId)
+      await manager.updateWebhook(botId, hookId, { enabled: false })
+      await finish(created[0]!.sessionId)
+      await vi.waitFor(async () =>
+        expect(await listed(botId, hookId, id)).toMatchObject({ cause: 'off' }),
+      )
+    })
+
+    it('keeps that its session could not run it, and tells its caller once', async () => {
+      const { botId, hookId } = await botWith({ callbackUrl: 'https://ci.example.test/done' })
+      await send(hookId, { sessionKey: 'c1', n: 1 })
+      const id = `wh_${callSeq}`
+      await pushOut(hookId)
+      const update = {
+        sessionId: created[0]!.sessionId,
+        status: 'running',
+        permissionCount: 0,
+        workPending: true,
+        droppedCalls: [id],
+      }
+      await Promise.all([
+        manager.onLocalSessionUpdate(update),
+        manager.onLocalSessionUpdate(update),
+      ])
+      await vi.waitFor(async () =>
+        expect(await listed(botId, hookId, id)).toMatchObject({
+          cause: 'no_mode',
+          callback: 'sent',
+        }),
+      )
+      expect(posted).toHaveLength(1)
+    })
+  })
+
+  it('starts over on sessionReset, in its turn behind what came before it', async () => {
+    const { hookId } = await botWith()
+    await send(hookId, { sessionKey: 'c1', n: 1 })
+    const first = created[0]!.sessionId
+    await send(hookId, { sessionKey: 'c1', n: 2 })
+    await send(hookId, { sessionKey: 'c1', n: 3, sessionReset: true })
+    await finish(first)
+    expect(sent.map((item) => item.sessionId)).toEqual([first])
+    expect(created).toHaveLength(1)
+    await finish(first)
+    expect(created).toHaveLength(2)
+    expect(created[1]!.prompt).toContain('"n":3')
+    expect(archived).toEqual([first])
+    // Only `true` asks for it, and only of a key.
+    await finish(created[1]!.sessionId)
+    await send(hookId, { sessionKey: 'c1', n: 4, sessionReset: 'yes' })
+    expect(created).toHaveLength(2)
+  })
+
+  it('goes on with what 0.1.97 stored: an idle time, a session and a call to start over', async () => {
+    const { botId, hookId } = await botWith()
+    await send(hookId, { sessionKey: 'c1', n: 1 })
+    const first = created[0]!.sessionId
+    await finish(first)
+    await manager.dispose()
+    const change = async (file: string, from: string, to: string) => {
+      const text = await readFile(path.join(dir, file), 'utf8')
+      const kept = JSON.stringify(JSON.parse(text))
+      expect(kept).toContain(from)
+      await writeFile(path.join(dir, file), kept.replace(from, to))
+    }
+    await change(
+      path.join('bots', botId, 'bot.json'),
+      `"id":"${hookId}",`,
+      `"id":"${hookId}","sessionIdleMinutes":30,`,
+    )
+    const waits = { deliveryId: 'wh_old', at: clock, title: 'Shop chat', repeatId: null }
+    const waiting = [{ ...waits, data: 'from 0.1.97', reset: true }]
+    await change(
+      path.join('state', 'bots-runtime.json'),
+      '"waiting":[]',
+      `"waiting":${JSON.stringify(waiting)}`,
+    )
+
+    manager = makeManager()
+    await manager.load()
+    await vi.waitFor(() => expect(created).toHaveLength(2))
+    expect(created[1]!.prompt).toContain('from 0.1.97')
+    expect(archived).toEqual([first])
+    const second = created[1]!.sessionId
+    await finish(second)
+
+    const idle = async () => (await manager.get(botId)).webhooks![0]!.sessionIdleMinutes
+    await manager.updateWebhook(botId, hookId, { name: 'Shop' })
+    expect(await idle()).toBe(30)
+    clock += 29 * MINUTE
+    await send(hookId, { sessionKey: 'c1', n: 2 })
+    expect(sent.map((item) => item.sessionId)).toEqual([second])
+    await finish(second)
+    clock += 31 * MINUTE
+    await send(hookId, { sessionKey: 'c1', n: 3 })
+    expect(created).toHaveLength(3)
+
+    await finish(created[2]!.sessionId)
+    await manager.updateWebhook(botId, hookId, { sessionIdleMinutes: null })
+    expect(await idle()).toBeUndefined()
+    clock += 60 * MINUTE
+    await send(hookId, { sessionKey: 'c1', n: 4 })
+    expect(created).toHaveLength(3)
+  })
+
+  it('goes on in the session of a key long after, when much newer work is loaded instead', async () => {
+    const { hookId } = await botWith()
+    await send(hookId, { sessionKey: 'c1', n: 1 })
+    const { sessionId } = created[0]!
+    await finish(sessionId)
+    await manager.dispose()
+    const [ended] = await new BotStorage(dir, () => {}).loadRequests()
+    const newer = Array.from({ length: 150 }, (_, n) => ({
+      ...ended!,
+      id: `req_newer_${n}`,
+      sessionId: `newer-${n}`,
+      createdAt: ended!.createdAt + (n + 1) * MINUTE,
+    }))
+    await new BotStorage(dir, () => {}).saveRequests(newer)
+    clock += 5 * 24 * 60 * MINUTE
+
+    manager = makeManager()
+    await send(hookId, { sessionKey: 'c1', n: 2 })
+    expect(created).toHaveLength(1)
+    expect(sent.at(-1)?.sessionId).toBe(sessionId)
+  })
+
   it('turns an unusable key down and never writes a key to logs, answers or files', async () => {
     const { hookId } = await botWith()
     const key = 'customer-4711-secret'
@@ -662,9 +946,148 @@ describe('webhook calls with a session key', () => {
     // The body itself is the session's prompt; only the index of keys must not hold one.
     const files = await readdir(dir, { recursive: true, withFileTypes: true })
     for (const file of files) {
-      if (!file.isFile() || /requests/.test(file.name)) continue
+      if (!file.isFile() || /requests|^bots\.db/.test(file.name)) continue
       expect(await readFile(path.join(file.parentPath, file.name), 'utf8')).not.toContain(key)
     }
+    const db = new DatabaseSync(path.join(dir, 'state', 'bots.db'), { readOnly: true })
+    const rows = [
+      ...db.prepare('SELECT * FROM webhook_calls').all(),
+      ...db.prepare('SELECT * FROM lists').all(),
+    ]
+    db.close()
+    expect(rows.length).toBeGreaterThan(0)
+    expect(JSON.stringify(rows)).not.toContain(key)
+  })
+
+  describe('and what the owner allowed just once in its session', () => {
+    const PLACE = { hostId: null, projectMode: 'all_projects' as const, projectPaths: [] }
+    const HOME = { kind: 'computer' as const, hostId: null, level: 'commands' as const }
+    let botId: string
+    let hookId: string
+    let sessionId: string
+    let work: BotRequest
+
+    const inside = () =>
+      manager as unknown as {
+        temporaryGrants: Map<string, BotTemporaryGrant[]>
+      }
+    const allowSsh = (serverId: string) =>
+      manager.grantSsh({ botId, role: 'work' }, sessionId, {
+        serverId,
+        level: 'exec',
+        name: serverId,
+        permanent: false,
+      })
+    const allowed = () => ({
+      places: manager.getTemporaryGrants(botId, sessionId).length,
+      servers: manager
+        .sshGrantsFor({ botId, role: 'work' }, sessionId)
+        .servers.map((server) => server.serverId),
+    })
+    const NONE = { places: 0, servers: [] }
+    const ALL = { places: 1, servers: ['srv-1'] }
+
+    /** Work that ended, or that was dismissed while its approval had not been answered in time. */
+    async function begin(state: 'ended' | 'unfinished'): Promise<void> {
+      ;({ botId, hookId } = await botWith())
+      await send(hookId, { sessionKey: 'c1', n: 1 })
+      sessionId = created[0]!.sessionId
+      work = (await manager.workOf(botId))[0]!
+      if (state === 'ended') await finish(sessionId)
+      else {
+        work.status = 'approval_timeout'
+        await manager.archiveRequests([work.id])
+        live.get(sessionId)!.status = 'ready'
+      }
+      await allowSsh('srv-1')
+      inside().temporaryGrants.set(`${botId}::${sessionId}`, [PLACE])
+      expect(allowed()).toEqual(ALL)
+      clock += MINUTE
+    }
+
+    /** What is left once the next call failed to be handed over, before it opens a session. */
+    async function failNext(during: () => unknown = () => {}) {
+      const look = () => ({ allowed: allowed(), updatedAt: work.updatedAt })
+      let seen: ReturnType<typeof allowed> | null = null
+      let after: ReturnType<typeof look> | null = null
+      vi.mocked(bridge.sendMessage).mockImplementationOnce(async () => {
+        seen = allowed()
+        await during()
+        throw new Error('Could not start the agent')
+      })
+      const create = vi.mocked(bridge.createWorkSession)
+      const opens = create.getMockImplementation()!
+      create.mockImplementationOnce((params) => {
+        after = look()
+        return opens(params)
+      })
+      await send(hookId, { sessionKey: 'c1', n: 2 })
+      await manager.webhookSessionsSettled()
+      expect(seen).toEqual(NONE)
+      expect(after).not.toBeNull()
+      return after!
+    }
+
+    it('takes it back before the next call runs there', async () => {
+      await begin('unfinished')
+      let seen: ReturnType<typeof allowed> | null = null
+      vi.mocked(bridge.sendMessage).mockImplementationOnce(async () => {
+        seen = allowed()
+      })
+      await send(hookId, { sessionKey: 'c1', n: 2 })
+      expect(seen).toEqual(NONE)
+      expect(allowed()).toEqual(NONE)
+      expect(work.updatedAt).toBe(clock)
+    })
+
+    it('gives it back to unfinished work when the call did not get there', async () => {
+      await begin('unfinished')
+      const { updatedAt } = work
+      expect(await failNext()).toEqual({ allowed: ALL, updatedAt })
+    })
+
+    it('does not give it back to work that ended', async () => {
+      await begin('ended')
+      const { updatedAt } = work
+      expect(await failNext()).toEqual({ allowed: NONE, updatedAt })
+    })
+
+    it('does not give it back once anything changed meanwhile', async () => {
+      const changes: [() => unknown, ReturnType<typeof allowed>][] = [
+        [() => allowSsh('srv-2'), { places: 0, servers: ['srv-2'] }],
+        [() => manager.clearTemporaryGrantsForSession(sessionId), NONE],
+        [() => manager.update(botId, { grants: [HOME] }), NONE],
+        [() => (live.get(sessionId)!.status = 'running'), NONE],
+        [() => (live.get(sessionId)!.endedAt = clock), NONE],
+        [() => (work.status = 'cancelled'), NONE],
+      ]
+      for (const [change, left] of changes) {
+        created.length = 0
+        await begin('unfinished')
+        expect((await failNext(change)).allowed).toEqual(left)
+      }
+    })
+
+    it('does not give it back when a paired computer may have taken the call', async () => {
+      await manager.dispose()
+      let seen: ReturnType<typeof allowed> | null = null
+      manager = makeManager({
+        remote: async (call) => {
+          if (call.kind === 'session_state') {
+            return { ok: true, data: bridge.workState!(call.sessionId) }
+          }
+          if (call.kind === 'send_session') seen = allowed()
+          return { ok: false, code: 'offline', message: 'Timed out' }
+        },
+      })
+      await manager.load()
+      await begin('unfinished')
+      work.targetHostId = 'paired-host'
+      void send(hookId, { sessionKey: 'c1', n: 2 })
+      await vi.waitFor(() => expect(seen).toEqual(NONE))
+      await manager.webhookSessionsSettled()
+      expect(allowed()).toEqual(NONE)
+    })
   })
 
   it('checks the signature before it looks at the key', async () => {

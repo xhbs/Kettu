@@ -47,7 +47,7 @@ import { isUsableExistingWorktree, runningSessionsInWorktree } from '@shared/exi
 import { visibleRewoundTurns } from '@shared/rewound-header'
 import { DEFAULT_SETTINGS } from '@shared/settings'
 import type { SwarmMemberInfo } from '@shared/swarm'
-import type { AgentAccount, KettuRole, SessionSummary } from '@shared/agent-host'
+import type { AgentAccount, KettuRole } from '@shared/agent-host'
 import type { BotView } from '@shared/bots'
 import type { ModelProvider } from '@shared/providers'
 import type { PaneSelection } from '@renderer/stores/artifacts'
@@ -62,16 +62,17 @@ import {
   type SessionView,
   type UserContent,
 } from '@shared/thread'
+import { timedOut } from '@shared/pending-send'
 import { ChatComposer } from '@renderer/components/affect/chat-composer'
 import { ThemeRegionBackground } from '@renderer/components/theme-region-background'
 import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { useCachePhase } from '@renderer/features/prompt-cache/cache-phase'
-import { BranchTrayLink } from '@renderer/features/git/git-status'
 import { limitPhrase, resetTime } from '@renderer/lib/format'
 import { retrySession } from '@renderer/app/actions'
 import { emitAppEvent, onAppEvent } from '@renderer/app/events'
-import { attachmentHost, botHost, errorMessage, host, hostAt } from '@renderer/lib/host'
+import { attachmentHost, botHost, errorMessage, host, hostAt, rawBotId } from '@renderer/lib/host'
+import { sendErrorMessage, sendOnce } from '@renderer/lib/send-once'
 import { hostPath } from '@renderer/lib/host-paths'
 import { isMac, isMod, isWeb } from '@renderer/lib/platform'
 import { selectionPrompt } from '@renderer/features/artifacts/anchors'
@@ -79,9 +80,11 @@ import { SelectionChip } from '@renderer/features/artifacts/selection-chip'
 import { usePane } from '@renderer/features/split/pane-context'
 import { useAccountStore } from '@renderer/stores/account'
 import { optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
-import { reloadHostProvidersList, useAgentProviderConfig } from '@renderer/stores/agent-providers'
+import { reloadHostProvidersList, useHostModelProviders } from '@renderer/stores/agent-providers'
 import {
+  dropStagedSwitch,
   setPendingSwitch,
+  setProviderSwitch as setProviderSwitchOf,
   updatePendingSwitch,
   useAgentSwitchStore,
 } from '@renderer/stores/agent-switch'
@@ -97,7 +100,6 @@ import {
 } from '@renderer/stores/sessions'
 import { taskFrom, useTasksStore } from '@renderer/stores/tasks'
 import { useSuggestionsStore } from '@renderer/stores/workflow-suggestions'
-import { AgentMarkHost } from '@renderer/components/agents/agent-mark-host'
 import {
   AgentModelPicker,
   type ProviderModelSelection,
@@ -132,8 +134,6 @@ import {
   type QueueError,
 } from '../queue-stack-state'
 import { useSessionView } from '../use-thread'
-import { WORKTREE_ICON } from '../worktree/worktree-icon'
-import { WorktreeTrayTag } from '../worktree/worktree-tag'
 import { askSide, openSideChat, sideOverride, sideQuestionOf } from '@renderer/stores/side-chat'
 import {
   commentsOf,
@@ -144,7 +144,7 @@ import {
 import { commentsMessage } from '../entries/reply-quote'
 import { CommentList } from './comment-list'
 import { awaitsAnswer, endedOnRejection } from '../turn-phase'
-import { TrayStyles } from './affect-styles'
+import { useArrivalFocus } from './arrival-focus'
 import { formatAttachedArtifactsPrompt } from './artifact-attachments'
 import {
   attachmentContent,
@@ -169,14 +169,16 @@ import {
   crossHostMenuState,
   pairedHostTargets,
 } from './cross-host-delegation'
+import { carriedProvider, useLastProviderChoice } from './carried-provider'
 import { canOfferDelegation, isDelegatableAgentStatus, setDraftDelegateTarget } from './delegation'
 import { draftQuotes, serializeComposerQuotes } from './draft-quotes'
 import { deletedSessionMentionIds } from './session-mentions'
 import { mentionSurfacesOf } from './mention-surfaces'
-import { OptionMenu } from './control-row'
+import { FoldedOptions, OptionMenus } from './control-row'
 import { useModeControl } from './mode-control'
 import { ModeSwitchStrip } from './mode-switch-strip'
-import { isSelect, onCycleKeys } from './options'
+import { composerExtraSelectOptions, isSelect, onCycleKeys } from './options'
+import { clearArrived, draftSend, keepDraftSend, runsWith } from './draft-send'
 import { hasMessage } from './drafts'
 import { HistoryHeader } from './history-header'
 import { RewoundHeader } from './rewound-header'
@@ -191,6 +193,7 @@ import {
 } from '@shared/provider-switch-policy'
 import { nextChoice } from './modes'
 import { HeldStrip } from './held-strip'
+import { Notice } from './notice'
 import { OutOfCreditStrip } from './out-of-credit-strip'
 import { useAddMenu } from './add-menu'
 import { COMPOSER_EDITOR_SIZE } from './box-height'
@@ -208,13 +211,11 @@ import {
   ProviderSwitchNotice,
 } from './cache-notice'
 import { ContinueButton, QueueButton, SendButton, StopButton } from './send-button'
-import { SessionPlace } from './session-place'
-import { useTrayFold } from './tray-fold'
+import { ThemedTools } from './themed-tools'
 import { SwitchConfirm } from './switch-confirm'
 import { SwitchStrip } from './switch-strip'
 import { WorkflowEditStrip } from './workflow-edit-strip'
-import { SpeedButton } from './speed'
-import { CacheButton, ContextButton } from './usage'
+import { ComposerFoot } from './composer-foot'
 import { useOutOfCredit } from './use-out-of-credit'
 import { useSharedAccount } from './use-shared-account'
 import { pickScopeKey, type Select } from './use-pick'
@@ -224,14 +225,18 @@ import { useBoxText, usePromptBox, type Taken } from './use-prompt-box'
 import { useSessionFolder } from '@renderer/lib/session-folder'
 import { firstWaiting, pressWaitingCard } from '../waiting-card'
 import { inFlightQueuedSend, resolveEmptyComposerQueueSend, runQueuedSendNow } from '../queue-send'
-import { holdingLimit, limitsForModel, modelOptionForValue } from '@shared/plan-limits'
+import { holdingLimit, modelOptionForValue } from '@shared/plan-limits'
 import { useClock } from '@renderer/lib/use-now'
 import { usePhoneWindow } from '@renderer/features/shell/narrow'
+import { ComposerSlot } from '@renderer/features/slots/composer-slot'
+import { useThemeComponent } from '@renderer/features/theme-components/hooks'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
+import { useBotChatOfSession } from '@renderer/stores/bot-pages'
 import { botByHandle, useBotsStore } from '@renderer/stores/bots'
 import { useAgentNewestLimits, useComposerProviderLimits } from './use-agent-plan-limits'
 import { useStableCallback } from './use-stable-callback'
 import type { InputHistoryPosition } from './use-input-history'
+import { useLevelName } from './level-name'
 
 const ATTACH_AGAIN_MS = 60_000
 const attachAsked = new Map<string, number>()
@@ -649,6 +654,8 @@ const PromptBoxTop = memo(function PromptBoxTop({
   pending,
   pendingProvider,
   pendingProviders,
+  leftProvider,
+  leftUsable,
   pendingEffort,
   currentAgentId,
   currentRoleTitle,
@@ -677,6 +684,8 @@ const PromptBoxTop = memo(function PromptBoxTop({
   pending: PendingSwitch | null
   pendingProvider: SessionProviderView | null
   pendingProviders: readonly ModelProvider[]
+  leftProvider: string | null
+  leftUsable: boolean
   pendingEffort: SelectOption | null | undefined
   currentAgentId: AgentId
   currentRoleTitle: string | null
@@ -730,6 +739,8 @@ const PromptBoxTop = memo(function PromptBoxTop({
             pending={pending}
             provider={pendingProvider}
             providers={pendingProviders}
+            leftProvider={leftProvider}
+            leftUsable={leftUsable}
             effortOption={pendingEffort}
             currentRoleTitle={currentRoleTitle}
             onSummarize={(on) => updatePendingSwitch(sessionId, { summarize: on })}
@@ -752,268 +763,55 @@ const PromptBoxTop = memo(function PromptBoxTop({
       </AnimatePresence>
       {selection && <SelectionChip selection={selection} onRemove={() => setPaneSelection(null)} />}
       {mentionedBot && (
-        <div className="mb-1.5 flex items-center gap-2 rounded-md border border-border bg-muted/60 py-1 pr-1.5 pl-2.5 text-xs text-foreground">
-          <BotAvatar
-            botId={mentionedBot.id}
-            avatar={mentionedBot.avatar}
-            name={mentionedBot.name}
-            size={20}
-            status={mentionedBot.status}
-          />
-          <span className="min-w-0 flex-1 truncate">
-            {tBots('handoff.banner', {
-              name: mentionedBot.name,
-              handle: mentionedBot.handle,
-            })}
-          </span>
-          <button
-            type="button"
-            aria-label={t('mentions.removeBotHandoff', { name: mentionedBot.name })}
-            onClick={() => onRemoveBotHandoff(mentionedBot.handle)}
-            className="flex size-5 shrink-0 items-center justify-center rounded-md text-tertiary outline-none transition-colors duration-(--duration-fast) hover:bg-hover hover:text-secondary focus-ring"
-          >
-            <HugeiconsIcon aria-hidden icon={Cancel01Icon} strokeWidth={1.9} className="size-3.5" />
-          </button>
-        </div>
+        <Notice
+          kind="bot-handoff"
+          place="box"
+          icon={
+            <BotAvatar
+              botId={mentionedBot.id}
+              avatar={mentionedBot.avatar}
+              name={mentionedBot.name}
+              size={20}
+              status={mentionedBot.status}
+            />
+          }
+          title={tBots('handoff.banner', { name: mentionedBot.name, handle: mentionedBot.handle })}
+          close={{
+            label: t('mentions.removeBotHandoff', { name: mentionedBot.name }),
+            onPress: () => onRemoveBotHandoff(mentionedBot.handle),
+          }}
+        >
+          <div className="mb-1.5 flex items-center gap-2 rounded-md border border-border bg-muted/60 py-1 pr-1.5 pl-2.5 text-xs text-foreground">
+            <BotAvatar
+              botId={mentionedBot.id}
+              avatar={mentionedBot.avatar}
+              name={mentionedBot.name}
+              size={20}
+              status={mentionedBot.status}
+            />
+            <span className="min-w-0 flex-1 truncate">
+              {tBots('handoff.banner', {
+                name: mentionedBot.name,
+                handle: mentionedBot.handle,
+              })}
+            </span>
+            <button
+              type="button"
+              aria-label={t('mentions.removeBotHandoff', { name: mentionedBot.name })}
+              onClick={() => onRemoveBotHandoff(mentionedBot.handle)}
+              className="flex size-5 shrink-0 items-center justify-center rounded-md text-tertiary outline-none transition-colors duration-(--duration-fast) hover:bg-hover hover:text-secondary focus-ring"
+            >
+              <HugeiconsIcon
+                aria-hidden
+                icon={Cancel01Icon}
+                strokeWidth={1.9}
+                className="size-3.5"
+              />
+            </button>
+          </div>
+        </Notice>
       )}
     </>
-  )
-})
-
-const ComposerMeters = memo(function ComposerMeters({
-  sessionId,
-  agentId,
-  limitAgentId,
-  agentName,
-  hostId,
-  config,
-  agentAccount,
-  limitAgentAccount,
-  activeRunning,
-  starting,
-  closed,
-  reports,
-  direct,
-  live,
-  estimates,
-  limitModel,
-  activeProviderId,
-  providerLimitModel,
-  model,
-  subagent,
-}: {
-  sessionId: string
-  agentId: AgentId
-  limitAgentId: AgentId | null
-  agentName: string
-  hostId: string | null
-  config: readonly ConfigOption[]
-  agentAccount: AgentAccount | null
-  limitAgentAccount: AgentAccount | null
-  activeRunning: boolean
-  starting: boolean
-  closed: boolean
-  reports: boolean
-  direct: boolean
-  live: boolean
-  estimates: boolean | undefined
-  limitModel: ConfigOption | undefined
-  activeProviderId: string | null
-  providerLimitModel: ConfigOption | undefined
-  model: string | null
-  subagent: boolean
-}) {
-  // Per-request usage/speed/cache updates land only in this leaf, never in Composer or PromptBox.
-  const meters = useThreadsStore(
-    useShallow((s) => {
-      const sess = s.replicas[sessionId]?.state?.session
-      return {
-        speed: sess?.speed,
-        lastRequest: sess?.lastRequest,
-        turnCache: sess?.turnCache,
-        usage: sess?.usage ?? null,
-        context: sess?.context,
-      }
-    }),
-  )
-  const nativeLimits = useAgentNewestLimits(hostId, activeProviderId ? null : limitAgentId)
-  const externalMatch = useComposerProviderLimits(hostId, activeProviderId, providerLimitModel)
-  const limits = activeProviderId ? externalMatch?.limits : nativeLimits
-  const effectiveLimitModel = activeProviderId ? providerLimitModel : limitModel
-  const modelLimits = useMemo(
-    () => limitsForModel(limits ?? [], effectiveLimitModel),
-    [limits, effectiveLimitModel],
-  )
-  const effectiveLimitAccount: AgentAccount | null = activeProviderId
-    ? externalMatch
-      ? {
-          kind: 'external',
-          label: externalMatch.sourceTitle,
-          email: null,
-          ...(externalMatch.tier ? { tier: externalMatch.tier } : {}),
-        }
-      : null
-    : limitAgentAccount
-  const cache = cacheExpiry({ agentId, config: [...config], usage: meters.usage }, agentAccount)
-  const timed = cache?.expiresAt != null ? cache : null
-
-  return (
-    <span className="kettu-tray__group kettu-tray__group--end">
-      <SpeedButton speed={meters.speed} />
-      <CacheButton
-        cache={timed}
-        lastRequest={meters.lastRequest}
-        turnCache={meters.turnCache}
-        running={activeRunning}
-        used={meters.usage?.used ?? 0}
-      />
-      <AgentMarkHost.Provider value={hostId}>
-        <ContextButton
-          sessionId={sessionId}
-          agentId={agentId}
-          limitAgentId={activeProviderId ? null : limitAgentId}
-          externalSourceKey={activeProviderId ? (externalMatch?.sourceKey ?? null) : null}
-          agentName={agentName}
-          idle={!activeRunning && !starting}
-          closed={closed}
-          reports={reports}
-          direct={direct}
-          live={live}
-          estimates={estimates}
-          usage={meters.usage}
-          lastRequest={meters.lastRequest}
-          context={meters.context}
-          limits={limits ?? []}
-          holding={modelLimits}
-          account={effectiveLimitAccount}
-          model={model}
-          subagent={subagent}
-        />
-      </AgentMarkHost.Provider>
-    </span>
-  )
-})
-
-const ComposerFoot = memo(function ComposerFoot({
-  sessionId,
-  projectPath,
-  folder,
-  isBotMain,
-  swarmWorker,
-  agentWorktree,
-  shownError,
-  agentId,
-  limitAgentId,
-  agentName,
-  hostId,
-  config,
-  agentAccount,
-  limitAgentAccount,
-  activeRunning,
-  starting,
-  closed,
-  reports,
-  direct,
-  live,
-  estimates,
-  limitModel,
-  activeProviderId,
-  providerLimitModel,
-  model,
-  subagent,
-}: {
-  sessionId: string
-  projectPath: string
-  folder: string
-  isBotMain: boolean
-  swarmWorker?: SwarmMemberInfo
-  agentWorktree: NonNullable<SessionSummary['agentWorktree']> | null
-  shownError: string | null
-  agentId: AgentId
-  limitAgentId: AgentId | null
-  agentName: string
-  hostId: string | null
-  config: readonly ConfigOption[]
-  agentAccount: AgentAccount | null
-  limitAgentAccount: AgentAccount | null
-  activeRunning: boolean
-  starting: boolean
-  closed: boolean
-  reports: boolean
-  direct: boolean
-  live: boolean
-  estimates: boolean | undefined
-  limitModel: ConfigOption | undefined
-  activeProviderId: string | null
-  providerLimitModel: ConfigOption | undefined
-  model: string | null
-  subagent: boolean
-}) {
-  const { t: tSession } = useTranslation('session')
-  const trayRef = useTrayFold()
-  return (
-    <div ref={trayRef} className="ui-as-composer__tray kettu-tray kettu-tray--fold">
-      <TrayStyles />
-      <span className="kettu-tray__group">
-        <SessionPlace sessionId={sessionId} projectPath={projectPath} />
-        {swarmWorker ? (
-          agentWorktree?.branch ? (
-            <WorktreeTrayTag
-              worktree={{ path: agentWorktree.path, branch: agentWorktree.branch }}
-            />
-          ) : swarmWorker.workspaceMode !== 'inherit' ? (
-            <Tooltip>
-              <TooltipTrigger
-                render={<span className="ui-as-tray-link kettu-tray-link--branch" data-static="" />}
-              >
-                <Glyph icon={WORKTREE_ICON} size={13} />
-                <span className="kettu-tray-link__text">
-                  {tSession(`swarm.workspace.${swarmWorker.workspaceMode}`)}
-                </span>
-              </TooltipTrigger>
-              <TooltipContent>
-                {agentWorktree ? (
-                  <span className="font-mono break-all">{hostPath(agentWorktree.path)}</span>
-                ) : (
-                  tSession(`swarm.workspace.${swarmWorker.workspaceMode}`)
-                )}
-              </TooltipContent>
-            </Tooltip>
-          ) : (
-            <BranchTrayLink projectPath={folder} sessionId={sessionId} />
-          )
-        ) : (
-          !isBotMain && <BranchTrayLink projectPath={folder} sessionId={sessionId} />
-        )}
-      </span>
-      {shownError && (
-        <p className="kettu-tray__error" role="alert" title={shownError}>
-          {shownError}
-        </p>
-      )}
-      <ComposerMeters
-        sessionId={sessionId}
-        agentId={agentId}
-        limitAgentId={limitAgentId}
-        agentName={agentName}
-        hostId={hostId}
-        config={config}
-        agentAccount={agentAccount}
-        limitAgentAccount={limitAgentAccount}
-        activeRunning={activeRunning}
-        starting={starting}
-        closed={closed}
-        reports={reports}
-        direct={direct}
-        live={live}
-        estimates={estimates}
-        limitModel={limitModel}
-        activeProviderId={activeProviderId}
-        providerLimitModel={providerLimitModel}
-        model={model}
-        subagent={subagent}
-      />
-    </div>
   )
 })
 
@@ -1151,6 +949,7 @@ function ComposerInner({
   const { t, i18n } = useTranslation('composer')
   const { t: tSession } = useTranslation('session')
   const { t: tBots } = useTranslation('bots')
+  const toolsTheme = useThemeComponent('composer.tools')
   const sessionId = session.id
   const isBotMain = session.origin === 'bot_main'
   const isSwarmWorker = Boolean(swarmWorker)
@@ -1164,9 +963,10 @@ function ComposerInner({
         : null,
     [swarmWorker, coordinatorConfig, session.subagentModel],
   )
+  const levelName = useLevelName()
   const workerModelLabel = workerModel
     ? workerModel.detail
-      ? `${workerModel.name} · ${workerModel.detail}`
+      ? `${workerModel.name} · ${levelName(workerModel.detail)}`
       : workerModel.name
     : null
   const agentWorktree = useSessionsStore((s) =>
@@ -1318,10 +1118,14 @@ function ComposerInner({
     value: string | boolean
   } | null>(null)
   const [trustingGeminiFolder, setTrustingGeminiFolder] = useState(false)
-  const { providers: hostProviders } = useAgentProviderConfig(hostId, session.agentId)
+  const { providers: hostProviders, configs: hostProviderConfigs } = useHostModelProviders(hostId)
   const hasTurns = useThreadsStore((s) => (s.replicas[sessionId]?.state?.order.length ?? 0) > 0)
   const [providerSessionKey, setProviderSessionKey] = useState(sessionId)
-  const [providerSwitch, setProviderSwitch] = useState<PendingProviderSwitch | null>(null)
+  // In the store, so a provider picked outside the composer drops a switch staged here.
+  const providerSwitch = useAgentSwitchStore((s) => s.providers[sessionId] ?? null)
+  const setProviderSwitch = (next: PendingProviderSwitch | null) =>
+    setProviderSwitchOf(sessionId, next)
+  useEffect(() => () => setProviderSwitchOf(sessionId, null), [sessionId])
   const [optimisticProvider, setOptimisticProvider] = useState<
     SessionProviderView | null | undefined
   >(undefined)
@@ -1336,7 +1140,6 @@ function ComposerInner({
   }, [sessionId])
   if (providerSessionKey !== sessionId) {
     setProviderSessionKey(sessionId)
-    setProviderSwitch(null)
     setOptimisticProvider(undefined)
     setDismissedPendingNoticeKey(null)
     setProviderDown(null)
@@ -1596,7 +1399,8 @@ function ComposerInner({
         undefined,
         undefined,
         Object.keys(askOverrides).length > 0 ? askOverrides : undefined,
-      ).catch((reason: unknown) => box.restore(taken)(reason))
+        () => clearArrived(sessionId, taken),
+      ).catch(box.restore(taken))
     }
     return true
   }
@@ -1658,6 +1462,7 @@ function ComposerInner({
       knownLevels: activeEffortOptions?.levels,
       fallbackOption: rawEffort,
       pickedValue: pendingPicked,
+      sessionConfig: pending ? undefined : config,
     })
   }, [
     activeEffortAgentId,
@@ -1666,6 +1471,7 @@ function ComposerInner({
     activeEffortOptions?.levels,
     rawEffort,
     pending,
+    config,
   ])
   const summaryModel = useSessionsStore((s) => s.byId[sessionId]?.model ?? null)
   const limitModel = useMemo(
@@ -1692,12 +1498,19 @@ function ComposerInner({
     const turn = s.byId[sessionId]?.lastTurn
     return turn?.reason === 'limit' ? turn.continuesAt : undefined
   })
+  // A used-up window that let the last turn finish does not hold the next message back.
+  const finishedUnderLimit = useSessionsStore((s) => {
+    if (pending || mustSwitch) return false
+    const turn = s.byId[sessionId]?.lastTurn
+    return turn != null && turn.reason !== 'limit'
+  })
   // Select only the reached limit index and formatted reset time from the 30 s clock so idle
   // composers without a reached limit never re-render on clock ticks.
   const reachedLimitKey = useClock((now) => {
     if (activeRunning || !effectiveLimits || effectiveLimits.length === 0) return ''
     const held = holdingLimit(effectiveLimits, effectiveLimitModel, now)
     if (!held?.reached || (!held.limit.resetsAt && !held.limit.extraUsage)) return ''
+    if (finishedUnderLimit && !held.limit.extraUsage) return ''
     const at = typeof continuesAt === 'number' ? continuesAt : held.limit.resetsAt
     return `${effectiveLimits.indexOf(held.limit)}:${at ? resetTime(at, now) : ''}`
   })
@@ -1707,12 +1520,19 @@ function ComposerInner({
       ? effectiveLimits[Number(reachedLimitKey.slice(0, reachedSep))]
       : undefined
   const reachedResetTime = reachedSep > 0 ? reachedLimitKey.slice(reachedSep + 1) : ''
-  const others = config.filter(
-    (o): o is SelectOption =>
-      isSelect(o) && o !== mode && o !== model && o !== rawEffort && o.category !== 'model_config',
+  const {
+    left: leftOthers,
+    right: rightOthers,
+    all: others,
+  } = useMemo(
+    () =>
+      composerExtraSelectOptions(config, {
+        modeId: mode?.id,
+        modelId: model?.id,
+        effortId: rawEffort?.id,
+      }),
+    [config, mode?.id, model?.id, rawEffort?.id],
   )
-  const leftOthers = others.filter((o) => o.category === 'other')
-  const rightOthers = others.filter((o) => o.category !== 'other')
 
   const setLiveOption: Select = (optionId, value) => {
     setConfigError(null)
@@ -1770,7 +1590,7 @@ function ComposerInner({
     return setLiveOption(optionId, value)
   }
   const botName = isBotMain ? (ownBot?.name ?? session.bot?.botName ?? '') : ''
-  const botChat = ownBot ? botChatOfSession(ownBot, sessionId) : null
+  const botChat = useBotChatOfSession(ownBot, sessionId)
   // Bot chats reuse the native permission mode picker; external group chats dim modes above their ceiling.
   const botCeiling = ownBot ? botChatCeiling(ownBot, botChat) : 'full'
   const botOutside = isBotOutsideChat(botChat)
@@ -1787,15 +1607,14 @@ function ComposerInner({
           foot:
             botOutside && botCeiling !== 'full' ? (
               <span className="mt-1 block border-t border-(--border-subtle) pt-1.5">
-                {tBots('chats.modeNoteGroup', { level: tBots(`grants.levels.${botCeiling}`) })}{' '}
+                {tBots('chats.modeNoteHeld')}{' '}
                 <button
                   type="button"
                   className="ui-ccc__menu-link underline decoration-(--border-strong) underline-offset-2"
-                  onClick={() => openBotManage(ownBot.id, 'triggers')}
+                  onClick={() => openBotManage(ownBot.id, 'channels')}
                 >
-                  {tBots('chats.modeNoteGroupLink')}
+                  {tBots('chats.modeNoteHeldLink')}
                 </button>
-                {tBots('chats.modeNoteEnd')}
               </span>
             ) : (
               <span className="mt-1 block border-t border-(--border-subtle) pt-1.5">
@@ -1824,14 +1643,15 @@ function ComposerInner({
   })
 
   // A session shown, started or done with its turn focuses its composer, in the pane in focus
-  // only, when the focus is nowhere else, as after New session's composer gave way to it.
+  // only, when the focus is nowhere in use, as after New session's composer gave way to it.
   const focused = usePane()?.focused ?? true
   const ready = status === 'ready'
+  const takesFocus = useArrivalFocus(sessionId)
   useEffect(() => {
     // A phone raises its keyboard only when the box is tapped.
     if (!focused || starting || phone) return
-    if (document.activeElement === document.body) box.editor.current?.focus()
-  }, [starting, ready, focused, box.editor, phone])
+    if (takesFocus()) box.editor.current?.focus()
+  }, [starting, ready, focused, box.editor, phone, takesFocus])
 
   // Clicking Edit on a workflow card brings the composer into view, focuses it and pulses its ring.
   const editingNonce = editingSuggestion?.nonce ?? 0
@@ -1919,7 +1739,16 @@ function ComposerInner({
         requestOnHost(targetHostId, 'attachments.add', params),
       removeAttachment: (targetHostId, id) =>
         requestOnHost(targetHostId, 'attachments.remove', { id }),
-      sendHandoff: (payload) => useBotsStore.getState().handoff(payload),
+      sendHandoff: (payload) =>
+        sendOnce({
+          place: 'bot-handoff',
+          hostId: botHome,
+          scope: rawBotId(target.id),
+          // Not the payload: its files are copied to the Bot's computer anew each time.
+          sent: [sessionId, handoffText, plan.carried.map((item) => item.attachment.id)],
+          send: (requestId) => useBotsStore.getState().handoff({ ...payload, requestId }),
+          onArrived: () => clearArrived(sessionId, taken),
+        }),
       releaseOriginals: (items) =>
         releaseUnusedSavedAttachments(
           items.map(({ attachment, sourceHostId }) => ({
@@ -2031,7 +1860,48 @@ function ComposerInner({
   }
   const continueFailed = (reason: unknown) => {
     endContinue(sessionId)
-    setError(errorMessage(reason))
+    setError(sendErrorMessage(reason))
+  }
+  /**
+   * Sends what the composer gave up, once: one that got no answer is kept with the draft it goes
+   * back to. `options` is all but the message that decides how it runs.
+   */
+  const sendTaken = (
+    { taken, sent, giveBack }: ReturnType<typeof takeContent>,
+    options: unknown,
+    carriesOn: boolean,
+    arrived?: () => void,
+  ) => {
+    const decides = [options, sent, i18n.language]
+    if (carriesOn) {
+      return {
+        again: false,
+        run: <T,>(send: (requestId: string) => Promise<T>) =>
+          sendOnce({
+            place: 'continue',
+            hostId,
+            scope: sessionId,
+            sent: [taken.prompt, decides],
+            send,
+          }),
+        giveBack,
+      }
+    }
+    const made = draftSend(sessionId, sessionId, taken, decides)
+    return {
+      again: made.again,
+      run: <T,>(send: (requestId: string) => Promise<T>) => send(made.pending.requestId),
+      giveBack: (reason: unknown) => {
+        giveBack(reason)
+        if (timedOut(reason)) setError(t('prompt.sendUnsure'))
+        keepDraftSend(sessionId, hostId, made, reason, (cleared) => {
+          if (cleared && sent && useArtifactsStore.getState().paneSelection === sent) {
+            setPaneSelection(null)
+          }
+          arrived?.()
+        })
+      },
+    }
   }
 
   // The background work the session's agent would stop by switching, while the user is asked.
@@ -2046,6 +1916,7 @@ function ComposerInner({
     count: 0,
   })
   const submittingSend = sendingFor.sessionId === sessionId && sendingFor.count > 0
+  useLastProviderChoice(sessionId, session, optimisticProvider !== undefined || submittingSend)
   const trackSendStart = (): (() => void) => {
     const sid = sessionId
     setSendingFor((prev) =>
@@ -2091,23 +1962,31 @@ function ComposerInner({
       if (carriesOn) endContinue(sessionId)
       return
     }
-    const { taken, sent, content, commentIds, giveBack } = takeContent(carriesOn)
+    const message = takeContent(carriesOn)
+    const { taken, sent, content, commentIds } = message
+    const { run, giveBack } = sendTaken(message, ['switch', now], carriesOn, () => {
+      setPendingSwitch(sessionId, null)
+      setProviderSwitch(null)
+    })
     const trackedId = trackComposerSend(sessionId, { taken, content, hostId })
     useSuggestionsStore.getState().stopEditing(sessionId)
     const releaseSuggestion = suppressSuggestion(sessionId)
     const options = Object.keys(now.values).length > 0 ? { options: now.values } : {}
     const language = i18n.language || undefined
     const finishSend = trackSendStart()
-    host('sessions.switchAgent', {
-      sessionId,
-      agentId: now.agentId,
-      content,
-      ...options,
-      ...(now.provider !== undefined ? { provider: now.provider } : {}),
-      ...(now.role !== undefined ? { role: now.role === null ? null : now.role.ref } : {}),
-      ...(now.summarize ? { summarize: true } : {}),
-      ...(language ? { language } : {}),
-    })
+    run((requestId) =>
+      host('sessions.switchAgent', {
+        sessionId,
+        agentId: now.agentId,
+        content,
+        ...options,
+        ...(now.provider !== undefined ? { provider: now.provider } : {}),
+        ...(now.role !== undefined ? { role: now.role === null ? null : now.role.ref } : {}),
+        ...(now.summarize ? { summarize: true } : {}),
+        ...(language ? { language } : {}),
+        requestId,
+      }),
+    )
       .then(() => {
         releaseSuggestion(false)
         setPendingSwitch(sessionId, null)
@@ -2165,18 +2044,25 @@ function ComposerInner({
   const providerHandoffNow = (carriesOn = false) => {
     const target = handoffTarget()
     if (!target) return
-    const { taken, sent, content, commentIds, giveBack } = takeContent(carriesOn)
+    const message = takeContent(carriesOn)
+    const { taken, sent, content, commentIds } = message
+    const { run, giveBack } = sendTaken(message, ['handoff', target], carriesOn, () =>
+      setProviderSwitch(null),
+    )
     const trackedId = trackComposerSend(sessionId, { taken, content, hostId })
     useSuggestionsStore.getState().stopEditing(sessionId)
     const releaseSuggestion = suppressSuggestion(sessionId)
     const language = i18n.language || undefined
     const finishSend = trackSendStart()
-    host('sessions.switchAgent', {
-      sessionId,
-      content,
-      ...target,
-      ...(language ? { language } : {}),
-    })
+    run((requestId) =>
+      host('sessions.switchAgent', {
+        sessionId,
+        content,
+        ...target,
+        ...(language ? { language } : {}),
+        requestId,
+      }),
+    )
       .then(() => {
         releaseSuggestion(false)
         setProviderSwitch(null)
@@ -2404,19 +2290,24 @@ function ComposerInner({
   // Spawns a delegated child session directly on the host, bypassing the current session's agent.
   const delegateNow = () => {
     if (!activeDelegate || delegating) return
-    const { taken, sent, content, commentIds } = takeContent()
+    const message = takeContent()
+    const { taken, sent, content, commentIds } = message
     const target = taken.delegateTarget
     if (!target) return
+    const { run, giveBack } = sendTaken(message, 'delegate', false)
     setDelegating(true)
     useSuggestionsStore.getState().stopEditing(sessionId)
     const releaseSuggestion = suppressSuggestion(sessionId)
     const language = i18n.language || undefined
-    host('sessions.delegate', {
-      sessionId,
-      agentId: target.agentId,
-      content,
-      ...(language ? { language } : {}),
-    })
+    run((requestId) =>
+      host('sessions.delegate', {
+        sessionId,
+        agentId: target.agentId,
+        content,
+        ...(language ? { language } : {}),
+        requestId,
+      }),
+    )
       .then((child) => {
         releaseSuggestion(false)
         removeComments(sessionId, commentIds)
@@ -2425,7 +2316,7 @@ function ComposerInner({
       .catch((reason: unknown) => {
         releaseSuggestion(true)
         if (sent) setPaneSelection(sent)
-        box.restore(taken)(reason)
+        giveBack(reason)
       })
       .finally(() => {
         setDelegating(false)
@@ -2473,6 +2364,13 @@ function ComposerInner({
     })
   }
 
+  /** The provider chosen for the session, when another agent can go on with it. */
+  const chosenProvider = pending?.provider !== undefined ? pending.provider : effectiveProvider
+  const carriedTo = (agentId: AgentId): SessionProviderView | undefined =>
+    agentId === session.agentId
+      ? undefined
+      : (carriedProvider(agentId, chosenProvider, hostProviders, hostProviderConfigs) ?? undefined)
+
   const handleChooseRole = (picked: KettuRole, suggested: AgentId | null) => {
     if (!rolesEnabled || (!canSwitchAgent && !mustSwitch)) return
     if (picked.ref === effectiveRoleRef) {
@@ -2507,11 +2405,13 @@ function ComposerInner({
           ? startConfig(entry, undefined, { startMode: true })
           : []
     const values = suggestedRoleValues(picked, baseConfig, entry?.levels)
+    const namesModel = baseConfig.some((o) => o.category === 'model' && o.id in values)
+    const nextProvider = targetProvider ?? (namesModel ? undefined : carriedTo(targetAgentId))
     setPendingSwitch(sessionId, {
       agentId: targetAgentId,
       values,
       summarize: pending?.summarize ?? false,
-      ...(targetProvider !== undefined ? { provider: targetProvider } : {}),
+      ...(nextProvider !== undefined ? { provider: nextProvider } : {}),
       role: { ref: picked.ref, title: picked.title },
       ...(currentRole ? { prevRoleTitle: currentRole.title } : {}),
     })
@@ -2542,7 +2442,7 @@ function ComposerInner({
         })
         return
       }
-      setPendingSwitch(sessionId, null)
+      dropStagedSwitch(sessionId)
       for (const [optId, optVal] of Object.entries(pendingOptions)) {
         const cur = session.config.find((o) => o.id === optId)
         if (!cur || cur.value !== optVal) void setLiveOption(optId, optVal)
@@ -2560,9 +2460,11 @@ function ComposerInner({
       ...pendingOptions,
       ...(modelId && modelValue !== null ? { [modelId]: modelValue } : {}),
     }
+    const carried = modelValue === null ? carriedTo(targetAgentId) : undefined
     setPendingSwitch(sessionId, {
       agentId: targetAgentId,
       values,
+      ...(carried ? { provider: carried } : {}),
       summarize: pending?.summarize ?? false,
       ...(pending?.role !== undefined ? { role: pending.role } : {}),
       ...(pending?.prevRoleTitle ? { prevRoleTitle: pending.prevRoleTitle } : {}),
@@ -2650,7 +2552,9 @@ function ComposerInner({
 
   /** With `shown`, the session is free, so the message shows in the thread as it goes. */
   const queue = (steer: boolean, shown = false, carriesOn = false) => {
-    const { taken, sent, content, commentIds, summary, giveBack } = takeContent(carriesOn)
+    const message = takeContent(carriesOn)
+    const { taken, sent, content, commentIds, summary } = message
+    const { again, run, giveBack } = sendTaken(message, ['queue', runsWith(session)], carriesOn)
     const trackedId = trackComposerSend(sessionId, {
       taken,
       content,
@@ -2658,16 +2562,20 @@ function ComposerInner({
       queuedItemId: shown ? null : 'pending',
     })
     useSuggestionsStore.getState().stopEditing(sessionId)
-    const unshow = shown ? showSending(sessionId, content) : null
+    // One sent again may be in the thread already.
+    const unshow = shown && !again ? showSending(sessionId, content) : null
     const releaseSuggestion = shown ? null : suppressSuggestion(sessionId)
     const language = i18n.language || undefined
     const finishSend = trackSendStart()
-    host('sessions.queue', {
-      sessionId,
-      content,
-      ...(summary ? { comments: summary } : {}),
-      ...(language ? { language } : {}),
-    })
+    run((requestId) =>
+      host('sessions.queue', {
+        sessionId,
+        content,
+        ...(summary ? { comments: summary } : {}),
+        ...(language ? { language } : {}),
+        requestId,
+      }),
+    )
       .then(({ itemId }) => {
         markComposerSendQueued(sessionId, trackedId, itemId ?? null)
         removeComments(sessionId, commentIds)
@@ -2682,7 +2590,10 @@ function ComposerInner({
         if (steer && itemId) {
           host('sessions.steer', { sessionId, itemId })
             .then(() => markComposerSendQueued(sessionId, trackedId, null))
-            .catch((e: unknown) => setError(errorMessage(e)))
+            .catch((e: unknown) => {
+              // One sent again may have left the queue already.
+              if (!again) setError(errorMessage(e))
+            })
         }
       })
       .catch((reason: unknown) => {
@@ -2850,15 +2761,6 @@ function ComposerInner({
       onAppEvent((event) => {
         if (event.kind !== 'send-composer' || event.sessionId !== sessionId) return
         if (event.paneId === null || event.paneId === paneId) sendFromReply()
-      }),
-    [sessionId, paneId],
-  )
-  const continueFromThread = useEffectEvent(continueTurn)
-  useEffect(
-    () =>
-      onAppEvent((event) => {
-        if (event.kind !== 'continue-turn' || event.sessionId !== sessionId) return
-        if (event.paneId === null || event.paneId === paneId) continueFromThread()
       }),
     [sessionId, paneId],
   )
@@ -3278,6 +3180,17 @@ function ComposerInner({
     status,
     sending: session.hasOptimisticSending || submittingSend,
   })
+  // The session's provider when the staged agent does not go on with it, and whether it could.
+  const leftId =
+    pending && pending.agentId !== session.agentId ? effectiveProvider?.providerId : undefined
+  const leftName =
+    leftId !== undefined && leftId !== pendingActiveProvider?.providerId
+      ? providerNameOf(leftId)
+      : null
+  const leftUsable =
+    leftName !== null &&
+    pending !== null &&
+    carriedProvider(pending.agentId, effectiveProvider, hostProviders, hostProviderConfigs) !== null
   const promptBoxTop = useMemo(
     () => (
       <PromptBoxTop
@@ -3296,6 +3209,8 @@ function ComposerInner({
         pending={pending}
         pendingProvider={pendingActiveProvider}
         pendingProviders={pending ? hostProviders : NO_PROVIDERS}
+        leftProvider={leftName}
+        leftUsable={leftUsable}
         pendingEffort={pending ? (effort ?? null) : undefined}
         currentAgentId={session.agentId}
         currentRoleTitle={currentRole?.title ?? null}
@@ -3323,6 +3238,8 @@ function ComposerInner({
       pending,
       pendingActiveProvider,
       hostProviders,
+      leftName,
+      leftUsable,
       effort,
       session.agentId,
       currentRole?.title,
@@ -3402,16 +3319,24 @@ function ComposerInner({
     () => (
       <>
         {otherWorktreeRunningCount > 0 && (
-          <div
-            role="status"
-            data-slot="worktree-running-warning"
-            className="flex items-start gap-1.75 px-3 py-2 text-meta text-warning"
+          <Notice
+            kind="folder-in-use"
+            place="tray"
+            tone="warning"
+            icon={Alert02Icon}
+            title={tSession('worktree.folderRunningWarning', { count: otherWorktreeRunningCount })}
           >
-            <Glyph icon={Alert02Icon} size={13} className="mt-0.5 shrink-0" />
-            <span className="min-w-0">
-              {tSession('worktree.folderRunningWarning', { count: otherWorktreeRunningCount })}
-            </span>
-          </div>
+            <div
+              role="status"
+              data-slot="worktree-running-warning"
+              className="flex items-start gap-1.75 px-3 py-2 text-meta text-warning"
+            >
+              <Glyph icon={Alert02Icon} size={13} className="mt-0.5 shrink-0" />
+              <span className="min-w-0">
+                {tSession('worktree.folderRunningWarning', { count: otherWorktreeRunningCount })}
+              </span>
+            </div>
+          </Notice>
         )}
         <ComposerTopTray
           sessionId={sessionId}
@@ -3585,33 +3510,34 @@ function ComposerInner({
         start={
           !starting && (
             <>
-              {leftOthers.map((o) => (
-                <OptionMenu
-                  key={o.id}
-                  option={o}
-                  onSelect={stableChangeOption}
-                  scopeKey={optionScopeKey}
-                />
-              ))}
+              <OptionMenus
+                options={leftOthers}
+                onSelect={stableChangeOption}
+                scopeKey={optionScopeKey}
+              />
+              <FoldedOptions
+                options={others}
+                onSelect={stableChangeOption}
+                scopeKey={optionScopeKey}
+              />
             </>
           )
         }
         extra={
           <>
+            <ComposerSlot box={box} />
             <PromptStashTrigger
               visible={stash.canStash && !stash.disabled}
               onStash={stash.stashCurrent}
             />
-            {!starting &&
-              rightOthers.map((o) => (
-                <OptionMenu
-                  key={o.id}
-                  option={o}
-                  onSelect={stableChangeOption}
-                  scopeKey={optionScopeKey}
-                  align="end"
-                />
-              ))}
+            {!starting && (
+              <OptionMenus
+                options={rightOthers}
+                onSelect={stableChangeOption}
+                scopeKey={optionScopeKey}
+                align="end"
+              />
+            )}
           </>
         }
         modelSlot={
@@ -3665,6 +3591,12 @@ function ComposerInner({
         models={[]}
         voice={false}
         send={sendControl}
+        tools={
+          toolsTheme &&
+          ((controls) => (
+            <ThemedTools of={toolsTheme} running={activeRunning} controls={controls} />
+          ))
+        }
         labels={{
           composer: swarmWorker
             ? tSession('swarm.workerBar.inputLabel', { name: swarmWorker.name })

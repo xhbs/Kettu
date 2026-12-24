@@ -23,11 +23,14 @@ export type SettingFields = Record<string, SettingRecord>
 /** Settings that hold several entries, merged entry by entry. All others are a single value. */
 const MERGED_SETTINGS: ReadonlySet<string> = new Set<PortableSettingKey>([
   'appearance.themeMix',
+  'appearance.themeComponents',
   'appearance.sidebarHidden',
+  'appearance.pluginSlots',
   'appearance.trayWidgets',
   'appearance.fonts',
   'thread.alwaysOpenIn',
   'notifications.sounds',
+  'notifications.pluginKinds',
   'workflow.customModels',
   'workflow.customModelTiers',
   'startModes',

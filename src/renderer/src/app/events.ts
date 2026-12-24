@@ -50,8 +50,6 @@ export type AppEvent =
   | { kind: 'command-into-composer'; sessionId: string; name: string; skill?: boolean } // a sent command or skill, clicked
   // Sends what the session's composer holds, comments included, in the pane `paneId` or any.
   | { kind: 'send-composer'; sessionId: string; paneId: string | null }
-  // Continue at the end of a turn that stopped early, which the session's composer carries out.
-  | { kind: 'continue-turn'; sessionId: string; paneId: string | null }
   // Scrolls the thread to the passage a comment in the composer is on.
   | { kind: 'reveal-comment'; sessionId: string; paneId: string | null; commentId: string }
   // Scrolls the thread to a quoted passage and briefly highlights it.
@@ -68,6 +66,8 @@ export type AppEvent =
   | { kind: 'reveal-entry'; sessionId: string; entryId: string }
   // Written from outside its composer, which reloads it, and with `focus` takes the focus.
   | { kind: 'draft-written'; draft: string; focus?: true }
+  // The draft's message had arrived after all, though no answer to it came in time.
+  | { kind: 'send-arrived'; draft: string }
   | { kind: 'add-attachments' } // Mod+U: the composer's Add files or photos…
   // A captured area of the screen: the composer in use passes `take` what it does with it.
   | { kind: 'attach-capture'; file: File; take: (decide: () => CaptureAnswer) => void }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { lazyPart } from '@renderer/components/lazy-part'
+import { useInspectingStore } from '@renderer/features/theme-components/inspecting'
 import { PartBoundary } from '@renderer/components/part-boundary'
 import { MenuLook } from '@renderer/components/ui/menu-look'
 import { AnimatePresence } from 'motion/react'
@@ -25,6 +26,7 @@ import { InboxAskPrompt } from '@renderer/features/files/inbox-ask'
 import { TransferTray } from '@renderer/features/files/transfer-tray'
 import { LinkConfirmHost } from '@renderer/features/session/link-confirm'
 import { useViewerStore } from '@renderer/stores/viewer'
+import { useTimeAsk } from '@renderer/features/reminders/model'
 import { DebugRestartDialog } from '@renderer/features/shell/debug-mode'
 import { HostBanner } from '@renderer/features/shell/host-banner'
 import { useHostNoticeShift } from '@renderer/features/shell/host-notice'
@@ -39,6 +41,7 @@ import {
   PeekDragHole,
 } from '@renderer/features/shell/top-bar'
 import { NARROW_WINDOW_MAX_WIDTH, usePhoneWindow } from '@renderer/features/shell/narrow'
+import { rideTitleRow } from '@renderer/features/shell/title-row-ride'
 import { SIDEBAR_WIDTH_STORAGE_KEY, useToolbarStore } from '@renderer/features/shell/toolbar-model'
 import { useToolbarLayout } from '@renderer/features/shell/use-toolbar-layout'
 import { useSidebarPeek } from '@renderer/features/shell/sidebar-peek'
@@ -55,6 +58,7 @@ import { ActivitySidebarBody } from '@renderer/features/sidebar/activity-sidebar
 import { SidebarList, SidebarNotices } from '@renderer/features/sidebar/app-sidebar'
 import { GroupFolderDialog } from '@renderer/features/sidebar/group-folder-dialog'
 import { SidebarHeadActions } from '@renderer/features/sidebar/sidebar-head-actions'
+import { WindowBottom } from '@renderer/features/theme-components/window-bottom'
 import { useSidebarNav } from '@renderer/features/sidebar/sidebar-nav'
 import { useArchiveQuestion } from '@renderer/features/sidebar/archive-confirm-model'
 import { useRestartQuestion } from '@renderer/features/sidebar/restart-model'
@@ -81,6 +85,7 @@ import { useGitStore } from '@renderer/stores/git'
 import { isBotOnlyMigrationPlan } from '@shared/migration-contract'
 import { registerOfflineBotPackageHandler } from '@renderer/features/migration/offline-hook'
 import { hostAt } from '@renderer/lib/host'
+import { useNewBotGroup } from '@renderer/features/sidebar/bot-group-actions'
 import { openImportBotDialog, useImportBotStore } from '@renderer/stores/import-bot'
 import { useMigrationStore } from '@renderer/stores/migration'
 import { useOverlayPresence } from '@renderer/stores/overlays'
@@ -102,6 +107,7 @@ import {
 } from '@renderer/stores/session-import'
 import { showSearch, useViewStore } from '@renderer/stores/view'
 import { useSignInTerminalStore } from '@renderer/stores/sign-in-terminal'
+import { useProjectFolderStore } from '@renderer/stores/project-folder'
 import { useSshSignInStore } from '@renderer/stores/ssh-sign-in'
 import { usePathRequest } from '@renderer/web/host-path-request'
 import { useKeyboardShortcuts } from './shortcuts'
@@ -114,11 +120,13 @@ const SettingsPage = lazyPart(() => import('@renderer/features/settings/settings
 // The picker for a folder or a program on a host reached over the channel, in place of a system
 // dialog; loaded once first asked for.
 const HostPathDialog = lazyPart(() => import('@renderer/web/host-path-dialog'))
+const ChangeFolderDialog = lazyPart(() => import('@renderer/features/sidebar/change-folder'))
 // The first run on a fresh install, over the whole window until it is done.
 const Onboarding = lazyPart(() => import('@renderer/features/onboarding/onboarding'))
 // What an install of a harness brings, shown before it runs; loaded once an Install first opens it.
 const InstallWindow = lazyPart(() => import('@renderer/features/settings/install-window'))
 // Global modals and drag overlays stay out of the startup bundle until first triggered.
+const ComponentInspector = lazyPart(() => import('@renderer/features/theme-components/inspector'))
 const UpdateDialog = lazyPart(() =>
   import('@renderer/features/updates/update-dialog').then((m) => ({ default: m.UpdateDialog })),
 )
@@ -173,6 +181,11 @@ const ImportBotDialogHost = lazyPart(() =>
     default: m.ImportBotDialogHost,
   })),
 )
+const NewBotGroupDialog = lazyPart(() =>
+  import('@renderer/features/sidebar/bot-group-dialog').then((m) => ({
+    default: m.NewBotGroupDialog,
+  })),
+)
 const SignInTerminalDialog = lazyPart(() =>
   import('@renderer/features/agents/sign-in-terminal-dialog').then((m) => ({
     default: m.SignInTerminalDialog,
@@ -185,6 +198,9 @@ const ArchiveConfirmDialog = lazyPart(() =>
 )
 const RestartDialog = lazyPart(() =>
   import('@renderer/features/sidebar/restart-dialog').then((m) => ({ default: m.RestartDialog })),
+)
+const ReminderLayer = lazyPart(() =>
+  import('@renderer/features/reminders/reminder-layer').then((m) => ({ default: m.ReminderLayer })),
 )
 const CloseAllTerminalsDialog = lazyPart(() =>
   import('@renderer/features/terminal/close-all-terminals').then((m) => ({
@@ -282,7 +298,9 @@ export function App() {
   const settingsLoaded = useMountedOnce(settingsOpen)
   const sshSignInMounted = useMountedOnce(useSshSignInStore((s) => s.requests.length > 0))
   const pathPicker = useMountedOnce(usePathRequest((s) => s.asked !== null))
+  const changeFolderMounted = useMountedOnce(useProjectFolderStore((s) => s.dialog !== null))
   const installMounted = useInstallWindow((s) => s.mounted)
+  const inspecting = useInspectingStore((s) => s.on)
   const updateDialogMounted = useMountedOnce(useUpdatesStore((s) => s.dialogOpen))
   const releaseNotesMounted = useMountedOnce(useUpdatesStore((s) => s.releaseNotesTarget !== null))
   const browserExtUpdateMounted = useMountedOnce(
@@ -298,6 +316,7 @@ export function App() {
   const searchMounted = useMountedOnce(useViewStore((s) => s.searchOpen))
   const sessionImportMounted = useMountedOnce(useSessionImportStore((s) => s.open))
   const archiveConfirmMounted = useMountedOnce(useArchiveQuestion((s) => s.question !== null))
+  const remindersMounted = useMountedOnce(useTimeAsk((s) => s.menu !== null || s.custom !== null))
   const restartMounted = useMountedOnce(useRestartQuestion((s) => s.question !== null))
   const closeTerminalsMounted = useMountedOnce(
     useCloseAllTerminalsQuestion((s) => s.question !== null),
@@ -311,6 +330,7 @@ export function App() {
   const migrationWizardMounted = useMountedOnce(useMigrationStore((s) => s.wizard !== null))
   const signInTerminalMounted = useMountedOnce(useSignInTerminalStore((s) => s.signIn !== null))
   const importBotMounted = useMountedOnce(useImportBotStore((s) => s.open))
+  const newBotGroupMounted = useMountedOnce(useNewBotGroup((s) => s.open))
 
   useEffect(() => {
     return registerOfflineBotPackageHandler(async ({ hostId: targetHostId, targetPath }) => {
@@ -422,6 +442,11 @@ export function App() {
         </AnimatePresence>
         <LaunchCover onExitComplete={handleLaunchCoverExitComplete} />
         <QuitConfirm />
+        {inspecting && (
+          <PartBoundary>
+            <ComponentInspector />
+          </PartBoundary>
+        )}
         {updateDialogMounted && (
           <PartBoundary>
             <UpdateDialog />
@@ -494,6 +519,11 @@ export function App() {
             <ArchiveConfirmDialog />
           </PartBoundary>
         )}
+        {remindersMounted && (
+          <PartBoundary>
+            <ReminderLayer />
+          </PartBoundary>
+        )}
         {restartMounted && (
           <PartBoundary>
             <RestartDialog />
@@ -542,6 +572,11 @@ export function App() {
             <HostPathDialog />
           </PartBoundary>
         )}
+        {changeFolderMounted && (
+          <PartBoundary>
+            <ChangeFolderDialog />
+          </PartBoundary>
+        )}
         {gitDialogsMounted && (
           <PartBoundary>
             <GitDialogsHost />
@@ -560,6 +595,11 @@ export function App() {
         {importBotMounted && (
           <PartBoundary>
             <ImportBotDialogHost />
+          </PartBoundary>
+        )}
+        {newBotGroupMounted && (
+          <PartBoundary>
+            <NewBotGroupDialog />
           </PartBoundary>
         )}
         <LinkConfirmHost />
@@ -611,7 +651,7 @@ const SIDEBAR_WIDTH = SIDEBAR_WIDTH_STORAGE_KEY
 const SIDEBAR_WIDTH_ACTIVITY = `${SIDEBAR_WIDTH_STORAGE_KEY}-activity`
 
 // Made once, so the frame's renders for its own props pass over them; each follows its stores.
-const SIDEBAR_HEAD_ACTIONS = <SidebarHeadActions />
+const SIDEBAR_HEAD_ACTIONS = <SidebarHeadActions place="drawer" />
 const HOST_SWITCHER = <HostSwitcher />
 const SIDEBAR_LIST = (
   <MenuLook value="kettu">
@@ -632,6 +672,7 @@ const ACTIVITY_SIDEBAR_BODY = (
 )
 const EMPTY_NAV: ShellNavItem[] = []
 const CORNER = <CornerControls />
+const CORNER_END = <SidebarHeadActions place="corner" />
 
 /**
  * The window: App Shell's frame with Kettu's sidebar, the corner's toggle, Back and Forward, and
@@ -713,60 +754,64 @@ function WorkbenchFrame({
         initial: classicInitial,
       }
   return (
-    <div ref={frame} data-kettu-region="workbench" className="relative h-full">
-      <AppShell
-        className={cn('kettu-frame', peek === 'closing' && 'kettu-peek-out')}
-        chrome="mac"
-        lights={false}
-        workspacePlacement="none"
-        header={false}
-        sideCards={false}
-        sidebarStyle={sidebarStyle}
-        sidebarBody={isActivity ? ACTIVITY_SIDEBAR_BODY : undefined}
-        nav={nav?.nav ?? EMPTY_NAV}
-        active={nav?.active}
-        onNavigate={nav?.onNavigate}
-        user={account?.user}
-        userMenu={account?.userMenu}
-        userAction={account?.userAction}
-        userTools={account?.userTools}
-        list={SIDEBAR_LIST}
-        footCards={SIDEBAR_NOTICES}
-        sidebarActions={SIDEBAR_HEAD_ACTIONS}
-        switcher={HOST_SWITCHER}
-        onSearch={() => showSearch(true)}
-        collapsed={collapsed}
-        onCollapsedChange={(next) => useViewStore.setState({ sidebarCollapsed: next })}
-        drawer={drawer}
-        onDrawerChange={(open) => useViewStore.setState({ sidebarDrawer: open })}
-        peek={peek !== null}
-        peekClosing={peek === 'closing'}
-        sidebarWidth={sidebarWidthConfig}
-        onSidebarWidthChange={(width) => {
-          useToolbarStore.setState({ sidebarWidth: Math.round(width) })
-          if (isActivity) setActivityInitial(Math.round(width))
-          else setClassicInitial(Math.round(width))
-          clearTimeout(save.current)
-          save.current = setTimeout(
-            () => writeJson(isActivity ? SIDEBAR_WIDTH_ACTIVITY : SIDEBAR_WIDTH, width),
-            300,
-          )
-        }}
-        corner={CORNER}
-        labels={{
-          search: t('nav.searchField'),
-          searchKey,
-          menu: t('nav.label'),
-          resize: t('nav.resize'),
-          account: t('account.signedOut'),
-          openSidebar: t('nav.openSidebar'),
-        }}
-      >
-        {MAIN_FRAME}
-      </AppShell>
-      <CornerDragHole />
-      {!isWeb && drawer && <DrawerDragHole />}
-      {peek && <PeekDragHole />}
+    <div className="flex h-full flex-col">
+      <div ref={frame} data-kettu-region="workbench" className="relative min-h-0 flex-1">
+        <AppShell
+          className={cn('kettu-frame', peek === 'closing' && 'kettu-peek-out')}
+          chrome="mac"
+          lights={false}
+          workspacePlacement="none"
+          header={false}
+          sideCards={false}
+          sidebarStyle={sidebarStyle}
+          sidebarBody={isActivity ? ACTIVITY_SIDEBAR_BODY : undefined}
+          nav={nav?.nav ?? EMPTY_NAV}
+          active={nav?.active}
+          onNavigate={nav?.onNavigate}
+          user={account?.user}
+          userMenu={account?.userMenu}
+          userAction={account?.userAction}
+          userTools={account?.userTools}
+          list={SIDEBAR_LIST}
+          footCards={SIDEBAR_NOTICES}
+          sidebarActions={SIDEBAR_HEAD_ACTIONS}
+          switcher={HOST_SWITCHER}
+          onSearch={() => showSearch(true)}
+          collapsed={collapsed}
+          onCollapsedChange={(next) => useViewStore.setState({ sidebarCollapsed: next })}
+          drawer={drawer}
+          onDrawerChange={(open) => useViewStore.setState({ sidebarDrawer: open })}
+          peek={peek !== null}
+          peekClosing={peek === 'closing'}
+          sidebarWidth={sidebarWidthConfig}
+          onSidebarWidthChange={(width) => {
+            useToolbarStore.setState({ sidebarWidth: Math.round(width) })
+            if (isActivity) setActivityInitial(Math.round(width))
+            else setClassicInitial(Math.round(width))
+            clearTimeout(save.current)
+            save.current = setTimeout(
+              () => writeJson(isActivity ? SIDEBAR_WIDTH_ACTIVITY : SIDEBAR_WIDTH, width),
+              300,
+            )
+          }}
+          corner={CORNER}
+          cornerEnd={CORNER_END}
+          labels={{
+            search: t('nav.searchField'),
+            searchKey,
+            menu: t('nav.label'),
+            resize: t('nav.resize'),
+            account: t('account.signedOut'),
+            openSidebar: t('nav.openSidebar'),
+          }}
+        >
+          {MAIN_FRAME}
+        </AppShell>
+        <CornerDragHole />
+        {!isWeb && drawer && <DrawerDragHole />}
+        {peek && <PeekDragHole />}
+      </div>
+      <WindowBottom />
     </div>
   )
 }
@@ -775,7 +820,7 @@ function WorkbenchFrame({
  * The main area. A toggle slides the sidebar: the content takes its final width at once, held to
  * the right edge, so the thread lays out once while the frame's columns move around it. The frame
  * cuts the sheets to its shape and a wing of sheet fills it while it is wider than they are, so
- * the sheet's edge follows the slide.
+ * the sheet's edge follows the slide, and the title row's right group and the title ride with it.
  */
 function MainFrame() {
   const collapsed = useViewStore((s) => s.sidebarCollapsed)
@@ -783,6 +828,8 @@ function MainFrame() {
   const content = useRef<HTMLDivElement>(null)
   const wing = useRef<HTMLSpanElement>(null)
   const was = useRef(collapsed)
+  // How far a slide had brought the title row when the next one cut it short.
+  const rode = useRef<number | null>(null)
   // The frame's width as last laid out. The frame does not change width on a toggle, so reading it
   // here keeps the toggle from forcing a layout of the whole window inside the click.
   const appWidth = useRef(0)
@@ -862,6 +909,8 @@ function MainFrame() {
   useLayoutEffect(() => {
     if (was.current === collapsed) return
     was.current = collapsed
+    const from = rode.current
+    rode.current = null
     const box = frame.current
     const inner = content.current
     const app = box?.closest<HTMLElement>('.ui-as-app')
@@ -878,12 +927,8 @@ function MainFrame() {
       if (collapsed || app.hasAttribute('data-peek')) {
         side = isActivityStyle ? ACTIVITY_BAR_COLUMN_WIDTH * uiScale() : cached.frameGap
       } else {
-        const inlineSide = parseFloat(app.style.getPropertyValue('--side-w'))
-        side = Number.isFinite(inlineSide)
-          ? inlineSide
-          : isActivityStyle
-            ? ACTIVITY_SIDEBAR_WIDTH_DEFAULT
-            : SIDEBAR_WIDTH_DEFAULT
+        // As measured, since a medium window shows it narrower than it was dragged to.
+        side = useToolbarStore.getState().sidebarWidth
       }
     } else {
       const rawSide = parseFloat(getComputedStyle(app).getPropertyValue('--side-col'))
@@ -900,12 +945,15 @@ function MainFrame() {
     // Over the sheets' rounded left edge, so the two meet as one sheet.
     wing.current.style.right = `${width - radius}px`
     box.dataset.sliding = ''
+    const ride = rideTitleRow(app, box, { edge: side, hiding: collapsed, from })
     const end = () => {
+      const shown = ride.stop()
       inner.style.width = ''
       wing.current?.style.removeProperty('right')
       delete box.dataset.sliding
       app.removeEventListener('transitionend', onEnd)
       clearTimeout(timer)
+      return shown
     }
     const onEnd = (event: TransitionEvent) => {
       if (event.target === app && event.propertyName === 'grid-template-columns') end()
@@ -913,7 +961,11 @@ function MainFrame() {
     app.addEventListener('transitionend', onEnd)
     // The columns' glide lasts 420 ms; a slide that never reports its end still ends.
     const timer = setTimeout(end, 700)
-    return end
+    return () => {
+      const cut = 'sliding' in box.dataset
+      const shown = end()
+      rode.current = cut ? shown : null
+    }
   }, [collapsed])
 
   return (

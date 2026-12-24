@@ -47,6 +47,7 @@ import {
 import type { SessionView } from '@shared/thread'
 import { Button } from '@renderer/components/ui/button'
 import { Skeleton } from '@renderer/components/ui/skeleton'
+import { RingSpinner } from '@renderer/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { KIND_GLYPH } from '@renderer/features/session/entries/tool-call-model'
 import {
@@ -182,7 +183,7 @@ export default function RequestsPane({ panel }: { panel: string }) {
       {count !== null && data.source && (
         <p className="kr-head">
           {data.source === 'acp'
-            ? t('acp.summary', { count })
+            ? t(data.latest ? 'acp.summaryLatest' : 'acp.summary', { count })
             : running
               ? t('summaryLive', { count })
               : t('summary', { count, source: t(`source.${data.source}`) })}
@@ -457,6 +458,11 @@ function AcpBody({
   const usedTokens = all.some((r) => inputTotal(r.tokens) !== null)
     ? all.reduce((sum, r) => sum + (inputTotal(r.tokens) ?? 0) + (r.tokens.output ?? 0), 0)
     : null
+  // A count that leaves out what is no longer kept is only the least it can be.
+  const counted = (n: number, cut: boolean) =>
+    cut ? (n > 0 ? `${exactCount(n)}+` : '—') : exactCount(n)
+  const anyCut = all.some((r) => r.dropped)
+  const tokensCut = all.some((r) => r.dropped && inputTotal(r.tokens) === null)
   const cell = (label: string, value: ReactNode) => (
     <div>
       <small>{label}</small>
@@ -471,10 +477,22 @@ function AcpBody({
       </p>
       <div className="kr-totals">
         {cell(t('acp.turns'), exactCount(rows.length))}
-        {cell(t('acp.messages'), exactCount(all.reduce((sum, r) => sum + r.records, 0)))}
-        {cell(t('acp.tools'), exactCount(all.reduce((sum, r) => sum + tools(r), 0)))}
+        {cell(
+          t('acp.messages'),
+          exactCount(all.reduce((sum, r) => sum + r.records + (r.dropped ?? 0), 0)),
+        )}
+        {cell(
+          t('acp.tools'),
+          counted(
+            all.reduce((sum, r) => sum + tools(r), 0),
+            anyCut,
+          ),
+        )}
         {cell(t('acp.took'), spent > 0 ? shortDuration(spent) : null)}
-        {cell(t('acp.tokens'), usedTokens === null ? null : tokens(usedTokens, tokenUnit))}
+        {cell(
+          t('acp.tokens'),
+          usedTokens === null ? null : `${tokens(usedTokens, tokenUnit)}${tokensCut ? '+' : ''}`,
+        )}
       </div>
       <div ref={REQUESTS_GLIDE} className="kr-table-wrap">
         <div className="kr-cols" aria-hidden>
@@ -489,6 +507,7 @@ function AcpBody({
         {rows.map(({ turn, request }) => {
           const open = openRequest === request.id
           const live = request.status === 'running' && running
+          const cut = !!request.dropped
           return (
             <Fragment key={request.id}>
               <button
@@ -500,7 +519,7 @@ function AcpBody({
                 onClick={() => onToggle(request.id)}
               >
                 {live ? (
-                  <span className="kr-spin" aria-hidden />
+                  <RingSpinner aria-hidden />
                 ) : (
                   <Glyph icon={ArrowRight01Icon} size={12} className="kr-row__chev" />
                 )}
@@ -512,10 +531,15 @@ function AcpBody({
                     <Glyph icon={Alert02Icon} size={13} className="kr-bad" />
                   )}
                   <span className="kr-row__words">{turn.prompt || t('turnEarlier')}</span>
+                  {cut && (
+                    <span className="kr-more" title={t('acp.dropped', { count: request.dropped })}>
+                      {t('acp.cut')}
+                    </span>
+                  )}
                 </span>
-                <span className="kr-num tabular">{count(request.sent)}</span>
-                <span className="kr-num tabular">{count(request.received)}</span>
-                <span className="kr-num tabular">{tools(request)}</span>
+                <span className="kr-num tabular">{counted(count(request.sent), cut)}</span>
+                <span className="kr-num tabular">{counted(count(request.received), cut)}</span>
+                <span className="kr-num tabular">{counted(tools(request), cut)}</span>
                 <span className="kr-num tabular kr-faint">
                   {took(request) > 0 ? shortDuration(took(request)) : live ? '\u2026' : '\u2014'}
                 </span>
@@ -555,6 +579,12 @@ function AcpDetail({ sessionId, request }: { sessionId: string; request: ModelRe
         <p role="alert" className="kr-error">
           <Glyph icon={Alert02Icon} size={13} />
           {request.error}
+        </p>
+      )}
+      {!!request.dropped && (
+        <p className="kr-note">
+          <Glyph icon={InformationCircleIcon} size={14} />
+          {t('acp.dropped', { count: request.dropped })}
         </p>
       )}
       {inputTotal(request.tokens) !== null && <TokenSplit tokens={request.tokens} />}
@@ -858,7 +888,7 @@ function RequestRow({
         onClick={onToggle}
       >
         {running ? (
-          <span className="kr-spin" aria-hidden />
+          <RingSpinner aria-hidden />
         ) : (
           <Glyph icon={ArrowRight01Icon} size={12} className="kr-row__chev" />
         )}
@@ -1155,7 +1185,7 @@ function RawJson({ sessionId, raw }: { sessionId: string; raw: string }) {
             onClick={copy}
           >
             {copying ? (
-              <span className="kr-spin" aria-hidden />
+              <RingSpinner aria-hidden />
             ) : (
               <Glyph icon={copied ? Tick02Icon : Copy01Icon} size={14} />
             )}

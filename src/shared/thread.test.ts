@@ -9,6 +9,7 @@ import {
   entryMessageId,
   failedAfterTurnEnd,
   failedTurnRetryContent,
+  fenceToolOutput,
   hasTrailingRetryableNotice,
   isAttachment,
   isDiffHunk,
@@ -21,6 +22,7 @@ import {
   isToolAutoReview,
   isToolContent,
   lastVisibleEntry,
+  OUTPUT_FENCE_RUN,
   kettuEventFrom,
   latestErrorNotice,
   outOfCreditTurn,
@@ -1168,6 +1170,9 @@ describe('isThreadEntry', () => {
     expect(isThreadEntry({ ...botTargetAccess, registerProjectOnly: false })).toBe(false)
     expect(isThreadEntry({ ...botTargetAccess, unregisterProjectOnly: true })).toBe(true)
     expect(isThreadEntry({ ...botTargetAccess, unregisterProjectOnly: false })).toBe(false)
+    const handoff = { botId: 'bot-2', name: 'Ops', handle: 'ops', text: 'Restart staging' }
+    expect(isThreadEntry({ ...botTargetAccess, handoff })).toBe(true)
+    expect(isThreadEntry({ ...botTargetAccess, handoff: { ...handoff, text: 1 } })).toBe(false)
     expect(
       isThreadEntry({
         ...botTargetAccess,
@@ -3250,5 +3255,28 @@ describe('PendingPermission mcpTool validation (#8541)', () => {
         },
       }),
     ).toBe(false)
+  })
+})
+
+describe('fenceToolOutput', () => {
+  it.each([
+    ['plain text', 'a\nb', 3],
+    ['a fence of the same length', '```\na\n```', 4],
+    ['an indented fence after blank lines', 'a\n\n \t\n  `````\nb', 6],
+    ['a fence after each kind of line end', 'a\r```\u2028````\u2029`````\r\n``````', 7],
+    ['backticks inside a line', 'a ````` b', 3],
+    ['blank lines alone', '\n'.repeat(50), 3],
+  ])('puts a fence longer than any it holds around %s', (_name, text, length) => {
+    const fence = '`'.repeat(length)
+    expect(fenceToolOutput(text)).toBe(`${fence}\n${text.replace(/\n$/, '')}\n${fence}`)
+  })
+
+  it('reads each blank line once in its search for a fence', () => {
+    // An attempt starts at every line, so one that went on into the next lines would make output
+    // of blank lines take the square of its length.
+    for (const blank of ['\n', '  \n', '\t\n', '\r\n']) {
+      const [match] = `${blank.repeat(1_000)}  \`\`\``.matchAll(OUTPUT_FENCE_RUN)
+      expect(match?.[0]).toBe('  ```')
+    }
   })
 })

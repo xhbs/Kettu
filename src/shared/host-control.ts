@@ -1,7 +1,9 @@
+import type { AttentionReminder } from './attention'
 import type { McpInstallEntry } from './mcp-discovery'
 // Messages between main and the hosts: over `utilityProcess` messaging in the desktop app, or the
 // IPC of `child_process.fork` when a host runs under Node.js.
 
+import type { ProjectFolderMove } from './project-move'
 import type { DeviceCall, DeviceCallAnswer } from './device-agent'
 import type { RuntimeAnswer } from './artifact-capabilities'
 import type { ArtifactImportResult } from './artifacts'
@@ -28,6 +30,7 @@ import type { NotificationSoundScenario } from './notification-sounds'
 import type { Platform } from './platform'
 import type { RemoteDesktopBinaryViewerOpenParams } from './remote-desktop'
 import type { PlanLimitNoticeLevel } from './plan-limits'
+import type { PluginSystemAnswer, PluginSystemCall, PluginSystemEvent } from './plugin-system'
 import type { PortError } from './port-rpc'
 import type { ProtocolBridgeFailureCode } from './protocol-bridge'
 import type { DeviceActivity, PairedVia } from './remote/activity'
@@ -35,6 +38,7 @@ import type { NewDevice, PairedDevice, PortDevice } from './remote/device'
 import type { DeviceSessionReport } from './remote/sessions'
 import type {
   DiscoveredHosts,
+  DiscoveryApprover,
   DiscoveryRequestEvent,
   PairGroup,
   ReverseGrant,
@@ -59,6 +63,7 @@ import type {
   HostSyncApplyResult,
   HostSyncSnapshot,
 } from './config-sync-bridge'
+import type { PluginRecallList } from './plugin-recalls'
 import type { PluginRemoteAnswer, PluginRemoteCall } from './plugin-remote'
 import type {
   PluginSyncBackendAnswer,
@@ -301,10 +306,16 @@ export type MainToHost =
   | { type: 'reveal-path-result'; callId: number; ok: boolean }
   // `host:open-browser` 的应答：主进程是否成功在宿主机系统默认浏览器中打开链接。
   | { type: 'open-browser-result'; callId: number; ok: boolean }
+  // The answer to a host:plugin-system: what a plugin asked of the system, done or why not.
+  | { type: 'plugin-system-result'; callId: number; answer: PluginSystemAnswer }
+  // The user clicked a plugin's notification, or pressed a combination a plugin holds.
+  | { type: 'plugin-system-event'; event: PluginSystemEvent }
   // The answer to a host:resolve-proxy: PAC proxy string from the OS/Chromium proxy stack, or null.
   | { type: 'proxy-result'; callId: number; proxy: string | null }
   // How far the download a host:protocol-bridge started has come, 0 to 100.
   | { type: 'protocol-bridge-progress'; callId: number; percent: number }
+  // The bridge was recalled: the running one ends, and the next use asks for it again.
+  | { type: 'protocol-bridge-stop' }
   // The answer to a host:protocol-bridge: the installed binary, or why it could not be installed.
   | {
       type: 'protocol-bridge-result'
@@ -374,6 +385,8 @@ export type MainToHost =
   | { type: 'host:sync-snapshot-request'; requestId: number }
   // 主进程下发 5 个配置同步域的远端增量落盘与内存态刷新请求，由 host:sync-apply 应答。
   | { type: 'host:sync-apply-request'; requestId: number; request: HostSyncApplyRequest }
+  // Before a quit: a synced change the host still holds back is told now, then host:sync-changes.
+  | { type: 'host:sync-changes-request'; requestId: number }
   // 主进程调用 agent-host 执行已启用第三方同步后端插件的 `sync.*` 事件，由 host:sync-backend-result 应答。
   | { type: 'host:sync-backend-call'; requestId: number; call: PluginSyncBackendCall }
   // 主进程向 agent-host 返回插件远程数据原语调用结果。
@@ -653,6 +666,8 @@ export type HostToMain =
       backgroundTasks?: number
       /** Optional sound scenario override (for example, Bot or subtask turn completion). */
       soundScenario?: NotificationSoundScenario
+      /** A reminder came due, sent as a turn that ended since older clients know that kind. */
+      reminder?: AttentionReminder
       title: string
       body: string
       // A request the notification may allow once itself, without opening the session.
@@ -708,6 +723,16 @@ export type HostToMain =
   // Bot work runs on this host, which keeps the computer from idle sleep.
   | { type: 'host:bot-work-working'; working: boolean }
   | { type: 'host:busy'; requestId: number; sessions: BusySession[] }
+  // It ends itself and wants to be started again at once, which is no crash.
+  | { type: 'host:renewing' }
+  // It moves stored files before it can be ready, which may take longer than a start does.
+  | { type: 'host:slow-start' }
+  // Every change of a project's folder made here, oldest first, sent at each start: what is stored
+  // by the old folder outside the host follows. Whoever takes them makes each once, by its id.
+  | { type: 'host:project-moves'; moves: ProjectFolderMove[] }
+  // A changed folder's files can be put neither way, so it ends, as every start will until the file
+  // the text names can be written.
+  | { type: 'host:stuck'; message: string }
   // 回传对外开放 Kettu MCP 的最新实时状态给 daemon CLI。
   | { type: 'host:external-mcp-status'; requestId: number; status: ExternalMcpStatus }
   | { type: 'host:update-resume'; requestId: number; sessions: UpdateResumeSession[] }
@@ -778,6 +803,9 @@ export type HostToMain =
   | { type: 'host:reveal-path'; callId: number; path: string; isDirectory: boolean }
   // 请求主进程在宿主机系统默认浏览器中打开受信任的 http(s) 登录链接；由 open-browser-result 应答。
   | { type: 'host:open-browser'; callId: number; url: string }
+  // What a plugin's script asks of the system, which only main reaches; answered by
+  // plugin-system-result.
+  | { type: 'host:plugin-system'; callId: number; call: PluginSystemCall }
   // Ask main to bring the desktop window back to the foreground after a browser OAuth callback settles.
   | { type: 'host:focus-window' }
   // Ask main or the daemon to resolve the OS system proxy for an http(s) URL; answered by proxy-result.
@@ -832,6 +860,8 @@ export type HostToMain =
   | { type: 'host:plugin-host'; run: boolean }
   // The index of the themes plugins bring changed, so the themes are read again.
   | { type: 'host:plugin-themes' }
+  // The recalls of malicious plugins as last read, for the native ones, which main or the daemon runs.
+  | { type: 'host:plugin-recalls'; list: PluginRecallList }
   // Append one host-local Managed SSH audit record to ssh-audit.jsonl.
   | { type: 'host:ssh-audit'; record: SshAuditRecord }
   // Persist Managed SSH probe results (status, remote OS, known_hosts metadata) into ssh-servers.json.
@@ -858,6 +888,9 @@ export type HostToMain =
       result: HostSyncApplyResult | null
       error?: string
     }
+  // Something cloud sync covers may have changed in the agent host's stores.
+  | { type: 'host:sync-local-changed' }
+  | { type: 'host:sync-changes'; requestId: number }
   // agent-host 推送当前已启用插件的同步后端列表与权限快照（插件启停/增删或语言变化时触发）。
   | {
       type: 'host:plugin-state'
@@ -922,6 +955,7 @@ export type MainToTerminalHost =
   | { type: 'terminal-host:proxy'; proxy: ProxySettings }
   | { type: 'terminal-host:locale'; locale: Locale }
   | { type: 'terminal-host:projects'; paths: string[] }
+  | { type: 'terminal-host:project-moves'; moves: ProjectFolderMove[] }
   | { type: 'terminal-host:sessions-ended'; sessionIds: string[] }
   | { type: 'terminal-host:auth-commands'; commands: string[] }
   | { type: 'terminal-host:busy-request'; requestId: number; excludePids?: number[] }
@@ -1186,15 +1220,16 @@ export type MainToRemoteHost =
   // Whether devices of the account find this host on the relay; off ends the open request.
   | { type: 'remote-host:discoverable'; enabled: boolean }
   // An answer to the discovery request `discoveryId`, with the name to add the device under and
-  // the paired device's name that gave it, null for the host's own; answered by
-  // remote-host:discovery-answer under the same id, which says whether it was the first.
+  // the paired device that gave it, null for the host's own; a no from the one whose yes counted
+  // takes that back until the device is stored; answered by
+  // remote-host:discovery-answer under the same id, which says whether it counted.
   | {
       type: 'remote-host:discovery-answer'
       requestId: number
       discoveryId: number
       add: boolean
       name: string
-      by: string | null
+      by: DiscoveryApprover | null
     }
   // Lists the account's hosts this computer may pair with; answered by remote-host:discovered.
   | { type: 'remote-host:discover'; requestId: number }

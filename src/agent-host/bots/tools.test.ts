@@ -15,6 +15,7 @@ import {
 } from '@shared/bots'
 import { CONTROL_WAIT_MS } from '@shared/control'
 import { REPORT_DELIVERY } from './delivery'
+import { ATTACH_REPLY_FILES } from './reply-file-tools'
 import {
   BOT_AUTO_ALLOW_TOOLS,
   BOT_TOOLS,
@@ -746,6 +747,19 @@ describe('Bot peer handoff and on-request Bot creation (#3905)', () => {
     }
   })
 
+  it("lets a Routine's session list Bots and hand off only in a turn of the user's own (#10232)", () => {
+    const names = (role: object) =>
+      botToolsForRole({ origin: 'routine', isDerived: false, ...role }).map((tool) => tool.name)
+    expect(names({ routineOwnerTurn: true })).toEqual([LIST_BOTS, HANDOFF_TO_BOT])
+    expect(names({ routineOwnerTurn: false })).toEqual([])
+    expect(names({})).toEqual([])
+    expect(names({ routineOwnerTurn: true, isDerived: true })).toEqual([])
+    expect(names({ routineOwnerTurn: true, isSubsession: true })).toEqual([])
+    for (const origin of ['subagent', 'task'] as const) {
+      expect(botToolsForRole({ origin, isDerived: false, routineOwnerTurn: true })).toEqual([])
+    }
+  })
+
   it('refuses self-handoff when a Bot tries to hand off work to itself', async () => {
     const devBot = makeBotView({ id: 'bot-dev-1', handle: 'dev', name: 'Dev' })
     const handoffSpy = vi.fn()
@@ -839,6 +853,74 @@ describe('Bot peer handoff and on-request Bot creation (#3905)', () => {
       expect(resultText(bad)).toContain('mode must be a non-empty string')
     }
     expect(handoffSpy).not.toHaveBeenCalled()
+  })
+
+  it('hands on work that may only read once the owner said yes, and not when they said no', async () => {
+    const ops = makeBotView({ id: 'bot-ops-1', handle: 'ops', name: 'Ops' })
+    const handoffSpy = vi.fn(async () => ({ botSessionId: 'work-ops-1', entryId: 'entry-1' }))
+    const answers: ((answer: BotTargetAccessAnswer) => void)[] = []
+    const waits: number[] = []
+    const tools = new BotTools({
+      list: async () => ({ bots: [ops], requests: [], channels: [] }),
+      get: async () => ops,
+      findByHandle: () => ops,
+      create: vi.fn(),
+      update: vi.fn(),
+      delete: vi.fn(),
+      workOf: async () => [],
+      handoff: handoffSpy,
+      handoffAsk: async ({ text }) => ({
+        botId: 'bot-dev-1',
+        botName: 'Dev',
+        botHandle: 'dev',
+        hostId: null,
+        hostName: '@ops',
+        platform: 'darwin',
+        online: true,
+        alreadyAuthorizedHost: false,
+        requestedProjectPath: null,
+        requestedProjectName: null,
+        availableProjects: [],
+        existingProjects: [],
+        reason: text,
+        handoff: { botId: ops.id, name: ops.name, handle: ops.handle, text },
+      }),
+      accessWaitMs: () => 24 * 60 * 60_000,
+      askTargetAccess: (_sessionId, _ask, waitMs) => {
+        waits.push(waitMs)
+        return { entryId: 'card', answer: new Promise((resolve) => answers.push(resolve)) }
+      },
+      countSessions: () => 0,
+      allowAgentHandoff: () => true,
+      botIdOfSession: () => 'bot-dev-1',
+      sessionAgent: () => 'claude-code',
+      agents: () => [makeAgent('claude-code')],
+      ask: () => null,
+      settle: () => {},
+    })
+    const call = () =>
+      tools.call({ sessionId: 'group-1', project: '/tmp/ws' }, HANDOFF_TO_BOT, {
+        bot: 'ops',
+        text: 'Restart staging',
+      })
+
+    const declined = call()
+    await vi.waitFor(() => expect(answers).toHaveLength(1))
+    expect(handoffSpy).not.toHaveBeenCalled()
+    answers[0]!({ decision: 'decline' })
+    expect((await declined).isError).toBe(true)
+    expect(handoffSpy).not.toHaveBeenCalled()
+
+    // The same call made again while the card waits follows it instead of asking twice.
+    const both = [call(), call()]
+    await vi.waitFor(() => expect(answers).toHaveLength(2))
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    answers[1]!({ decision: 'allow_once', projectMode: 'selected_projects', projectPaths: [] })
+    for (const result of await Promise.all(both)) expect(result.isError).toBeFalsy()
+    expect(answers).toHaveLength(2)
+    expect(waits).toEqual([24 * 60 * 60_000, 24 * 60 * 60_000])
+    expect(handoffSpy).toHaveBeenCalledTimes(1)
+    expect(handoffSpy).toHaveBeenCalledWith(expect.objectContaining({ allowedByOwner: true }))
   })
 
   it('blocks create_bot when the turn was not started by the user', async () => {
@@ -2263,6 +2345,21 @@ describe('get_bot read-only inspection and list_bots model/effort summary (#5527
         isDerived: false,
         hasWorktree: false,
       }),
+    ).toBe(false)
+  })
+
+  it('offers attach_reply_files only to Bot sessions whose reply goes to a channel', () => {
+    const roles = ['user', 'bot_main', 'bot_work', 'routine', 'subagent', 'task', null] as const
+    const offered = (answersChannel: boolean) =>
+      roles.filter((origin) =>
+        botToolsForRole({ origin, isDerived: false, answersChannel }).some(
+          (tool) => tool.name === ATTACH_REPLY_FILES,
+        ),
+      )
+    expect(offered(true)).toEqual(['bot_main', 'bot_work'])
+    expect(offered(false)).toEqual([])
+    expect(
+      isBotToolAllowedForRole(ATTACH_REPLY_FILES, { origin: 'bot_main', isDerived: false }),
     ).toBe(false)
   })
 

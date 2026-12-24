@@ -31,8 +31,12 @@ import {
   shownSkippedVersion,
   skippableVersion,
 } from '@shared/updates'
+import { harnessOf } from '@shared/thread'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { CommandLine } from '@renderer/components/command-line'
+import { useRefresh } from '@renderer/components/refresh'
+import { RefreshIcon as RefreshMark } from '@renderer/components/refresh-icon'
+import { Bar } from '@renderer/components/ui/bar'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { Glyph } from '@renderer/features/shell/glyph'
 import {
@@ -262,6 +266,11 @@ export function UpdatesHero() {
   const extChecking = !isWeb && extUpdateStatus?.checking === true
   const marketChecking = useMarketplaceStore((s) => s.checkingUpdates)
   const [checkingLocal, setCheckingLocal] = useState(false)
+  const checking =
+    (hasRemoteHosts ? view.checking : localChecking || checkingLocal) ||
+    extChecking ||
+    marketChecking
+  const { phase } = useRefresh({ busy: checking })
   const showActions = shouldShowUpdatesHeroActions({
     hasRemoteHosts,
     updatable,
@@ -269,6 +278,7 @@ export function UpdatesHero() {
   })
 
   const handleCheckAll = (): void => {
+    if (checking) return
     if (hasRemoteHosts) {
       void checkAllFleetUpdates()
     } else {
@@ -305,11 +315,8 @@ export function UpdatesHero() {
           <SetButton
             variant="secondary"
             size="md"
-            loading={
-              (hasRemoteHosts ? view.checking : localChecking || checkingLocal) ||
-              extChecking ||
-              marketChecking
-            }
+            icon={<RefreshMark phase={phase} className="size-3.5" />}
+            aria-busy={checking}
             onClick={handleCheckAll}
           >
             {t('updates:fleet.checkUpdates')}
@@ -853,7 +860,9 @@ export function UpdatesOverview() {
                     <SetButton
                       variant="secondary"
                       size="sm"
-                      onClick={() => openHostSettingsItem(item.hostId, 'harnesses', item.agentId)}
+                      onClick={() =>
+                        openHostSettingsItem(item.hostId, 'harnesses', harnessOf(item.agentId))
+                      }
                     >
                       {t('updates:fleet.openSettings')}
                     </SetButton>
@@ -953,7 +962,7 @@ export function UpdatesOverview() {
         void window.kettu.updates.download()
         return
       case 'open-harness-settings':
-        openHostSettingsItem(action.hostId, 'harnesses', action.agentId)
+        openHostSettingsItem(action.hostId, 'harnesses', harnessOf(action.agentId))
         return
     }
   }
@@ -1095,16 +1104,12 @@ export function UpdatesOverview() {
           className="ui-sg-card k-fleet-card"
         >
           {view.state === 'updating' && (
-            <div
+            <Bar
               className="k-fleet-progress"
-              role="progressbar"
-              aria-valuenow={view.progressPercent}
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-label={view.title}
-            >
-              <span style={{ width: `${Math.max(6, view.progressPercent)}%` }} />
-            </div>
+              value={view.progressPercent}
+              least={6}
+              label={view.title}
+            />
           )}
           {allKettuNodes.map((node) => {
             const key = nodeKeyOf(node)
@@ -1152,19 +1157,15 @@ export function UpdatesOverview() {
                         </b>
                         {node.phase === 'downloading' ? (
                           <span className="k-meter">
-                            <span
-                              role="progressbar"
-                              aria-label={t('updates:fleet.nodeDownloading', {
+                            <Bar
+                              className="k-meter__bar k-meter__bar--long"
+                              value={node.progress ?? 0}
+                              least={4}
+                              label={t('updates:fleet.nodeDownloading', {
                                 version: node.targetVersion ?? '',
                                 percent: node.progress ?? 0,
                               })}
-                              aria-valuenow={node.progress ?? 0}
-                              aria-valuemin={0}
-                              aria-valuemax={100}
-                              className="k-meter__bar k-meter__bar--long"
-                            >
-                              <span style={{ width: `${Math.max(4, node.progress ?? 0)}%` }} />
-                            </span>
+                            />
                             <span className="k-num">{node.progress ?? 0}%</span>
                           </span>
                         ) : (

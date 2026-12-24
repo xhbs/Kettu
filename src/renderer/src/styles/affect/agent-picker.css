@@ -222,10 +222,6 @@
   background: var(--ui-mdpc-wash);
   color: var(--ui-mdpc-ink);
 }
-.kettu-agent-picker__agent:focus-visible {
-  outline: 2px solid var(--ui-mdpc-focus);
-  outline-offset: -2px;
-}
 .kettu-agent-picker__manage > svg {
   width: 16px;
   height: 16px;
@@ -440,6 +436,32 @@
 .kettu-agent-picker__head-link:hover {
   background: var(--ui-mdpc-wash);
 }
+.kettu-agent-picker__refresh {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: calc(20px * var(--ui-scale));
+  height: calc(20px * var(--ui-scale));
+  margin-left: 4px;
+  border-radius: calc(var(--radius) * 0.75);
+  color: var(--ui-mdpc-muted);
+  transition:
+    background-color var(--duration-fast) ease,
+    color var(--duration-fast) ease,
+    opacity var(--duration-base) ease;
+}
+.kettu-agent-picker__refresh:hover {
+  background: var(--ui-mdpc-wash);
+  color: var(--ui-mdpc-ink);
+}
+/* The strength columns take its place while a rated row is pointed at. */
+.kettu-agent-picker
+  .ui-mdpc__card:has(.ui-mdpc__list[data-pointing])
+  .ui-mdpc__head:has(.kettu-agent-picker__cols)
+  .kettu-agent-picker__refresh {
+  opacity: 0;
+  pointer-events: none;
+}
 .kettu-agent-picker__roles-empty {
   padding: 24px 20px 20px;
 }
@@ -594,6 +616,12 @@
 .kettu-agent-picker__state-actions .kettu-agent-picker__state-btn {
   margin-top: 0;
 }
+/* A theme may fill this button solid, where a ring inside would not show; nothing clips one around it. */
+.ui-mdpc__pop
+  .kettu-agent-picker__state
+  .kettu-agent-picker__state-btn:not(.kettu-agent-picker__state-btn--quiet):focus-visible {
+  outline-offset: 2px;
+}
 .kettu-agent-picker__state-btn:hover {
   background: var(--primary-hover-from);
 }
@@ -669,9 +697,12 @@
 
 /* ==================== Model Picker Configurable Effort Controls ==================== */
 
+/* Beside the rail the glow ends at the divider, so only its right corners are the popup's. */
 .kettu-agent-picker .ui-mdpc__pop[data-rail] > .ui-mdpc__glow {
   grid-column: 2;
   grid-row: 1 / span 2;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
 }
 
 /* Ambient floor depth glow (scales softly with effort rank 1..3) */
@@ -930,6 +961,7 @@
   flex: 1 1 auto;
   min-width: 24px;
   height: calc(20px * var(--ui-scale));
+  max-height: 100%;
   padding: 0 3px;
   overflow: hidden;
   font-size: calc(11.5px * var(--ui-scale));

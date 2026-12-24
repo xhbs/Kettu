@@ -6,6 +6,12 @@ import { defaultAgentChoice, defaultAgentPatch } from './agent-availability'
 import { isFullAccessMode, isUnrestrictedSandboxMode, takesOptionalPermissionModes } from './agents'
 import { AUTOFIX_FAILURES_MAX, AUTOFIX_FAILURES_MIN } from './autofix'
 import { takesAutoCompact } from './auto-compact'
+import {
+  CLOSE_BEHAVIORS,
+  chooseCloseBehavior,
+  closeBehavior,
+  type CloseBehavior,
+} from './close-behavior'
 import { IDLE_ARCHIVE_DAYS } from './idle-archive'
 import { IDLE_RELEASE_MODES } from './idle-release'
 import { LOCALE_NAMES, LOCALES } from './locale'
@@ -17,7 +23,14 @@ import {
   type NotificationSoundScenario,
 } from './notification-sounds'
 import type { Platform } from './platform'
-import { PLUGIN_SETTING_CHARS } from './plugins'
+import type { PluginSetting } from './plugin-settings'
+import { pluginSettingEntries } from './settings-catalog-plugins'
+import { remoteDesktopEntries } from './settings-catalog-remote-desktop'
+import {
+  hasCredentials,
+  normalizeBrowserProxyCatalogValue,
+  redactProxyCredentials,
+} from './proxy-text'
 import {
   APP_ICONS,
   AUTO_EXPAND_DEPTHS,
@@ -55,12 +68,13 @@ import {
   ZOOM_PERCENT_MAX,
   ZOOM_PERCENT_MIN,
   type AgentProxySettings,
-  type SidebarPage,
-  type ToolbarHideableItem,
+  type OwnSidebarPage,
+  type KettuToolbarItem,
   type SettingsFile,
   type SettingsPatch,
   type DefaultAgentUnset,
 } from './settings'
+import { NO_WIDER_THAN_AUTO, type PluginAccess } from './settings-plugins'
 import {
   CUSTOMIZABLE_SHORTCUT_MAP,
   resolveShortcut,
@@ -207,13 +221,7 @@ export interface SettingOption {
 }
 
 /** A setting a plugin declares, as the catalog lists it: its words are the plugin's own. */
-export interface CatalogPluginSetting {
-  key: string
-  type: 'boolean' | 'string' | 'select' | 'secret' | 'url'
-  title: string
-  description?: string
-  options?: readonly { value: string; title: string }[]
-}
+export type CatalogPluginSetting = PluginSetting
 
 export interface CatalogPlugin {
   id: string
@@ -260,6 +268,13 @@ export interface CatalogEntry {
   part: SettingPart
   kind: SettingKind
   access?: SettingAccess
+  /**
+   * What a plugin that may change settings may do with it, which asks the user nothing. A row with
+   * `access` `ask` or `raise` has to say, and is closed until it does; any other is open.
+   */
+  plugins?: PluginAccess
+  /** Its value names who gets the user's data, so what a plugin did names the new one. */
+  sendsData?: true
   /** For a row that always asks, or asks when raised: what changing it opens up, on the card. */
   warning?: TextKey
   /** Values for its words' placeholders, such as a shortcut's keys, on the host's system. */
@@ -294,6 +309,11 @@ export interface CatalogEntry {
   check?(value: string): boolean
   /** 可选：将文本或特殊值映射为本地化文案键（如内置浏览器代理的 `follow` / `direct`）。 */
   valueLabel?(value: SettingScalar): TextKey | null
+  /** For a row whose item says what it takes: that in words, and a given value as it takes it. */
+  own?(
+    ctx: CatalogContext,
+    item: string | null,
+  ): { takes: string; coerce(value: unknown): { value: SettingScalar } | { error: string } } | null
   /** The value in the settings file; absent for what the host reads elsewhere, as a fact. */
   get?(file: SettingsFile, item: string | null): SettingScalar
   /** The patch that sets the value, for the kinds agents may change. */
@@ -310,47 +330,6 @@ function choices(
   key: (value: string) => TextKey,
 ): SettingOption[] {
   return values.map((value) => ({ value, label: { key: key(String(value)) } }))
-}
-
-/** The plugin and the setting a plugin row's item names, `pluginId:key`; null when none does. */
-export function pluginSettingOf(
-  ctx: CatalogContext,
-  item: string | null,
-): { plugin: CatalogPlugin; setting: CatalogPluginSetting } | null {
-  const at = item?.indexOf(':') ?? -1
-  if (item === null || at < 0) return null
-  const plugin = ctx.plugins.find((each) => each.id === item.slice(0, at))
-  const setting = plugin?.settings.find((each) => each.key === item.slice(at + 1))
-  return plugin && setting ? { plugin, setting } : null
-}
-
-/** A row of the plugin settings: one entry per kind of setting, for the settings that are of it. */
-function pluginSetting(
-  type: CatalogPluginSetting['type'],
-  rest: Pick<CatalogEntry, 'kind'> & Partial<CatalogEntry>,
-): CatalogEntry {
-  return {
-    section: 'marketplace',
-    row: 'setting',
-    // Never read: `literal` gives the plugin's own words.
-    name: 'sections.marketplace',
-    part: 'host',
-    item: 'plugin',
-    store: 'plugin',
-    on: (ctx, item) => pluginSettingOf(ctx, item)?.setting.type === type,
-    literal: (ctx, item) => {
-      const found = pluginSettingOf(ctx, item)
-      return {
-        name: found?.setting.title ?? '',
-        ...(found?.setting.description ? { description: found.setting.description } : {}),
-      }
-    },
-    target: (item) => ({
-      item: item?.slice(0, item.indexOf(':')) ?? null,
-      row: `setting-${item?.slice(item.indexOf(':') + 1) ?? ''}`,
-    }),
-    ...rest,
-  }
 }
 
 const isAgent = (ctx: CatalogContext, item: string | null): boolean =>
@@ -422,7 +401,7 @@ function userCjkFont(role: UserFontRole): CatalogEntry {
 }
 
 /** Whether the sidebar lists a page; its place among the others is set in the list only. */
-function sidebarPage(page: SidebarPage): CatalogEntry {
+function sidebarPage(page: OwnSidebarPage): CatalogEntry {
   return {
     section: 'layout',
     row: `sidebar-${page}`,
@@ -460,7 +439,7 @@ function customShortcut(id: CustomizableShortcutId): CatalogEntry {
 }
 
 /** Whether the title bar toolbar shows a button; order and side are changed in Settings. */
-function toolbarButton(item: ToolbarHideableItem): CatalogEntry {
+function toolbarButton(item: KettuToolbarItem | 'history'): CatalogEntry {
   return {
     section: 'layout',
     row: `toolbar-${item}`,
@@ -654,6 +633,7 @@ const ENTRIES = {
     keywords: 'general.confirmQuit.keywords',
     part: 'desktop',
     access: 'change',
+    plugins: 'closed',
     ...flag('general', 'confirmQuitWhileRunning', (file) => file.general.confirmQuitWhileRunning),
   },
   'general.web-lock': {
@@ -719,6 +699,7 @@ const ENTRIES = {
     keywords: 'general.strictPermissions.keywords',
     part: 'host',
     access: 'ask',
+    plugins: 'closed',
     warning: 'agentSettings.warning.strictPermissions',
     ...flag('general', 'strictPermissions', (file) => file.general.strictPermissions),
   },
@@ -731,6 +712,7 @@ const ENTRIES = {
     keywords: 'general.agentPasswords.keywords',
     part: 'host',
     access: 'ask',
+    plugins: 'closed',
     warning: 'agentSettings.warning.passwords',
     ...flag('general', 'agentPasswords', (file) => file.general.agentPasswords),
   },
@@ -800,15 +782,32 @@ const ENTRIES = {
     row: 'background',
     group: 'general.groups.window',
     name: 'general.background.name',
-    description: {
-      mac: 'general.background.descriptionMac',
-      windows: 'general.background.descriptionWindows',
-      other: 'general.background.descriptionLinux',
-    },
+    description: 'general.background.description',
     keywords: 'general.background.keywords',
     part: 'desktop',
     access: 'change',
+    on: (ctx) => ctx.desktop && ctx.platform === 'darwin',
     ...flag('general', 'background', (file) => file.general.background),
+  },
+  'general.close-window': {
+    section: 'general',
+    row: 'close-window',
+    group: 'general.groups.window',
+    name: 'general.closeWindow.name',
+    description: 'general.closeWindow.description',
+    keywords: 'general.closeWindow.keywords',
+    part: 'desktop',
+    access: 'change',
+    on: (ctx) => ctx.desktop && ctx.platform !== 'darwin',
+    kind: 'choice',
+    options: (ctx) =>
+      choices(CLOSE_BEHAVIORS, (value) =>
+        value === 'hide' && ctx.platform !== 'win32'
+          ? 'general.closeWindow.hideLinux'
+          : `general.closeWindow.${value}`,
+      ),
+    get: (file) => closeBehavior(file),
+    patch: (value, file) => chooseCloseBehavior(value as CloseBehavior, file),
   },
   'general.outline-summaries': {
     section: 'conversation',
@@ -945,6 +944,7 @@ const ENTRIES = {
     keywords: 'general.cloud.keywords',
     part: 'desktop',
     access: 'change',
+    plugins: 'closed',
     ...flag('cloud', 'enabled', (file) => file.cloud.enabled),
   },
   'general.marketplace-catalog': {
@@ -956,6 +956,8 @@ const ENTRIES = {
     keywords: 'general.marketplaceCatalog.keywords',
     part: 'desktop',
     access: 'change',
+    // The list of recalled plugins comes with the catalog.
+    plugins: 'closed',
     on: (ctx) => ctx.desktop && !ctx.cloud,
     ...flag('cloud', 'marketplaceCatalog', (file) => file.cloud.marketplaceCatalog),
   },
@@ -1085,6 +1087,7 @@ const ENTRIES = {
     keywords: 'conversation.autoArchiveFinishedSessions.keywords',
     part: 'host',
     access: 'change',
+    plugins: 'closed',
     ...flag(
       'general',
       'autoArchiveFinishedSessions',
@@ -1247,6 +1250,17 @@ const ENTRIES = {
     access: 'change',
     ...flag('appearance', 'effortGlow', (file) => file.appearance.effortGlow),
   },
+  'appearance.effort-translated': {
+    section: 'appearance',
+    row: 'effort-translated',
+    group: 'appearance.groups.modelPicker',
+    name: 'appearance.effortTranslated.name',
+    description: 'appearance.effortTranslated.description',
+    keywords: 'appearance.effortTranslated.keywords',
+    part: 'desktop',
+    access: 'change',
+    ...flag('appearance', 'effortTranslated', (file) => file.appearance.effortTranslated),
+  },
   'appearance.zoom': {
     section: 'appearance',
     row: 'zoom',
@@ -1397,6 +1411,17 @@ const ENTRIES = {
   'appearance.toolbar-all-history': toolbarButton('all-history'),
   'appearance.toolbar-terminal': toolbarButton('terminal'),
   'appearance.toolbar-settings': toolbarButton('settings'),
+  // One row for each button a plugin offers; only the user puts one there.
+  'appearance.toolbar-plugin-buttons': {
+    section: 'layout',
+    row: 'toolbar-plugin-buttons',
+    group: 'appearance.groups.toolbar',
+    name: 'appearance.toolbar.plugins',
+    description: 'appearance.toolbar.rowDescription',
+    keywords: 'appearance.toolbar.keywords',
+    part: 'desktop',
+    kind: 'list',
+  },
   'appearance.sidebar-style': {
     section: 'layout',
     row: 'sidebar-style',
@@ -1483,6 +1508,17 @@ const ENTRIES = {
   'appearance.sidebar-marketplace': sidebarPage('marketplace'),
   'appearance.sidebar-usage': sidebarPage('usage'),
   'appearance.sidebar-remoteDesktop': sidebarPage('remoteDesktop'),
+  // One row for each page a plugin adds, which its script names; only the user shows or hides one.
+  'appearance.sidebar-plugin-pages': {
+    section: 'layout',
+    row: 'sidebar-plugin-pages',
+    group: 'appearance.groups.sidebar',
+    name: 'appearance.sidebarPages.plugins',
+    description: 'appearance.sidebarPages.description',
+    keywords: 'appearance.sidebarPages.keywords',
+    part: 'desktop',
+    kind: 'list',
+  },
   'appearance.reduce-motion': {
     section: 'appearance',
     row: 'reduce-motion',
@@ -1512,6 +1548,18 @@ const ENTRIES = {
     part: 'desktop',
     access: 'change',
     ...flag('appearance', 'backgroundMotion', (file) => file.appearance.backgroundMotion),
+  },
+  'appearance.trust-in-kettu-look': {
+    section: 'appearance',
+    row: 'trust-in-kettu-look',
+    group: 'appearance.groups.theme',
+    name: 'appearance.trustInKettuLook.name',
+    description: 'appearance.trustInKettuLook.description',
+    keywords: 'appearance.trustInKettuLook.keywords',
+    part: 'desktop',
+    access: 'change',
+    plugins: 'closed',
+    ...flag('appearance', 'trustInKettuLook', (file) => file.appearance.trustInKettuLook),
   },
 
   // ---- Notifications
@@ -1611,6 +1659,18 @@ const ENTRIES = {
     on: (ctx) => ctx.desktop,
     ...flag('notifications', 'planLimits', (file) => file.notifications.planLimits),
   },
+  'notifications.plugins': {
+    section: 'notifications',
+    row: 'plugins',
+    group: 'notifications.groups.when',
+    name: 'notifications.plugins.name',
+    description: 'notifications.plugins.description',
+    keywords: 'notifications.plugins.keywords',
+    part: 'desktop',
+    access: 'change',
+    on: (ctx) => ctx.desktop,
+    ...flag('notifications', 'plugins', (file) => file.notifications.plugins),
+  },
   'notifications.sound': {
     section: 'notifications',
     row: 'sound',
@@ -1657,6 +1717,17 @@ const ENTRIES = {
     access: 'change',
     on: (ctx) => ctx.desktop && ctx.platform !== 'linux',
     ...flag('notifications', 'badge', (file) => file.notifications.badge),
+  },
+  'notifications.plugin-kinds': {
+    section: 'notifications',
+    row: 'plugin-kinds',
+    group: 'notifications.groups.when',
+    name: 'notifications.pluginKinds.name',
+    description: 'notifications.pluginKinds.description',
+    keywords: 'notifications.pluginKinds.keywords',
+    part: 'desktop',
+    kind: 'list',
+    on: (ctx) => ctx.desktop && ctx.plugins.length > 0,
   },
   // Which notices a plugin's channel gets is set on the plugin's page, so the list only points there.
   'notifications.plugin-channels': {
@@ -2185,6 +2256,7 @@ const ENTRIES = {
     description: 'hosts.web.others.description',
     keywords: 'hosts.web.others.keywords',
     part: 'desktop',
+    plugins: 'closed',
     kind: 'list',
     on: () => false,
   },
@@ -2199,6 +2271,7 @@ const ENTRIES = {
     keywords: 'browser.engine.keywords',
     part: 'desktop',
     access: 'ask',
+    plugins: 'closed',
     warning: 'browser.engine.warning',
     ...pick('browser', 'defaultEngine', (file) => file.browser.defaultEngine, [
       { value: 'builtin', label: { key: 'browser.engine.modes.builtin' } },
@@ -2225,6 +2298,7 @@ const ENTRIES = {
     keywords: 'browser.externalSafety.isolateTabs.keywords',
     part: 'desktop',
     access: 'ask',
+    plugins: 'closed',
     warning: 'browser.externalSafety.isolateTabs.warning',
     ...flag('browser', 'isolateTabs', (file) => file.browser.isolateTabs),
   },
@@ -2253,6 +2327,7 @@ const ENTRIES = {
     keywords: 'browser.proxy.keywords',
     part: 'desktop',
     access: 'change',
+    sendsData: true,
     kind: 'text',
     chars: 2048,
     normalize: normalizeBrowserProxyCatalogValue,
@@ -2333,6 +2408,7 @@ const ENTRIES = {
     keywords: 'browser.confirmLinks.keywords',
     part: 'desktop',
     access: 'change',
+    plugins: 'closed',
     ...flag('thread', 'confirmLinks', (file) => file.thread.confirmLinks),
   },
   'browser.remembered-sites': {
@@ -2399,6 +2475,7 @@ const ENTRIES = {
     keywords: 'computer.enabled.keywords',
     part: 'desktop',
     access: 'ask',
+    plugins: 'closed',
     warning: 'agentSettings.warning.computer',
     ...flag('computerUse', 'enabled', (file) => file.computerUse.enabled),
   },
@@ -2422,6 +2499,7 @@ const ENTRIES = {
     keywords: 'computer.pauseOnUse.keywords',
     part: 'desktop',
     access: 'change',
+    plugins: 'closed',
     ...flag('computerUse', 'pauseOnUse', (file) => file.computerUse.pauseOnUse),
   },
   'computer-use.stop-shortcut': {
@@ -2629,6 +2707,7 @@ const ENTRIES = {
     keywords: 'agents.piPermissionModes.keywords',
     part: 'host',
     access: 'ask',
+    plugins: 'closed',
     warning: 'agentSettings.warning.piPermissionModes',
     item: 'agent',
     on: (ctx, item) => isAgent(ctx, item) && takesOptionalPermissionModes(item as AgentId),
@@ -2644,6 +2723,7 @@ const ENTRIES = {
     description: 'agents.startMode.description',
     part: 'host',
     access: 'ask',
+    plugins: NO_WIDER_THAN_AUTO,
     warning: 'agentSettings.warning.startMode',
     item: 'agent',
     on: (ctx, item) => isAgent(ctx, item) && ctx.modes[item as AgentId] !== undefined,
@@ -2666,6 +2746,7 @@ const ENTRIES = {
     keywords: 'agents.proxy.keywords',
     part: 'host',
     access: 'change',
+    sendsData: true,
     item: 'agent',
     on: isAgent,
     kind: 'text',
@@ -2813,6 +2894,7 @@ const ENTRIES = {
     keywords: 'agents.idle.compact.keywords',
     part: 'host',
     access: 'ask',
+    plugins: 'open',
     warning: 'agentSettings.warning.idleCompact',
     kind: 'switch',
     options: ON_OFF,
@@ -2962,6 +3044,7 @@ const ENTRIES = {
     keywords: 'agents.bots.keywords',
     part: 'host',
     access: 'change',
+    plugins: 'closed',
     ...flag('bots', 'allowAgentHandoff', (file) => file.bots.allowAgentHandoff),
   },
 
@@ -2975,17 +3058,6 @@ const ENTRIES = {
     keywords: 'harnesses.keywords',
     part: 'host',
     kind: 'list',
-  },
-  'harnesses.check-updates': {
-    section: 'harnesses',
-    row: 'check-updates',
-    group: 'harnesses.checkUpdates.group',
-    name: 'harnesses.checkUpdates.name',
-    description: 'harnesses.checkUpdates.description',
-    keywords: 'harnesses.checkUpdates.keywords',
-    part: 'host',
-    access: 'change',
-    ...flag('updates', 'checkAgents', (file) => file.updates.checkAgents !== false),
   },
   'harnesses.environment': {
     section: 'harnesses',
@@ -3081,6 +3153,8 @@ const ENTRIES = {
     part: 'host',
     kind: 'choice',
     access: 'ask',
+    plugins: 'open',
+    sendsData: true,
     warning: 'memory.providers.warning',
     store: 'memory',
     options: (ctx) => [
@@ -3100,6 +3174,8 @@ const ENTRIES = {
     part: 'host',
     kind: 'choice',
     access: 'ask',
+    plugins: 'open',
+    sendsData: true,
     warning: 'memory.providers.warning',
     store: 'memory',
     options: (ctx) => [
@@ -3119,6 +3195,8 @@ const ENTRIES = {
     part: 'host',
     kind: 'choice',
     access: 'ask',
+    plugins: 'open',
+    sendsData: true,
     warning: 'memory.providers.warning',
     store: 'memory',
     options: (ctx) => [
@@ -3138,6 +3216,8 @@ const ENTRIES = {
     part: 'host',
     kind: 'choice',
     access: 'ask',
+    plugins: 'open',
+    sendsData: true,
     warning: 'memory.providers.warning',
     store: 'memory',
     options: (ctx) => [
@@ -3549,6 +3629,7 @@ const ENTRIES = {
     keywords: 'remote.keywords',
     part: 'host',
     access: 'ask',
+    plugins: 'closed',
     warning: 'agentSettings.warning.remote',
     ...flag('remote', 'enabled', (file) => file.remote.enabled),
   },
@@ -3559,6 +3640,7 @@ const ENTRIES = {
     description: 'remote.hostName.description',
     part: 'host',
     access: 'change',
+    plugins: 'closed',
     kind: 'text',
     chars: 64,
     get: (file) => file.remote.name,
@@ -3572,6 +3654,7 @@ const ENTRIES = {
     keywords: 'remote.preventSleep.keywords',
     part: 'host',
     access: 'change',
+    plugins: 'closed',
     ...pick(
       'remote',
       'preventSleep',
@@ -3579,16 +3662,7 @@ const ENTRIES = {
       choices(REMOTE_PREVENT_SLEEP_MODES, (mode) => `remote.preventSleep.${mode}`),
     ),
   },
-  'remote.remote-desktop': {
-    section: 'remote',
-    row: 'remote-desktop',
-    name: 'remote.remoteDesktop.name',
-    description: 'remote.remoteDesktop.description',
-    keywords: 'remote.remoteDesktop.keywords',
-    part: 'desktop',
-    kind: 'action',
-    on: (ctx) => ctx.desktop && (ctx.platform === 'darwin' || ctx.platform === 'win32'),
-  },
+  ...remoteDesktopEntries(ON_OFF),
   'remote.devices': {
     section: 'remote',
     row: 'add-device',
@@ -3616,6 +3690,7 @@ const ENTRIES = {
     keywords: 'remote.direct.keywords',
     part: 'host',
     access: 'ask',
+    plugins: 'closed',
     warning: 'agentSettings.warning.direct',
     kind: 'switch',
     options: ON_OFF,
@@ -3631,6 +3706,7 @@ const ENTRIES = {
     keywords: 'remote.direct.web.keywords',
     part: 'host',
     access: 'ask',
+    plugins: 'closed',
     warning: 'agentSettings.warning.directWeb',
     kind: 'switch',
     options: ON_OFF,
@@ -3646,6 +3722,7 @@ const ENTRIES = {
     keywords: 'remote.direct.keywords',
     part: 'host',
     access: 'change',
+    plugins: 'closed',
     kind: 'number',
     min: 1024,
     max: 65535,
@@ -3778,6 +3855,7 @@ const ENTRIES = {
     keywords: 'remote.discoverable.keywords',
     part: 'host',
     access: 'ask',
+    plugins: 'closed',
     warning: 'agentSettings.warning.discoverable',
     on: (ctx) => ctx.cloud,
     ...flag('remote', 'discoverable', (file) => file.remote.discoverable),
@@ -3791,6 +3869,7 @@ const ENTRIES = {
     keywords: 'remote.relay.keywords',
     part: 'host',
     access: 'ask',
+    plugins: 'closed',
     warning: 'agentSettings.warning.relay',
     on: (ctx) => ctx.cloud,
     ...flag('remote', 'relay', (file) => file.remote.relay),
@@ -3804,6 +3883,7 @@ const ENTRIES = {
     keywords: 'remote.relay.keywords',
     part: 'host',
     access: 'ask',
+    plugins: 'closed',
     warning: 'agentSettings.warning.relay',
     ...flag('remote', 'ownRelayEnabled', (file) => file.remote.ownRelayEnabled),
   },
@@ -3830,26 +3910,7 @@ const ENTRIES = {
   },
 
   // ---- Plugins
-  'plugins.switch': pluginSetting('boolean', {
-    access: 'change',
-    kind: 'switch',
-    options: ON_OFF,
-  }),
-  'plugins.choice': pluginSetting('select', {
-    access: 'change',
-    kind: 'choice',
-    options: (ctx, item) =>
-      (pluginSettingOf(ctx, item)?.setting.options ?? []).map((option) => ({
-        value: option.value,
-        label: { text: option.title },
-      })),
-  }),
-  'plugins.text': pluginSetting('string', {
-    access: 'change',
-    kind: 'text',
-    chars: PLUGIN_SETTING_CHARS,
-  }),
-  'plugins.secret': pluginSetting('secret', { kind: 'secret' }),
+  ...pluginSettingEntries(ON_OFF),
 
   // ---- Advanced
   'advanced.proxy': {
@@ -3861,6 +3922,7 @@ const ENTRIES = {
     keywords: 'advanced.proxy.keywords',
     part: 'host',
     access: 'change',
+    sendsData: true,
     kind: 'text',
     chars: 2048,
     // A proxy with a password is set on the page, so none goes through an agent or its thread.
@@ -3952,6 +4014,7 @@ const ENTRIES = {
     keywords: 'advanced.scratchSessionSubdirs.keywords',
     part: 'host',
     access: 'ask',
+    plugins: 'open',
     warning: 'advanced.scratchSessionSubdirs.directWarning',
     ...flag('general', 'scratchSessionSubdirs', (file) => file.general.scratchSessionSubdirs),
   },
@@ -4016,6 +4079,7 @@ const ENTRIES = {
     keywords: 'about.channel.keywords',
     part: 'desktop',
     access: 'change',
+    plugins: 'closed',
     ...pick(
       'updates',
       'channel',
@@ -4031,6 +4095,7 @@ const ENTRIES = {
     description: 'about.automatic.description',
     part: 'desktop',
     access: 'change',
+    plugins: 'closed',
     ...pick(
       'updates',
       'automatic',
@@ -4047,6 +4112,7 @@ const ENTRIES = {
     keywords: 'about.source.keywords',
     part: 'desktop',
     access: 'ask',
+    plugins: 'closed',
     warning: 'agentSettings.warning.source',
     on: (ctx) => ctx.desktop && ctx.cloud,
     ...pick(
@@ -4055,6 +4121,17 @@ const ENTRIES = {
       (file) => file.updates.source,
       choices(['auto', 'github'], (source) => `about.source.${source}`),
     ),
+  },
+  'harnesses.check-updates': {
+    section: 'updates',
+    row: 'check-updates',
+    group: 'about.groups.preferences',
+    name: 'harnesses.checkUpdates.name',
+    description: 'harnesses.checkUpdates.description',
+    keywords: 'harnesses.checkUpdates.keywords',
+    part: 'host',
+    access: 'change',
+    ...flag('updates', 'checkAgents', (file) => file.updates.checkAgents !== false),
   },
   'about.auto-update-safe-extensions': {
     section: 'updates',
@@ -4065,6 +4142,7 @@ const ENTRIES = {
     keywords: 'about.autoUpdateSafeExtensions.keywords',
     part: 'desktop',
     access: 'change',
+    plugins: 'closed',
     ...flag(
       'updates',
       'autoUpdateSafeExtensions',
@@ -4351,6 +4429,8 @@ export function coerce(
   item: string | null,
   value: unknown,
 ): { value: SettingScalar } | { error: string } {
+  const own = entry.own?.(ctx, item)
+  if (own) return own.coerce(value)
   switch (entry.kind) {
     case 'switch': {
       if (value === true || value === 'on' || value === 'true') return { value: true }
@@ -4428,40 +4508,6 @@ export function mergePatches(patches: readonly SettingsPatch[]): SettingsPatch {
     }
   }
   return merged as SettingsPatch
-}
-
-/** 将智能体传入的内置浏览器代理文本规范化为 `follow` / `direct` 或原始代理 URL。 */
-function normalizeBrowserProxyCatalogValue(raw: string): string {
-  const trimmed = raw.trim()
-  if (trimmed === '') return 'follow'
-  const lower = trimmed.toLowerCase()
-  if (lower === 'follow' || lower === 'direct') return lower
-  return trimmed
-}
-
-/** Whether a URL carries a user name or password. */
-export function hasCredentials(url: string): boolean {
-  return /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(url.trim())
-}
-
-/** 隐藏代理 URL 中的账号与密码凭据（含 `user:pass@`、`:pass@` 及单令牌 `token@`），避免泄露给智能体或界面提示。 */
-export function redactProxyCredentials(url: string): string {
-  return url.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, '$1•••@')
-}
-
-/** 判断某条设置当前是否因包含凭据而被锁定（智能体不可直接改写）。 */
-export function lockedNow(id: SettingId, file: SettingsFile, item?: string | null): boolean {
-  if (id === 'advanced.proxy') {
-    return file.proxy.mode === 'custom' && hasCredentials(file.proxy.url)
-  }
-  if (id === 'browser.proxy') {
-    return file.browser.proxy.mode === 'custom' && hasCredentials(file.browser.proxy.url)
-  }
-  if (id === 'agents.proxy' && item) {
-    const proxy = file.agentProxies?.[item as AgentId]
-    return proxy?.mode === 'custom' && hasCredentials(proxy.url)
-  }
-  return false
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -8,6 +8,9 @@ import prices from './prices.json'
 
 export type { UsageSource }
 
+/** Every time zone's offset is a multiple of 15 minutes, so a local day is a range of these. */
+export const QUARTER_MS = 900_000
+
 export interface UsageRow {
   /** Unique across sources; importing the same request again changes nothing. */
   key: string
@@ -32,6 +35,8 @@ export interface UsageRow {
   cacheWrite1h: number
   /** 1 on one row of each of Kettu's turns, else 0. */
   turn: number
+  /** 1 on one row of each model of each of Kettu's turns, else 0; as `turn` when left out. */
+  modelTurn?: number
   /** Confirmed USD cost reported by the agent's own log; null or omitted to estimate from PRICES. */
   cost?: number | null
   /** Read from a line a fork copied; the session it was copied from keeps the row. Not stored. */

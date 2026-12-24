@@ -55,6 +55,12 @@ import { filterSidebarRowsByStatus, shouldBypassSidebarRowLimit } from '@shared/
 import { computeManualProjectMove } from '@shared/sidebar-sortable'
 import { allTaskStepSessionIds } from '@shared/workflow-step-rows'
 import { newSession } from '@renderer/app/actions'
+import { opens } from '@renderer/features/theme-components/active'
+import { useThemeComponent } from '@renderer/features/theme-components/hooks'
+import { MenuPress, ThemedControl } from '@renderer/features/theme-components/themed-control'
+import { SidebarFold } from './sidebar-fold'
+import { ThemedRowMenu } from './themed-row-menu'
+import { statusFields } from './themed-rows'
 import { retryHostState } from '@renderer/app/bootstrap'
 import { RemoteDesktopMenuItem } from '@renderer/features/remote-desktop/remote-desktop-entry'
 import {
@@ -206,6 +212,7 @@ import {
   useHasNoProjectDraft,
   useHasNoProjectRow,
 } from './sidebar-group-actions'
+import { ProjectFolderState } from './project-folder-state'
 import { RemoveProjectDialog } from './remove-project'
 import { GroupRenameHints } from './rename-hints'
 import { RenameScope } from './rename-scope'
@@ -225,6 +232,7 @@ import {
   sidebarScroller,
   useSidebarGlide,
 } from './sidebar-glide'
+import { useShownRows } from './shown-rows'
 import { setSidebarTabStopKey, tabStopKey, useIsGroupTabStop } from './tab-stop-store'
 import { useOpenProject } from './use-open-project'
 import { SidebarFilterBar } from './sidebar-view-controls'
@@ -312,6 +320,7 @@ export function SidebarList() {
   const { t } = useTranslation(['sidebar', 'common'])
   const listRef = useRef<HTMLDivElement>(null)
   useSidebarGlide(listRef)
+  useShownRows(listRef)
   const projects = useProjectsStore((s) => s.projects)
   const visibleProjects = useMemo(() => activeProjects(projects), [projects])
   const nameHints = useMemo(() => projectNameHints(visibleProjects), [visibleProjects])
@@ -1504,7 +1513,7 @@ export const HostSection = memo(function HostSection({
       disabled={Boolean(statusMatches)}
       as="section"
       label={label}
-      className="ui-as-side__group kettu-host-section"
+      className={cn('ui-as-side__group kettu-host-section', open && 'kettu-host-section--open')}
     >
       {(handleRef) => (
         <>
@@ -1520,8 +1529,8 @@ export const HostSection = memo(function HostSection({
             menu={menu}
             addMenu={away ? undefined : addMenu}
           />
-          {open &&
-            (botCount > 0 || hasShownPins || hasProjects || (!statusMatches && !hasPins)) && (
+          <SidebarFold open={open}>
+            {(botCount > 0 || hasShownPins || hasProjects || (!statusMatches && !hasPins)) && (
               <div className="kettu-host-body" data-row-host={key}>
                 <HostBots hostId={hostId} away={away} />
                 <PinnedGroup
@@ -1560,6 +1569,7 @@ export const HostSection = memo(function HostSection({
                 {!statusMatches && botCount === 0 && !hasPins && !hasProjects && <HostEmpty />}
               </div>
             )}
+          </SidebarFold>
           {projectDialog}
         </>
       )}
@@ -2065,7 +2075,7 @@ const ProjectGroup = memo(function ProjectGroup({
   const listRef = useRef<HTMLUListElement>(null)
   useEffect(() => {
     const element = listRef.current
-    if (!canSort || hasStatusFilters || !element || rows.length < 2) {
+    if (!open || !canSort || hasStatusFilters || !element || rows.length < 2) {
       registerSidebarSortGroup(key, null)
       return
     }
@@ -2142,6 +2152,8 @@ const ProjectGroup = memo(function ProjectGroup({
     showAllRows(key, nextShown)
   }
   const showingAllRows = open && allShown && collapsible
+  const themed = useThemeComponent('sidebar.project')
+  const moreRef = useRef<HTMLElement>(null)
   const folderRowRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const folderRow = folderRowRef.current
@@ -2182,6 +2194,16 @@ const ProjectGroup = memo(function ProjectGroup({
   const canStart = !project?.missing && !away
   const hasEndContent = showDraftPill || Boolean(remoteHostPill) || Boolean(folderSummary)
 
+  const icon = !project ? (
+    <Glyph icon={NO_PROJECT_ICON} />
+  ) : (
+    <ProjectMark
+      icon={project.icon}
+      open={open}
+      repo={isProjectRepository(project)}
+      folderSize={18}
+    />
+  )
   const row = (
     <button
       ref={handleRef}
@@ -2210,16 +2232,7 @@ const ProjectGroup = memo(function ProjectGroup({
         (project?.missing || away) && 'text-(--faint)!',
       )}
     >
-      {!project ? (
-        <Glyph icon={NO_PROJECT_ICON} />
-      ) : (
-        <ProjectMark
-          icon={project.icon}
-          open={open}
-          repo={isProjectRepository(project)}
-          folderSize={18}
-        />
-      )}
+      {icon}
       <span className="ui-as-side__text">
         {name}
         <RowHostName
@@ -2232,11 +2245,6 @@ const ProjectGroup = memo(function ProjectGroup({
           hint && <span className="ml-1.5 text-(--faint)">{hint}</span>
         )}
       </span>
-      {project?.missing && (
-        <span className="shrink-0 text-[calc(12px*var(--ui-scale))] text-(--faint)">
-          {t('project.missing')}
-        </span>
-      )}
       {/* On hover a small arrow after the name: right when closed, down when open. */}
       <span className="ui-as-chat-folder__arrow" aria-hidden>
         <Glyph icon={ArrowRight01Icon} size={13} />
@@ -2353,6 +2361,51 @@ const ProjectGroup = memo(function ProjectGroup({
       )
     ) : null
 
+  const begin = () => newSession(draftProjectPath ?? projectPath, !project, hostId)
+  const drawn = themed && (
+    <ThemedControl
+      of={themed}
+      control={row}
+      holds
+      roving
+      data={{
+        name,
+        path: project?.path,
+        hint: dupHost || hint || undefined,
+        missing: project?.missing ? t('project.missing') : undefined,
+        ...statusFields(t, folderSummary?.row ?? null, null, folderLabel),
+        away,
+        host: remoteHostPill?.name,
+        open,
+        sessions: rows.length,
+        draft: showDraftPill,
+        canStart,
+        labels: {
+          more: t('row.moreFor', { title: name }),
+          new: newLabel,
+          draft: t('row.draft'),
+        },
+      }}
+      actions={{
+        more: opens((trigger) => (
+          <MenuPress trigger={trigger} open={moreOpen} onPress={setMoreOpen} ref={moreRef} />
+        )),
+        new: canStart ? begin : null,
+      }}
+      parts={{
+        icon,
+        status: folderSummary && (
+          <SessionIndicator
+            status={folderSummary.row}
+            expiring={null}
+            label={folderLabel}
+            collapseEmpty
+          />
+        ),
+      }}
+    />
+  )
+
   return (
     <>
       <div
@@ -2369,47 +2422,60 @@ const ProjectGroup = memo(function ProjectGroup({
             if (!next) setMenuMounted(false)
           }}
         >
-          <ContextMenuTrigger render={row} />
+          <ContextMenuTrigger render={drawn ?? row} />
           {menuMounted && <ContextMenuContent>{menuItems}</ContextMenuContent>}
         </ContextMenu>
-        <span className="ui-as-chat-row__tools">
-          <DropdownMenu
+        {drawn ? (
+          <ThemedRowMenu
             open={moreOpen}
             onOpenChange={setMoreOpen}
-            onOpenChangeComplete={(next) => {
-              if (!next) setMoreMounted(false)
-            }}
+            onClosed={() => setMoreMounted(false)}
+            at={moreRef}
+            row={folderRowRef}
           >
-            <DropdownMenuTrigger
-              render={
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  aria-label={t('row.moreFor', { title: name })}
-                  title={t('row.more')}
-                  className="ui-as-chat-row__tool"
-                />
-              }
+            {moreMounted && menuItems}
+          </ThemedRowMenu>
+        ) : (
+          <span className="ui-as-chat-row__tools">
+            <DropdownMenu
+              open={moreOpen}
+              onOpenChange={setMoreOpen}
+              onOpenChangeComplete={(next) => {
+                if (!next) setMoreMounted(false)
+              }}
             >
-              <Glyph icon={MoreHorizontalIcon} size={15} />
-            </DropdownMenuTrigger>
-            {moreMounted && <DropdownMenuContent align="start">{menuItems}</DropdownMenuContent>}
-          </DropdownMenu>
-          {canStart && (
-            <button
-              type="button"
-              tabIndex={-1}
-              aria-label={newLabel}
-              title={newLabel}
-              onClick={() => newSession(draftProjectPath ?? projectPath, !project, hostId)}
-              className="ui-as-chat-row__tool"
-            >
-              <Glyph icon={Add01Icon} size={14} />
-            </button>
-          )}
-        </span>
+              <DropdownMenuTrigger
+                render={
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    aria-label={t('row.moreFor', { title: name })}
+                    title={t('row.more')}
+                    className="ui-as-chat-row__tool"
+                  />
+                }
+              >
+                <Glyph icon={MoreHorizontalIcon} size={15} />
+              </DropdownMenuTrigger>
+              {moreMounted && <DropdownMenuContent align="start">{menuItems}</DropdownMenuContent>}
+            </DropdownMenu>
+            {canStart && (
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label={newLabel}
+                title={newLabel}
+                onClick={() => newSession(draftProjectPath ?? projectPath, !project, hostId)}
+                className="ui-as-chat-row__tool"
+              >
+                <Glyph icon={Add01Icon} size={14} />
+              </button>
+            )}
+          </span>
+        )}
       </div>
-      {open && rows.length > 0 && (
+      {project && <ProjectFolderState project={project} away={away} />}
+      <SidebarFold open={open}>
         <ul ref={listRef} className="ui-as-chat-folder__chats">
           <RenameScope value={key}>
             <AnimatePresence initial={false}>
@@ -2444,7 +2510,7 @@ const ProjectGroup = memo(function ProjectGroup({
           )}
           <GroupRenameHints scope={key} />
         </ul>
-      )}
+      </SidebarFold>
     </>
   )
 })

@@ -35,6 +35,8 @@ const ALLOWED_CORE_EXCEPTIONS = new Set([
   'src/renderer/src/features/git/use-git-data.test.ts',
   'src/renderer/src/features/remote-desktop/remote-desktop-client.test.ts',
   'src/renderer/src/features/requests/use-model-requests.test.ts',
+  // The one stored copy of an unsent message: cleared wrongly, what the user wrote is lost.
+  'src/renderer/src/features/session/composer/draft-send.test.ts',
   'src/renderer/src/features/session/composer/image-work.test.ts',
   'src/renderer/src/features/session/composer/use-pick.test.ts',
   'src/renderer/src/features/session/composer/use-prompt-stash.test.ts',
@@ -53,6 +55,8 @@ const ALLOWED_CORE_EXCEPTIONS = new Set([
   'src/renderer/src/stores/store-sync.test.ts',
   'src/renderer/src/stores/usage-isolation.test.ts',
   'src/renderer/src/stores/web-previews.test.ts',
+  // What the grid holds as the workbook that is saved: a cell missed here is lost from the file.
+  'src/renderer/src/viewers/sheet/univer-data.test.ts',
   'src/agent-host/harnesses/sign-in-refresh.test.ts',
   'src/agent-host/model-requests/acp-messages.test.ts',
   'src/agent-host/model-requests/antigravity.test.ts',

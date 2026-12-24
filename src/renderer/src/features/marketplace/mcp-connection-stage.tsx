@@ -15,6 +15,8 @@ import { useTranslation } from 'react-i18next'
 import type { MarketServer } from '@shared/marketplace'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
+import { Bar } from '@renderer/components/ui/bar'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { useHostName } from '@renderer/stores/window-host'
@@ -79,7 +81,7 @@ function InlineCopyButton({
       variant={variant}
       icon={<Icon icon={Copy01Icon} size={14} />}
       onClick={() => {
-        void navigator.clipboard.writeText(text).then(() => {
+        void copyOrTell(text, () => {
           setCopied(true)
           setTimeout(() => setCopied(false), 1600)
         })
@@ -268,9 +270,10 @@ export function McpConnectionStage({
       deviceRemaining !== null ? Math.min(100, Math.max(4, (deviceRemaining / 900_000) * 100)) : 100
 
     const copyAndOpen = (): void => {
-      void navigator.clipboard.writeText(userCode).catch(() => {})
-      setCopiedAndOpened(true)
-      setTimeout(() => setCopiedAndOpened(false), 1800)
+      void copyOrTell(userCode, () => {
+        setCopiedAndOpened(true)
+        setTimeout(() => setCopiedAndOpened(false), 1800)
+      })
       openPage(verificationUri)
     }
 
@@ -282,9 +285,7 @@ export function McpConnectionStage({
             <code className="mx-conn-device__code" data-selectable="">
               {userCode}
             </code>
-            <div className="mx-conn-device__bar" aria-hidden="true">
-              <div className="mx-conn-device__fill" style={{ width: `${pct}%` }} />
-            </div>
+            <Bar className="mx-conn-device__bar" value={pct} />
             {countdown && (
               <span className="mx-conn-stage__meta">
                 {t('connect.stage.expiresIn', { time: countdown })}

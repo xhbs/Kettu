@@ -22,6 +22,7 @@ import type { SessionOutputs } from '@shared/agent-host'
 import type { ArtifactBrief } from '@shared/host-control'
 import { githubReferenceFromLink, schemelessGitHubLinks } from '@shared/git'
 import { OUTLINE_TEXT } from '@shared/outline'
+import { cutText } from '@shared/whole-text'
 import {
   isRoutineRun,
   RECENT_RUNS,
@@ -101,6 +102,7 @@ import {
 import { originOf, type MessageOrigin, type StoredOrigin } from './origins'
 import type { HostMessage } from '../i18n'
 import type { EncodedThreadLoad, ThreadDbStatus, ThreadErrorCode } from './protocol'
+import { sentRefsOf, sentRefsPage, type SentRefsPage } from './sent-refs'
 import { TRANSFER_THRESHOLD_BYTES } from './transfer'
 import {
   declarationAt,
@@ -843,11 +845,21 @@ function listing(row: Row): ArtifactListing {
   }
 }
 
-/** A version's type row, or null for a plain artifact's version. */
-function typeOf(row: Row | undefined): ArtifactTypeInfo | null {
+/**
+ * A version's type row, or null for a plain artifact's version. A type a newer Kettu wrote is
+ * refused: taken for a plain page, the artifact would lose it with the next version.
+ */
+function typeOf(id: string, row: Row | undefined): ArtifactTypeInfo | null {
   if (!row) return null
   const name = String(row.type)
-  if (!isArtifactTypeName(name)) throw new Error(`Unknown artifact type ${name}`)
+  if (!isArtifactTypeName(name)) {
+    throw new ThreadDbError(
+      `${id} is a ${name}, which this version of Kettu does not know`,
+      'invalid',
+      undefined,
+      { key: 'artifacts.newerType', params: { id } },
+    )
+  }
   return { name, format: Number(row.format) }
 }
 
@@ -1212,6 +1224,7 @@ function prepareAll(db: DatabaseSync) {
       SELECT t.artifact_id, t.type FROM artifact_types t
       JOIN artifacts a ON a.id = t.artifact_id AND t.n = a.head`),
     runSeq: sql('SELECT seq FROM routine_runs WHERE run_id = ?'),
+    runJson: sql('SELECT json FROM routine_runs WHERE run_id = ?'),
     lastSeq: sql('SELECT MAX(seq) AS seq FROM routine_runs WHERE routine_id = ?'),
     insertRun: sql(
       'INSERT INTO routine_runs (routine_id, seq, run_id, session_id, status, json) VALUES (?, ?, ?, ?, ?, ?)',
@@ -1901,7 +1914,7 @@ export class ThreadDb {
       if (!head) return null
       const entries: OutlineRow[] = sql.userMessages.all(OUTLINE_TEXT, sessionId).map((row) => {
         const rawText = optionalText(row.text)
-        const text = rawText !== null ? stripLegacyBotContext(rawText).slice(0, OUTLINE_TEXT) : ''
+        const text = rawText !== null ? cutText(stripLegacyBotContext(rawText), OUTLINE_TEXT) : ''
         const rawTitle = optionalText(row.title)
         const title = rawTitle === null ? null : titleWithoutAhead(rawTitle).trim() || null
         const at = typeof row.at === 'number' && Number.isFinite(row.at) ? row.at : undefined
@@ -2026,7 +2039,7 @@ export class ThreadDb {
         }
         const markdown = this.replyMarkdownOf(row)
         if (markdown !== null && markdown.trim() !== '') {
-          reply = markdown.slice(0, OUTPUT_REPLY)
+          reply = cutText(markdown, OUTPUT_REPLY)
           break
         }
       }
@@ -2734,11 +2747,21 @@ export class ThreadDb {
     }, false)
   }
 
-  /** Drops the threads of these sessions, with their images, and returns the space. */
-  remove(sessionIds: readonly string[]): void {
+  /** The sent copies of attachments the sessions after `after` refer to. */
+  sentRefs(after: string | null): SentRefsPage {
+    return this.must((_sql, db) => sentRefsPage(db, after))
+  }
+
+  /**
+   * Drops the threads of these sessions, with their images, and returns the space. Answers the
+   * sent copies of attachments they referred to.
+   */
+  remove(sessionIds: readonly string[]): string[] {
     for (const sessionId of sessionIds) this.outputsRefCache.delete(sessionId)
-    this.guard((sql, db) => {
+    return this.guard((sql, db) => {
+      let sent: string[] = []
       this.transaction(db, () => {
+        sent = sentRefsOf(db, sessionIds)
         for (const sessionId of sessionIds) {
           sql.deleteThread.run(sessionId)
           sql.deleteOrigins.run(sessionId)
@@ -2746,7 +2769,8 @@ export class ThreadDb {
       })
       // 限制单次增量回收页数，防止批量删除会话时全库搬页阻塞 writer worker。
       db.exec('PRAGMA incremental_vacuum(200)')
-    }, undefined)
+      return sent
+    }, [])
   }
 
   // Artifacts.
@@ -2881,11 +2905,15 @@ export class ThreadDb {
           : params.deleted
             ? sql.listedDeleted.all(accountId)
             : sql.listed.all(accountId)
-      const types = new Map(sql.headTypes.all().map((row) => [String(row.artifact_id), row]))
-      return rows.map((row) => ({
-        ...listing(row),
-        type: typeOf(types.get(String(row.id)))?.name ?? null,
-      }))
+      const types = new Map(
+        sql.headTypes.all().map((row) => [String(row.artifact_id), String(row.type)]),
+      )
+      return rows.flatMap((row) => {
+        const type = types.get(String(row.id)) ?? null
+        // One a newer Kettu made has no viewer here; it is left out and the rest are listed.
+        if (type !== null && !isArtifactTypeName(type)) return []
+        return [{ ...listing(row), type }]
+      })
     })
   }
 
@@ -2909,7 +2937,7 @@ export class ThreadDb {
         artifact,
         version: versionRecord(row),
         files: sql.files.all(id, n).map(storedFile),
-        type: typeOf(sql.versionType.get(id, n)),
+        type: typeOf(id, sql.versionType.get(id, n)),
       }
     })
   }
@@ -2987,7 +3015,7 @@ export class ThreadDb {
           else if (!files.delete(path)) throw new Error(`${artifact.id} has no file ${path}`)
         }
         // A type is the artifact's for good: every version of a typed one names it, of a plain none.
-        const was = typeOf(sql.versionType.get(artifact.id, artifact.head))
+        const was = typeOf(artifact.id, sql.versionType.get(artifact.id, artifact.head))
         const type = params.type ?? null
         if (was?.name !== type?.name) {
           const kind = (of: ArtifactTypeInfo | null) => (of ? `a ${of.name}` : 'plain')
@@ -3625,6 +3653,22 @@ export class ThreadDb {
     return null
   }
 
+  routineDeliver({
+    runId,
+    delivery,
+  }: RoutineCalls['deliver']['params']): RoutineCalls['deliver']['result'] {
+    return this.must((sql, db) =>
+      this.transaction(db, () => {
+        const row = sql.runJson.get(runId) as { json: string } | undefined
+        const run = row ? this.runOf(row.json) : null
+        if (!run) return null
+        const next: RoutineRun = { ...run, delivery }
+        sql.updateRun.run(next.sessionId, next.status, JSON.stringify(next), next.id)
+        return next
+      }),
+    )
+  }
+
   routineRemove({ routineId }: RoutineCalls['remove']['params']): null {
     this.guard((sql, db) => {
       this.transaction(db, () => sql.deleteRoutineRuns.run(routineId))
@@ -3651,6 +3695,8 @@ export class ThreadDb {
         return this.routineClearSession(call.params)
       case 'markSeen':
         return this.routineMarkSeen(call.params)
+      case 'deliver':
+        return this.routineDeliver(call.params)
       case 'remove':
         return this.routineRemove(call.params)
     }

@@ -2,6 +2,7 @@
 "use client";
 
 import { Fragment, useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
+import { copyOrTell } from "@renderer/lib/clipboard";
 import { createImeCompositionGuard, shouldSubmitOnEnterKeyDown } from "@shared/ime-guard";
 
 /*
@@ -25,6 +26,8 @@ export type MessageActionsProps = {
   extraActions?: { key: string; tip: string; label: string; icon: ReactNode; onClick?: () => void; disabled?: boolean }[];
   /** Buttons of your own before the built-in ones, as `extraActions` */
   leadingActions?: { key: string; tip: string; label: string; icon: ReactNode; onClick?: () => void; disabled?: boolean }[];
+  /** Buttons after `extraActions` that come drawn, in this bar's classes */
+  slot?: ReactNode;
   /** Copy's words, for a translation */
   labels?: { copy?: string; copied?: string; copyMessage?: string };
   /** Copy's icon and its copied state, instead of the built-in glyphs */
@@ -44,7 +47,7 @@ export type MessageActionsProps = {
   /** Called with the version index picked in the switcher */
   onVersionChange?: (index: number) => void;
   /** Called after Copy, with `text` */
-  onCopy?: (text?: string) => void;
+  onCopy?: (text?: string) => void | Promise<boolean>;
   /** Called when Regenerate is pressed – add a version and the switcher jumps to it */
   onRegenerate?: () => void;
   /** Keeps the regenerate arrow spinning while a new version is written */
@@ -182,6 +185,7 @@ export function MessageActions({
   className,
   extraActions = [],
   leadingActions = [],
+  slot,
   after,
   labels,
   copyIcon,
@@ -229,14 +233,12 @@ export function MessageActions({
     return () => window.clearTimeout(t);
   }, [copied]);
   const copy = () => {
-    try {
-      if (text !== undefined) navigator.clipboard?.writeText(text).catch(() => {});
-    } catch {
-      // No clipboard here (insecure page, old browser) – the check still confirms the press
-    }
-    onCopy?.(text);
-    setCopied(Date.now());
-    announce(labels?.copied ?? "Copied");
+    const took = text === undefined ? onCopy?.(text) : copyOrTell(text, () => void onCopy?.(text));
+    void Promise.resolve(took).then((ok) => {
+      if (ok === false) return;
+      setCopied(Date.now());
+      announce(labels?.copied ?? "Copied");
+    });
   };
 
   /* ----- Regenerate ----- */
@@ -516,6 +518,7 @@ export function MessageActions({
             children: <span className="ui-mac__icon">{a.icon}</span>,
           }),
         )}
+        {slot}
         {after && <span className="ui-mac__after">{after}</span>}
       </div>
 

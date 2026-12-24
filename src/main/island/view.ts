@@ -16,6 +16,7 @@ import type { BrowserOriginDecision } from '@shared/browser'
 import type { ComputerAppDecision } from '@shared/computer-use'
 import type { PendingRequest, PendingTool } from '@shared/pending-requests'
 import type { LimitView } from '@shared/plan-limits'
+import type { PlacedEntry } from '@shared/plugin-placed'
 import { endingWindow, expiryOf, knownExpiry } from '@shared/prompt-cache'
 import {
   activeSubagentCount,
@@ -26,6 +27,7 @@ import {
   reachedLimit,
   runningSubagentCounts,
   sessionModel,
+  waitsForBackground,
 } from '@shared/session-groups'
 import type { AgentId, PermissionKind, ToolKind } from '@shared/thread'
 import { modelWaitKind, type TurnPhase } from '@shared/turn-phase'
@@ -564,8 +566,13 @@ function buildRow(
 ): IslandRow {
   const agent = state.agents.get(summary.agentId)
   const options = state.options.get(summary.agentId)
-  const limit = reachedLimit(agent, sessionModel(options, summary.model), now)
+  // A used-up window that let the last turn finish does not hold the session back.
+  const limit =
+    summary.lastTurn && summary.lastTurn.reason !== 'limit'
+      ? null
+      : reachedLimit(agent, sessionModel(options, summary.model), now)
   const waiting = needsYou(summary)
+  const background = !state.host?.offline && waitsForBackground(summary, runningSubagentCount)
   const status: IslandStatus = waiting
     ? 'waiting'
     : isGroupRunning(summary, runningSubagentCount)
@@ -578,7 +585,7 @@ function buildRow(
             ? 'failed'
             : limit
               ? 'limited'
-              : summary.attention === 'unread'
+              : summary.attention === 'unread' && !background
                 ? 'unread'
                 : 'idle'
   const asked = requests ? Object.values(requests.askedAt) : []
@@ -613,6 +620,9 @@ function buildRow(
     case 'starting':
       line = islandT('line.starting')
       break
+    case 'idle':
+      line = islandT(background ? 'line.waitingBackground' : 'line.idle')
+      break
     default:
       line = islandT(`line.${status}`)
   }
@@ -634,9 +644,11 @@ function buildRow(
         }
       : null
   const turnRuns = status === 'running'
-  const expiry = turnRuns
-    ? null
-    : knownExpiry(expiryOf(summary.agentId, summary.cache, summary.model, agent?.account ?? null))
+  // The helper shows an idle row's cache in place of its line, which says what it waits for.
+  const expiry =
+    turnRuns || (background && status === 'idle')
+      ? null
+      : knownExpiry(expiryOf(summary.agentId, summary.cache, summary.model, agent?.account ?? null))
   const phase = turnRuns ? phaseOf(summary) : null
   return {
     key: rowKey(state, summary.id),
@@ -744,6 +756,7 @@ export function buildView(
   now: number,
   update: UpdateStatus | null = null,
   limitView: LimitView = 'used',
+  lines: readonly PlacedEntry[] = [],
 ): BuiltView {
   const owners = new Map<SessionSummary, HostState>()
   const hostsById = new Map<string, HostState>()
@@ -767,8 +780,9 @@ export function buildView(
     finished: FINISHED_ROWS,
     recent: 0,
     subagentCount: subagentCountOf,
+    current: (summary) => !owners.get(summary)?.host?.offline,
   })
-  const shown = [...groups.needsYou, ...groups.running, ...groups.finished]
+  const shown = [...groups.needsYou, ...groups.running, ...groups.background, ...groups.finished]
   const taken = new Set(shown)
   const idle = all
     .filter((s) => listed(s) && !taken.has(s) && s.parentId === null)
@@ -834,7 +848,7 @@ export function buildView(
   }
   // The oldest request first, as the island answers them in turn.
   requests.sort((a, b) => (a.askedAt ?? Infinity) - (b.askedAt ?? Infinity))
-  const notices = buildNotices(update, hosts, now, limitView)
+  const notices = buildNotices(update, hosts, now, limitView, lines)
   return {
     view: {
       rows,

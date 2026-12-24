@@ -32,6 +32,7 @@ import {
   type BotLimits,
   type BotSyncMode,
 } from '@shared/bots'
+import { roleSummary } from '@shared/bot-role-summary'
 import { Dropdown, Icon, Popover } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { DropdownMenu, DropdownMenuTrigger } from '@renderer/components/ui/dropdown-menu'
@@ -61,6 +62,7 @@ import {
   useViewStore,
   type BotPrefillDraft,
 } from '@renderer/stores/view'
+import { fileNewBot } from '@renderer/features/sidebar/bot-group-actions'
 import { AgentModelPicker, type AgentChoice } from './agent-model-picker'
 import {
   AvatarPicker,
@@ -68,14 +70,9 @@ import {
   type PendingPackAvatarSelection,
 } from './avatar-picker'
 import { BotAvatar } from './bot-avatar'
+import { BotDescriptionField } from './bot-description-field'
 import { BotSettingsStyles } from './bot-settings-styles'
-import {
-  mergeGrants,
-  summaryOf,
-  useBotAgentChoices,
-  useBotTargets,
-  useSshServers,
-} from './bot-page-model'
+import { mergeGrants, useBotAgentChoices, useBotTargets, useSshServers } from './bot-page-model'
 import { AddGrantRow, GrantRow, GrantsCard } from './grant-rows'
 import './bot-pages.css'
 
@@ -152,12 +149,15 @@ export default function NewBotPage({
   example,
   prefill = null,
   hostId: home = null,
+  groupName = null,
 }: {
   example?: BotExampleId | null
   /** Draft fields filled in when opened from "Edit first" on a create_bot proposal card. */
   prefill?: BotPrefillDraft | null
   /** The host a new Bot is made on, null being this computer. */
   hostId?: string | null
+  /** The sidebar group the new Bot goes into, on whichever host it is made. */
+  groupName?: string | null
 }) {
   const { t } = useTranslation('bots')
   const createBot = useBotsStore((s) => s.create)
@@ -189,6 +189,9 @@ export default function NewBotPage({
   const [role, setRole] = useState(
     prefill ? prefill.roleMarkdown : start ? t(`examples.${start.id}.role`) : '',
   )
+  // Null until the user writes one: until then the role's first sentence stands as its draft.
+  const [ownDescription, setOwnDescription] = useState<string | null>(prefill?.description || null)
+  const description = ownDescription ?? roleSummary(role)
   const [limits, setLimits] = useState<BotLimits>(
     prefill?.limits ?? start?.limits ?? DEFAULT_BOT_LIMITS,
   )
@@ -346,7 +349,7 @@ export default function NewBotPage({
             {
               name: name.trim(),
               handle: shownHandle,
-              description: summaryOf(role),
+              description: description.trim(),
               // An uploaded or pack avatar is copied once the Bot exists; it starts on the default preset.
               avatar: avatar.kind === 'image' || avatar.kind === 'pack' ? DEFAULT_AVATAR : avatar,
               agentId: choice.agentId,
@@ -383,6 +386,7 @@ export default function NewBotPage({
           { sourceHostId: pendingPack.sourceHostId },
         ).catch((error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' }))
       }
+      if (groupName) fileNewBot(home, outcome.bot, groupName)
       openBot(outcome.bot.id, { replace: true })
       if (outcome.kind === 'avatar_failed' && pendingAvatar) {
         notifyAvatarUploadFailure(outcome.state, pendingAvatar, home, answerProposal, outcome.error)
@@ -531,6 +535,7 @@ export default function NewBotPage({
                           hostId: next,
                           ...(example ? { example } : {}),
                           ...(prefill ? { prefill } : {}),
+                          ...(groupName ? { groupName } : {}),
                         })
                       }}
                     />
@@ -640,6 +645,15 @@ export default function NewBotPage({
               foot={[t('create.roleSummary'), t('create.roleEvery')]}
             />
           </section>
+
+          <BotDescriptionField
+            value={description}
+            note={t('create.descriptionNote')}
+            onChange={setOwnDescription}
+            onDone={() => {
+              if (ownDescription?.trim() === '') setOwnDescription(null)
+            }}
+          />
 
           <header className="ui-sg-head kbn-res-head">
             <h2>{t('create.resources')}</h2>

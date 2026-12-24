@@ -8,6 +8,7 @@ import {
   executePluginInspect,
   type PluginInstallStay,
 } from '@shared/marketplace-computers'
+import type { MarketServer } from '@shared/marketplace'
 import type { InstalledKettuPlugin, PluginPlan, PluginSource } from '@shared/plugins'
 import { pluginItem } from '@shared/plugins'
 import { emptyGetQueue, enqueueGets, settleGet, type GetQueue } from '@shared/marketplace-get'
@@ -26,7 +27,7 @@ import { registerPluginRetryHost } from './computer-failures'
 import { useBusy } from './hooks'
 import { itemKey } from './model'
 import { discardPlan, inspectPlugin, pluginBusy, sourceKey } from './plugin-actions'
-import { githubShort, pluginTitle } from './plugin-model'
+import { githubShort, pluginTitle, waitingSecrets } from './plugin-model'
 import { PluginConsent, type PluginInstall, type PluginMeta } from './plugin-install'
 
 // Bound to the namespace only: each call reads the language shown at the time.
@@ -258,7 +259,8 @@ export function usePluginPublisher(): (plugin: InstalledKettuPlugin) => string {
     if (source.kind === 'github') {
       return URL.parse(source.url)?.pathname.split('/')[1] || githubShort(source.url)
     }
-    return plugin.contents.author ?? t('plugin.install.fromFolder')
+    const from = source.zip ? 'plugin.install.fromZip' : 'plugin.install.fromFolder'
+    return plugin.contents.author ?? t(from)
   }
 }
 
@@ -273,6 +275,11 @@ export function usePluginOfItem(id: string): { plugin: InstalledKettuPlugin | nu
   const item = pluginItem(id)
   if (!item) return null
   return { plugin: plugins?.find((plugin) => plugin.id === item.pluginId) ?? null }
+}
+
+/** What a server waits for the user to fill in, in its plugin's settings; null when nothing. */
+export function useWaitingSecrets(server: MarketServer): ReturnType<typeof waitingSecrets> {
+  return waitingSecrets(server, useInstalledPlugins())
 }
 
 /** Whether an item came with a plugin that is off, which keeps the item off until it is on. */

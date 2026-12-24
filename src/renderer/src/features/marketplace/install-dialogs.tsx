@@ -38,7 +38,9 @@ import {
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { Dialog } from '@renderer/components/ui/dialog'
+import { RingSpinner } from '@renderer/components/ui/spinner'
 import { toast } from '@renderer/components/ui/toast'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { SettingsDialogContent } from '@renderer/features/settings/settings-dialog'
 import { errorMessage, host, sessionHost } from '@renderer/lib/host'
 import { currentLocale } from '@renderer/lib/i18n'
@@ -142,7 +144,7 @@ function CopyCodeButton({ text, label }: { text: string; label: string }) {
       variant="secondary"
       icon={<Icon icon={copied ? Tick02Icon : Copy01Icon} size={14} />}
       onClick={() => {
-        void navigator.clipboard.writeText(text).then(() => {
+        void copyOrTell(text, () => {
           setCopied(true)
           window.setTimeout(() => setCopied(false), 1500)
         })
@@ -200,7 +202,7 @@ function DeviceExpiryLine({ service, expiresAt }: { service: string; expiresAt: 
   const remaining = expiresAt - now
   return (
     <span className="mx-codepanel__wait">
-      <span className="ui-as-spinner" aria-hidden="true" />
+      <RingSpinner aria-hidden className="size-3.5" />
       <span>
         {remaining > 0
           ? t('installSheet.waitingExpires', { service, time: formatCountdown(remaining) })
@@ -523,7 +525,7 @@ function McpInstallBody({
                   icon={<Icon icon={ArrowUpRight01Icon} size={14} />}
                   onClick={() => {
                     if (flow.start?.kind !== 'device') return
-                    void navigator.clipboard.writeText(flow.start.userCode).catch(() => {})
+                    void copyOrTell(flow.start.userCode)
                     openPage(flow.start.verificationUri)
                   }}
                 >
@@ -536,7 +538,7 @@ function McpInstallBody({
           ) : oauthView === 'browser' && flow?.start?.kind === 'browser' ? (
             <div className="mx-codepanel" role="status">
               <span className="mx-codepanel__wait">
-                <span className="ui-as-spinner" aria-hidden="true" />
+                <RingSpinner aria-hidden className="size-3.5" />
                 <span>
                   {onHost
                     ? t('connect.browserWaitingOnHost', { host: targetHostLabel })
@@ -578,7 +580,7 @@ function McpInstallBody({
           ) : (
             <div className="mx-codepanel" role="status">
               <span className="mx-codepanel__wait">
-                <span className="ui-as-spinner" aria-hidden="true" />
+                <RingSpinner aria-hidden className="size-3.5" />
                 <span>{t('row.connecting')}</span>
               </span>
             </div>

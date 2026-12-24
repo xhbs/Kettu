@@ -44,6 +44,7 @@ import {
   type TaskStatus,
   type TaskStepModelPolicy,
 } from '@shared/workflow'
+import type { WorktreeHold } from '@shared/git'
 import type { AgentId } from '@shared/thread'
 import type { WorktreeRecord } from '../storage'
 
@@ -58,6 +59,8 @@ export interface LaneRecord {
   /** The commit a parallel branch's worktree is cut from when its first step starts. */
   base: string | null
   state: 'open' | 'merged' | 'abandoned' | 'removed'
+  /** Why its worktree is still there although the branch is done with. */
+  kept?: WorktreeHold[]
   createdAt: number
 }
 
@@ -227,6 +230,8 @@ export interface TaskRecord {
     lane: string
     conflicts: string[]
     error: string | null
+    /** The round's agent was told to resolve it; the user is asked only once that agent stops. */
+    byAgent?: boolean
   } | null
   /** It needed the person when last looked at, so a notification went out. */
   needing: boolean

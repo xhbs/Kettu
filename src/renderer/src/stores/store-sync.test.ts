@@ -110,6 +110,7 @@ vi.mock('@renderer/lib/host', () => ({
   botHost: (id: string) => mockBotHost(id),
   botWorkspaceHost: () => null,
   botKey: (hostId: string | null, rawId: string) => mockBotKey(hostId, rawId),
+  rawBotId: (id: string) => mockRawBotId(id),
   botRequestHost: (id: string) => botRequestHosts.get(id) ?? null,
   relinkBotWork: () => [],
   learnBotRequestHost: (id: string, hostId: string | null) => {
@@ -543,6 +544,108 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
     })
   })
 
+  describe('diff lines attached to the preview chat (#10112)', () => {
+    const numbered = Array.from({ length: 60 }, (_, i) => `line ${i + 1}`)
+    const edited = numbered.flatMap((line, i) =>
+      i === 24 ? ['new 25'] : i === 44 ? ['new 45', 'extra'] : [line],
+    )
+    const text = (lines: string[]) => lines.map((line) => `${line}\n`).join('')
+
+    async function setup() {
+      const { parseDiffFromFile, parsePatchFiles } = await import('@pierre/diffs')
+      const { extractDiffSelectionContext } =
+        await import('@renderer/features/files/diff-selection')
+      const full = parseDiffFromFile(
+        { name: 'a.txt', contents: text(numbered) },
+        { name: 'a.txt', contents: text(edited) },
+      )
+      const patch = [
+        'diff --git a/a.txt b/a.txt',
+        '--- a/a.txt',
+        '+++ b/a.txt',
+        '@@ -24,3 +24,3 @@',
+        ' line 24',
+        '-line 25',
+        '+new 25',
+        ' line 26',
+        '@@ -44,3 +44,4 @@',
+        ' line 44',
+        '-line 45',
+        '+new 45',
+        '+extra',
+        ' line 46',
+        '',
+      ].join('\n')
+      const partial = parsePatchFiles(patch)[0]!.files[0]!
+      type Range = NonNullable<Parameters<typeof extractDiffSelectionContext>[1]>
+      const pick = (range: Range, diff = full) => extractDiffSelectionContext(diff, range, 'a.txt')
+      return { pick, partial }
+    }
+    const marked = (lines: string[]) =>
+      lines.map((line) => (/^(new|extra)/.test(line) ? `+${line}` : ` ${line}`)).join('\n')
+
+    it('takes every line of a selection over the edge of a hunk, dragged either way', async () => {
+      const { pick } = await setup()
+      for (const [start, end] of [
+        [19, 25],
+        [25, 34],
+        [2, 58],
+      ] as const) {
+        const context = pick({ start, end, side: 'additions' })
+        expect(context).toMatchObject({ lines: [start, end], diffSide: 'additions' })
+        expect(context!.text).toBe(marked(edited.slice(start - 1, end)))
+        expect(pick({ start: end, end: start, side: 'additions' })).toEqual(context)
+      }
+      expect(pick({ start: 5, end: 7, side: 'additions' })!.text).toBe('line 5\nline 6\nline 7')
+      expect(pick({ start: 58, end: 61, side: 'additions' })!.text).toBe(
+        'line 57\nline 58\nline 59\nline 60',
+      )
+    })
+
+    it('does the same on the old side and from one side to the other', async () => {
+      const { pick } = await setup()
+      const old = (from: number, to: number) =>
+        numbered
+          .slice(from - 1, to)
+          .map((line) => (/ (25|45)$/.test(line) ? `-${line}` : ` ${line}`))
+          .join('\n')
+      const context = pick({ start: 19, end: 52, side: 'deletions' })
+      expect(context).toMatchObject({ lines: [19, 52], diffSide: 'deletions', text: old(19, 52) })
+      expect(pick({ start: 52, end: 19, side: 'deletions' })).toEqual(context)
+
+      const mixed = pick({ start: 23, side: 'deletions', end: 48, endSide: 'additions' })
+      const rows = marked(edited.slice(22, 48)).split('\n')
+      rows.splice(2, 0, '-line 25')
+      rows.splice(rows.indexOf('+new 45'), 0, '-line 45')
+      expect(mixed).toMatchObject({ lines: [23, 48], diffSide: 'mixed', text: rows.join('\n') })
+      expect(pick({ start: 48, side: 'additions', end: 23, endSide: 'deletions' })).toEqual(mixed)
+      expect(pick({ start: 19, side: 'deletions', end: 21, endSide: 'additions' })!.text).toBe(
+        'line 19\nline 20\nline 21',
+      )
+    })
+
+    it('says which lines are missing without the full file', async () => {
+      const { pick, partial } = await setup()
+      expect(partial.isPartial).toBe(true)
+      expect(pick({ start: 22, end: 47, side: 'additions' }, partial)!.text).toBe(
+        [
+          '[Lines 22-23 are missing: the full file could not be read]',
+          ' line 24',
+          '+new 25',
+          ' line 26',
+          '[Lines 27-43 are missing: the full file could not be read]',
+          ' line 44',
+          '+new 45',
+          '+extra',
+          ' line 46',
+        ].join('\n'),
+      )
+      expect(pick({ start: 46, end: 47, side: 'deletions' }, partial)!.text).toBe(
+        'line 46\n[Line 47 of the old version is missing: the full file could not be read]',
+      )
+    })
+  })
+
   describe('mixed line endings in CodeMirror editor buffer and save (#7248)', () => {
     async function createTrackedEditor(raw: string) {
       const { Text } = await import('@codemirror/state')
@@ -698,6 +801,39 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       expect(state.doc.eq(baseDoc)).toBe(true)
       expect(lineBreaksMod.serializeEditorState(state)).toBe('one\r\ntwo\r\nthree\r\nfour')
       expect(lineBreaksMod.isEditorStateDirty(state, baseDoc, baseBreaks)).toBe(true)
+    })
+
+    it('keeps the line Enter adds next to every pair of line ends (#9817)', async () => {
+      const { insertNewlineAndIndent, undo } = await import('@codemirror/commands')
+      const { splitEditorText } = await import('@renderer/features/files/editor-text')
+      const kinds = ['\r', '\n', '\r\n']
+      for (const first of kinds) {
+        for (const second of kinds) {
+          for (const rest of kinds) {
+            const raw = `one${first}two${second}three${rest}four${rest}five`
+            const { state: start, lineBreaksMod } = await createTrackedEditor(raw)
+            for (let at = 0; at <= start.doc.length; at++) {
+              let state = start.update({ selection: { anchor: at } }).state
+              const dispatch = (tr: import('@codemirror/state').Transaction) => {
+                state = tr.state
+              }
+              expect(insertNewlineAndIndent({ state, dispatch })).toBe(true)
+              const saved = lineBreaksMod.serializeEditorState(state)
+              expect(splitEditorText(saved).lines).toEqual(state.doc.toJSON())
+              expect(undo({ state, dispatch })).toBe(true)
+              expect(lineBreaksMod.serializeEditorState(state)).toBe(raw)
+            }
+            // Emptying the line between two untouched ends keeps the empty line too.
+            const two = start.doc.line(2)
+            const emptied = start.update({ changes: { from: two.from, to: two.to } }).state
+            const saved = lineBreaksMod.serializeEditorState(emptied)
+            expect(splitEditorText(saved).lines).toEqual(['one', '', 'three', 'four', 'five'])
+          }
+        }
+      }
+      const { state, lineBreaksMod } = await createTrackedEditor('one\rtwo\nthree\nfour')
+      const added = state.update({ changes: { from: 3, insert: '\n' } }).state
+      expect(lineBreaksMod.serializeEditorState(added)).toBe('one\r\r\ntwo\nthree\nfour')
     })
 
     it('splits pasted CRLF text cleanly inside an LF file and updates breaks on disk reload', async () => {
@@ -4191,10 +4327,11 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
           },
           { workflowMode: true },
         ),
-      ).toEqual({ left: [secondaryProvider], right: [] })
+      ).toEqual({ left: [secondaryProvider], right: [], all: [secondaryProvider] })
       expect(composerOptionsMod.composerExtraSelectOptions(null, {})).toEqual({
         left: [],
         right: [],
+        all: [],
       })
 
       const setOptionCalls: Array<{ sessionId: string; optionId: string; value: unknown }> = []
@@ -6304,6 +6441,232 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       const old = thread(sections(300))
       back(old, { ...place!, block: null })()
       expect(old.view.scrollTop).toBe(2235)
+    })
+
+    it('keeps the line at the top while text streams in during a change of scale (#9627)', async () => {
+      const rp = await import('@renderer/features/session/reading-position')
+      vi.useFakeTimers()
+      class FakeText {
+        parentElement: unknown = null
+        constructor(public data: string) {}
+        get length(): number {
+          return this.data.length
+        }
+      }
+      const dataset = { textSize: '15' }
+      let resized = (): void => {}
+      const ranges: FakeRange[] = []
+      type Row = { text: FakeText | null; tag: string; height: number }
+      let rows: Row[] = []
+      let scrollTop = 0
+      const LINE = 10
+      const scale = (): number => Number(dataset.textSize) / 15
+      const lineHeight = (): number => 20 * scale()
+      // Text is laid out ten characters to a line; a picture keeps its height at every size.
+      const heightOf = (row: Row): number =>
+        row.text ? Math.ceil(row.text.length / LINE) * lineHeight() : row.height
+      const topOf = (at: number): number =>
+        rows.slice(0, at).reduce((sum, row) => sum + heightOf(row), 0) - scrollTop
+      const rect = (top: number, height: number) => ({ top, height, bottom: top + height, left: 0 })
+      const lineTop = (at: number, char: number): number =>
+        topOf(at) + Math.floor(char / LINE) * lineHeight()
+      class FakeRange {
+        startContainer: unknown = null
+        startOffset = 0
+        endContainer: unknown = null
+        endOffset = 0
+        constructor() {
+          ranges.push(this)
+        }
+        get collapsed(): boolean {
+          return this.startContainer === this.endContainer && this.startOffset === this.endOffset
+        }
+        setStart(node: unknown, offset: number): void {
+          this.startContainer = node
+          this.startOffset = offset
+        }
+        setEnd(node: unknown, offset: number): void {
+          this.endContainer = node
+          this.endOffset = offset
+        }
+        toString(): string {
+          return (this.endContainer as FakeText).data.slice(0, this.endOffset)
+        }
+        getClientRects() {
+          const at = rows.findIndex((row) => row.text === this.startContainer)
+          return [rect(lineTop(at, this.startOffset), lineHeight())]
+        }
+      }
+      vi.stubGlobal('HTMLElement', class {})
+      vi.stubGlobal('Text', FakeText)
+      vi.stubGlobal('NodeFilter', { SHOW_TEXT: 4 })
+      vi.stubGlobal('getComputedStyle', () => ({ position: 'static' }))
+      vi.stubGlobal('window', { devicePixelRatio: 2 })
+      vi.stubGlobal('document', {
+        documentElement: { dataset },
+        createRange: () => new FakeRange(),
+        createTreeWalker: (block: { row: Row }) => {
+          const nodes = [block.row.text]
+          return { nextNode: () => nodes.shift() ?? null }
+        },
+        caretRangeFromPoint: (_x: number, y: number) => {
+          const at = rows.findIndex((row, i) => topOf(i) <= y && topOf(i) + heightOf(row) > y)
+          const text = rows[at]?.text
+          if (!text) return null
+          const range = new FakeRange()
+          range.setStart(text, Math.floor((y - topOf(at)) / lineHeight()) * LINE)
+          return range
+        },
+      })
+      vi.stubGlobal(
+        'ResizeObserver',
+        class {
+          constructor(callback: () => void) {
+            resized = callback
+          }
+          observe(): void {}
+          disconnect(): void {}
+        },
+      )
+      const heightOfAll = (): number => topOf(rows.length) + scrollTop
+      const blocks = new Map<Row, HTMLElement>()
+      const content = new HTMLElement()
+      const item = new HTMLElement()
+      const blockOf = (row: Row): HTMLElement => {
+        const known = blocks.get(row)
+        if (known) return known
+        const block = Object.assign(new HTMLElement(), {
+          row,
+          tagName: row.tag,
+          parentElement: content,
+          querySelector: () => null,
+          closest: (selector: string) => (selector === '[data-message-id]' ? item : block),
+          getBoundingClientRect: () => rect(topOf(rows.indexOf(row)), heightOf(row)),
+        }) as unknown as HTMLElement
+        Object.defineProperty(block, 'textContent', { get: () => row.text?.data ?? '' })
+        if (row.text) row.text.parentElement = block
+        blocks.set(row, block)
+        return block
+      }
+      const whole = () => rect(-scrollTop, heightOfAll())
+      Object.assign(item, {
+        dataset: { messageId: 'a1' },
+        clientWidth: 700,
+        contains: (node: unknown) => [...blocks.values()].includes(node as HTMLElement),
+        getBoundingClientRect: whole,
+        querySelectorAll: (selector: string) =>
+          selector === '.markdown-chunk'
+            ? [{ getBoundingClientRect: whole, querySelectorAll: () => rows.map(blockOf) }]
+            : rows.map(blockOf),
+      })
+      Object.assign(content, {
+        children: [item],
+        lastElementChild: null,
+        contains: () => true,
+        getBoundingClientRect: () => ({ ...whole(), width: 700 }),
+      })
+      const view = Object.assign(new HTMLElement(), {
+        clientHeight: 600,
+        getAttribute: () => 'start end',
+        getBoundingClientRect: () => ({ ...rect(0, 600), width: 800 }),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      })
+      Object.defineProperty(view, 'scrollHeight', { get: heightOfAll })
+      Object.defineProperty(view, 'scrollTop', {
+        get: () => scrollTop,
+        set: (top: number) => (scrollTop = top),
+      })
+      let toEnd = 0
+      const open = (shown: Row[], top: number, following = false) => {
+        rows = shown
+        scrollTop = top
+        dataset.textSize = '15'
+        shown.forEach(blockOf)
+        const hold = rp.attachScaleHold({
+          viewport: view,
+          content,
+          following: () => following,
+          toEnd: () => toEnd++,
+        })
+        vi.advanceTimersByTime(200)
+        return hold
+      }
+      const text = (tag: string, words: string): Row => ({
+        tag,
+        text: new FakeText(words),
+        height: 0,
+      })
+      const stream = (count: number): void => {
+        for (let i = 0; i < count; i++) rows.push(text('P', `Streamed ${rows.length}`.repeat(9)))
+        rows.forEach(blockOf)
+      }
+      // React writes a grown text into its node anew, which collapses the ranges in it.
+      const grow = (row: Row, by: string): void => {
+        row.text!.data += by
+        for (const range of ranges) {
+          if (range.startContainer === row.text) range.startOffset = 0
+          if (range.endContainer === row.text) range.endOffset = 0
+        }
+      }
+      const sections = (): Row[] =>
+        Array.from({ length: 8 }, (_, i) => [
+          text('H2', `Section ${i}`),
+          { tag: 'SPAN', text: null, height: 300 },
+          text('P', 'The same words in each section. '.repeat(4)),
+        ]).flat()
+
+      // A picture at the top, with no text near it, while the reply below it grows.
+      let hold = open(sections(), 0)
+      scrollTop = topOf(16) + 100
+      hold.scrolled()
+      vi.advanceTimersByTime(200)
+      expect(topOf(16)).toBe(-100)
+      dataset.textSize = '18'
+      stream(40)
+      resized()
+      expect(topOf(16)).toBe(-100)
+      stream(40)
+      resized()
+      expect(topOf(16)).toBe(-100)
+      hold.dispose()
+
+      // A paragraph that itself streams, read at its fortieth line.
+      const long = text('P', 'word '.repeat(400))
+      hold = open([text('H2', 'Title'), long], 20 + 39 * 20 + 4)
+      expect(lineTop(1, 390)).toBe(-4)
+      dataset.textSize = '30'
+      grow(long, 'more '.repeat(40))
+      resized()
+      expect(lineTop(1, 390)).toBe(-8)
+      grow(long, 'more '.repeat(40))
+      dataset.textSize = '15'
+      resized()
+      expect(lineTop(1, 390)).toBe(-4)
+      hold.dispose()
+
+      // Scroll anchoring makes up for a change above, and the size changes right after it.
+      const shrinking: Row = { tag: 'SPAN', text: null, height: 300 }
+      hold = open([shrinking, ...sections()], 0)
+      scrollTop = topOf(17) + 100
+      hold.scrolled()
+      vi.advanceTimersByTime(200)
+      shrinking.height -= 40
+      scrollTop -= 40
+      hold.scrolled()
+      dataset.textSize = '18'
+      resized()
+      expect(topOf(17)).toBe(-100)
+      hold.dispose()
+
+      // A reader at the end stays there.
+      hold = open(sections(), 0, true)
+      expect(toEnd).toBe(0)
+      dataset.textSize = '18'
+      stream(5)
+      resized()
+      expect(toEnd).toBe(1)
+      hold.dispose()
     })
 
     it('follows the end again only for the scroll the reader makes there (#9491)', async () => {
@@ -15038,7 +15401,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       ref: { kind: 'attachment', attachment },
     })
 
-    it('learns remote hostId in restoreAttachments, routes overflow/remove to remote host, and survives restart', async () => {
+    it('learns remote hostId in restoreAttachments, keeps what is over the limit, routes remove to remote host, and survives restart', async () => {
       const attachmentsMod = await import('@renderer/features/session/composer/attachments')
       const draftsMod = await import('@renderer/features/session/composer/drafts')
       const storeMod = await import('./attachments')
@@ -15066,8 +15429,8 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
 
       await attachmentsMod.restoreDraftAttachments()
 
-      // Fill the draft near the attachment limit, then restore two remote attachments so one fits
-      // and the second overflows and must be removed on the remote host.
+      // Fill the draft near the attachment limit, then restore two remote attachments so the second
+      // is over it: both stay, with their records, and the draft is not sent until one is removed.
       const existing = Array.from({ length: ATTACHMENT_LIMIT - 1 }, (_, i) =>
         makeAttachment(`pre-${i}`, `pre-${i}.png`),
       )
@@ -15077,28 +15440,32 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
 
       const keptRemote = makeAttachment('remote-keep-1', 'keep.png')
       const overflowRemote = makeAttachment('remote-overflow-1', 'overflow.png')
-      const dropped = attachmentsMod.restoreAttachments(
+      const over = attachmentsMod.restoreAttachments(
         draft,
         [attachmentRef(keptRemote), attachmentRef(overflowRemote)],
         REMOTE_HOST,
       )
-      expect(dropped).toBe(1)
+      expect(over).toBe(1)
+      expect(attachmentsMod.attachmentsBlock(storeMod.draftAttachments(draft), 'hi')).toMatchObject(
+        { adding: false },
+      )
       expect(attachmentHosts.get(keptRemote.id)).toBe(REMOTE_HOST)
       expect(attachmentHosts.get(overflowRemote.id)).toBe(REMOTE_HOST)
-      expect(removedRemote).toEqual([overflowRemote.id])
+      expect(removedRemote).toEqual([])
       expect(removedLocal).toEqual([])
 
       // Persisted draft entries must carry hostId so a restart queries the remote host.
       draftsMod.flushDraft(draft)
       const persisted = draftsMod.readDraftAttachments(draft)
-      expect(persisted).toHaveLength(ATTACHMENT_LIMIT)
+      expect(persisted).toHaveLength(ATTACHMENT_LIMIT + 1)
       expect(persisted.every((item) => item.hostId === REMOTE_HOST)).toBe(true)
 
       // Removing a restored attachment from the composer routes attachments.remove to the remote host.
       const firstTile = storeMod.draftAttachments(draft)[0]!
       attachmentsMod.removeAttachment(draft, firstTile.key)
-      expect(removedRemote).toEqual([overflowRemote.id, firstTile.attachment!.id])
+      expect(removedRemote).toEqual([firstTile.attachment!.id])
       expect(removedLocal).toEqual([])
+      expect(attachmentsMod.attachmentsBlock(storeMod.draftAttachments(draft), 'hi')).toBeNull()
       draftsMod.flushDraft(draft)
 
       // Simulate a window restart: wipe in-memory attachment host tracking and reload modules.
@@ -17248,6 +17615,223 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       } finally {
         stopEvents()
       }
+    })
+  })
+
+  describe('a send without an answer once a message goes back into its draft (#10300)', () => {
+    const TIMEOUT = Object.assign(new Error('No answer in time'), { code: 'timeout' })
+    const SENT: UserContent[] = [{ type: 'text', text: 'Ship it' }]
+
+    /** A draft whose send of "Ship it" got no answer; the host can say that it arrived. */
+    async function setUp() {
+      const drafts = await import('@renderer/features/session/composer/drafts')
+      const sends = await import('@renderer/features/session/composer/draft-send')
+      const actions = await import('@renderer/app/actions')
+      const host = { arrived: false }
+      hostMock.mockResolvedValue(undefined)
+      hostAtMock.mockImplementation((_host: string | null, method: string) =>
+        Promise.resolve(method === 'sessions.checkSend' ? { sent: host.arrived } : undefined),
+      )
+      const send = (prompt: string) =>
+        sends.draftSend(
+          's1',
+          's1',
+          {
+            prompt,
+            held: [],
+            artifacts: [],
+            browserAnnotations: [],
+            delegateTarget: null,
+            pending: drafts.readPendingSend('s1'),
+          },
+          ['opus'],
+        )
+      const first = send('Ship it')
+      drafts.writeDraft('s1', 'Ship it')
+      sends.keepDraftSend('s1', null, first, TIMEOUT)
+      await vi.advanceTimersByTimeAsync(1_000)
+      return { actions, drafts, host, send, requestId: first.pending.requestId }
+    }
+    type SetUp = Awaited<ReturnType<typeof setUp>>
+
+    const editQueued = ({ actions }: SetUp) =>
+      actions.editQueuedMessage('s1', { id: 'q1', content: SENT }, null)
+    const takeReturned = ({ actions }: SetUp) => {
+      hostMock.mockResolvedValue([{ sessionId: 's1', content: SENT }])
+      return actions.takeReturnedMessages('s1')
+    }
+
+    it.each([
+      ['a queued message is edited', editQueued],
+      ['the host gives a message back', takeReturned],
+    ])('sends the same words under a new id after %s', async (_name, bringBack) => {
+      const app = await setUp()
+      await bringBack(app)
+      expect(app.drafts.readDraft('s1')).toBe('Ship it\n\nShip it')
+      // The user takes one of the two out.
+      app.drafts.writeDraft('s1', 'Ship it')
+      const again = app.send('Ship it')
+      expect(again.again).toBe(false)
+      expect(again.pending.requestId).not.toBe(app.requestId)
+    })
+
+    it.each([
+      ['a queued message is edited', editQueued],
+      ['the host gives a message back', takeReturned],
+    ])('keeps the draft when the send turns out to have arrived after %s', async (_name, back) => {
+      const app = await setUp()
+      await back(app)
+      app.drafts.writeDraft('s1', 'Ship it')
+      app.host.arrived = true
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(app.drafts.readDraft('s1')).toBe('Ship it')
+    })
+
+    it('is a send of its own when a cancelled turn puts its message back', async () => {
+      const app = await setUp()
+      const cancel = await import('@renderer/features/session/composer/cancel-restore')
+      const { useThreadsStore } = await import('./threads')
+      const { useSettingsStore } = await import('./settings')
+      useSettingsStore.setState((s) => ({
+        settings: { ...s.settings, thread: { ...s.settings.thread, restorePromptOnCancel: true } },
+      }))
+      useThreadsStore.setState({
+        replicas: {
+          s1: {
+            state: {
+              order: ['u1'],
+              byId: { u1: { id: 'u1', kind: 'user', content: SENT } },
+              session: { status: 'running', turnStartedAt: 1 },
+            },
+          },
+        } as never,
+      })
+      app.drafts.writeDraft('s1', ' ')
+      cancel.cancelTurnWithRestore({
+        sessionId: 's1',
+        hostId: null,
+        projectPath: '/repo',
+        sessionActive: true,
+        onError: (error) => {
+          throw error
+        },
+      })
+      await flushMicrotasks()
+      expect(app.drafts.readDraft('s1')).toBe('Ship it')
+      expect(app.send('Ship it').again).toBe(false)
+    })
+
+    it('stays a retry when the queued message does not come back', async () => {
+      const app = await setUp()
+      hostMock.mockRejectedValueOnce(new Error('offline'))
+      await expect(editQueued(app)).rejects.toThrow('offline')
+      expect(app.send('Ship it')).toMatchObject({
+        again: true,
+        pending: { requestId: app.requestId },
+      })
+    })
+  })
+
+  describe('attachments of a message edited from the thread (#10296)', () => {
+    const attachmentRef = (id: string): UserContent => ({
+      type: 'ref',
+      ref: {
+        kind: 'attachment',
+        attachment: {
+          id,
+          type: 'folder',
+          name: id,
+          uri: `file:///fake/${id}`,
+          mimeType: null,
+          size: null,
+          sent: null,
+          thumb: null,
+          blob: null,
+        },
+      },
+    })
+    const refs = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, i) => attachmentRef(`${prefix}-${i}`))
+
+    /** A session whose message `u1` has two folders, and a draft with `held` attachments. */
+    async function setUp(sessionId: string, held: number) {
+      const attachments = await import('@renderer/features/session/composer/attachments')
+      const drafts = await import('@renderer/features/session/composer/drafts')
+      const actions = await import('@renderer/app/actions')
+      const { useThreadsStore } = await import('./threads')
+      const { draftAttachments } = await import('./attachments')
+      const content: UserContent[] = [{ type: 'text', text: 'Compare them' }, ...refs('sent', 2)]
+      useThreadsStore.setState({
+        replicas: {
+          [sessionId]: {
+            state: {
+              order: ['u1'],
+              byId: { u1: { id: 'u1', kind: 'user', content } },
+              session: { status: 'ready' },
+            },
+          },
+        } as never,
+      })
+      attachments.restoreAttachments(sessionId, refs('own', held))
+      drafts.writeDraft(sessionId, 'my draft')
+      const calls: string[] = []
+      const whileRewinding: { run: () => void } = { run: () => {} }
+      hostMock.mockImplementation((method: string) => {
+        calls.push(method)
+        if (method !== 'sessions.rewind') return Promise.resolve(undefined)
+        whileRewinding.run()
+        return Promise.resolve({
+          content: [{ type: 'text', text: 'Compare them' }, ...refs('copy', 2)],
+        })
+      })
+      return {
+        attachments,
+        calls,
+        whileRewinding,
+        edit: () => actions.editFromMessage(sessionId, 'u1'),
+        text: () => drafts.readDraft(sessionId),
+        ids: () => draftAttachments(sessionId).map((item) => item.attachment?.id),
+        tiles: () => draftAttachments(sessionId),
+      }
+    }
+
+    it('goes back when both fit, and otherwise touches nothing and says how many are over', async () => {
+      const fits = await setUp('edit-fits', ATTACHMENT_LIMIT - 2)
+      await expect(fits.edit()).resolves.toEqual({ edited: true, over: 0 })
+      expect(fits.ids()).toHaveLength(ATTACHMENT_LIMIT)
+      expect(fits.ids().slice(0, 2)).toEqual(['copy-0', 'copy-1'])
+
+      for (const over of [1, 2]) {
+        const full = await setUp(`edit-full-${over}`, ATTACHMENT_LIMIT - 2 + over)
+        const before = full.ids()
+        await expect(full.edit()).resolves.toEqual({ edited: false, over })
+        expect(full.calls).toEqual([])
+        expect(full.ids()).toEqual(before)
+        expect(full.text()).toBe('my draft')
+      }
+    })
+
+    it('keeps every attachment and record when the draft fills up while the host works', async () => {
+      const h = await setUp('edit-race', ATTACHMENT_LIMIT - 2)
+      h.whileRewinding.run = () => h.attachments.restoreAttachments('edit-race', refs('late', 1))
+      await expect(h.edit()).resolves.toEqual({ edited: true, over: 1 })
+      expect(h.ids()).toHaveLength(ATTACHMENT_LIMIT + 1)
+      expect(h.ids()).toEqual(expect.arrayContaining(['copy-0', 'copy-1', 'own-0', 'late-0']))
+      expect(h.calls).not.toContain('attachments.remove')
+      expect(h.text()).toBe('Compare them\n\nmy draft')
+      expect(h.attachments.attachmentsBlock(h.tiles(), h.text())).toMatchObject({ adding: false })
+
+      h.attachments.removeAttachment('edit-race', h.tiles().at(-1)!.key)
+      expect(h.attachments.attachmentsBlock(h.tiles(), h.text())).toBeNull()
+    })
+
+    it('counts the room a queued message on its way back takes', async () => {
+      const h = await setUp('edit-both', ATTACHMENT_LIMIT - 3)
+      const { editQueuedMessage } = await import('@renderer/app/actions')
+      const queued = editQueuedMessage('edit-both', { id: 'q1', content: refs('queued', 2) }, null)
+      await expect(h.edit()).resolves.toEqual({ edited: false, over: 1 })
+      await expect(queued).resolves.toBe(0)
+      expect(h.calls).not.toContain('sessions.rewind')
     })
   })
 
@@ -21411,6 +21995,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         const thirdPartyState = (
           marketVersion = '1.0.0',
           manifestVersion = '1.0.0',
+          edits = 0,
         ): import('@shared/themes').ThemesState => ({
           installed: [
             {
@@ -21426,6 +22011,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
                 dark: { colors: { 'bg-app': '#101218', 'text-primary': '#eef2f6' } },
               },
               ignored: [],
+              edits,
               hasCss: true,
               assets: ['assets/aurora.woff2'],
               marketplace: {
@@ -21448,7 +22034,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         const themesGet = vi.fn(async () => nextGetState)
         const installMarketplace = vi.fn(async () => {
           activeCss = '.surface { opacity: 0.99; }'
-          nextGetState = thirdPartyState('1.1.0', '1.0.0')
+          nextGetState = thirdPartyState('1.1.0', '1.0.0', 1)
           listenerRef.current?.(nextGetState)
           return { status: 'installed' as const, id: 'aurora-pack', ignored: [] }
         })
@@ -21508,7 +22094,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         expect(customEl.textWrites).toEqual(['.surface { opacity: 0.96; }'])
         expect(fontEl.textWrites).toHaveLength(1)
 
-        // 3. Updating the active third-party theme (even when only marketplace.version & CSS changed)
+        // 3. Updating the active third-party theme (even when only its CSS changed)
         // keeps the old bundled FontFace and font CSS active while the replacement font loads,
         // and skips redundant themes.get() because themes:changed already delivered the update.
         const getCallsBeforeUpdate = themesGet.mock.calls.length
@@ -21541,7 +22127,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         const staleRead = deferred<import('@shared/themes').ThemesState>()
         themesGet.mockImplementationOnce(() => staleRead.promise)
         const refreshInFlight = themesMod.loadLocalThemes({ force: true })
-        listenerRef.current?.(thirdPartyState('1.2.0', '1.0.0'))
+        listenerRef.current?.(thirdPartyState('1.2.0', '1.0.0', 2))
         staleRead.resolve({
           installed: [],
           chosen: 'aurora-pack',
@@ -23016,6 +23602,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
           taskId: 'task-1',
           stepId: 'step-2',
           text: 'wide draft edited while open',
+          requestId: expect.any(String),
         })
         expect(readTextarea().props.value).toBe('')
 
@@ -23050,6 +23637,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
           sessionId: 'sess-live-1',
           content: [{ type: 'text', text: 'draft owned by step-1' }],
           language: 'en',
+          requestId: expect.any(String),
         })
         expect(readTextarea().props.value).toBe('')
 
@@ -23599,6 +24187,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
             sessionId: 'sess-working-2',
             content: [{ type: 'text', text: 'please check failing tests' }],
             language: 'en',
+            requestId: expect.any(String),
           },
         ])
         // After text clears (keeping step-2's residual attachment), Send immediately disables again.
@@ -23659,6 +24248,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
             taskId: 'task-7079',
             stepId: 'step-1',
             attachments: [sampleDraft.attachment, delayedDraft.attachment],
+            requestId: expect.any(String),
           },
         ])
       } finally {
@@ -25812,7 +26402,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       const findStopButtonFor = (jobId: string): ReactEl => {
         const rows = collectElements(
           view.current,
-          (el) => el.type === 'div' && el.props.className === 'k-ov-live-row' && el.key === jobId,
+          (el) => el.props.place === 'live' && el.key === jobId,
         )
         expect(rows).toHaveLength(1)
         const buttons = collectElements(
@@ -26061,7 +26651,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       const findLiveActionButton = (jobId: string, label: string): ReactEl => {
         const rows = collectElements(
           view.current,
-          (el) => el.type === 'div' && el.props.className === 'k-ov-live-row' && el.key === jobId,
+          (el) => el.props.place === 'live' && el.key === jobId,
         )
         expect(rows).toHaveLength(1)
         const buttons = collectElements(rows[0]!, (el) => el.props.children === label)
@@ -26072,8 +26662,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       const findRunNowButton = (routineId: string): ReactEl => {
         const rows = collectElements(
           view.current,
-          (el) =>
-            el.type === 'div' && el.props.className === 'k-ov-routine-row' && el.key === routineId,
+          (el) => el.props.place === 'routines' && el.key === routineId,
         )
         expect(rows).toHaveLength(1)
         const buttons = collectElements(
@@ -26396,10 +26985,7 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       const findWorkflowRow = (taskId: string): ReactEl => {
         const rows = collectElements(
           mounted.current.tree,
-          (el) =>
-            el.type === 'div' &&
-            el.props.className === 'k-ov-live-row' &&
-            el.key === `task:${taskId}`,
+          (el) => el.props.place === 'live' && el.key === `task:${taskId}`,
         )
         expect(rows).toHaveLength(1)
         return rows[0]!
@@ -33163,5 +33749,112 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         expect(focusing()).toBe('a')
       },
     )
+  })
+
+  describe('Bot group changes and reads out of turn (#10310)', () => {
+    const HOST = 'wsl'
+    const group = (id: string, name: string, order: number) => ({ id, name, order })
+    const S0 = { groups: [group('a', 'A', 0), group('b', 'B', 1)], members: { bot1: 'a' } }
+    const S2 = { ...S0, groups: [group('a', 'A two', 0), group('b', 'B', 1)] }
+    const offline = Object.assign(new Error('offline'), { code: 'host_offline' })
+
+    async function setup() {
+      const store = await import('./bot-groups')
+      const reads: ReturnType<typeof deferred<unknown>>[] = []
+      const answers: ReturnType<typeof deferred<unknown>>[] = []
+      hostAtMock.mockImplementation((_hostId: string | null, method: string) => {
+        const answer = deferred<unknown>()
+        ;(method === 'bots.groups' ? reads : answers).push(answer)
+        return answer.promise
+      })
+      store.receiveBotGroups(HOST, S0)
+      const move = (botId: string, id: string) =>
+        store.moveBotToGroup(HOST, botId, {
+          ...group(id, id, 0),
+          parts: [{ hostId: HOST, groupId: id }],
+        })
+      const shown = () => store.botGroupsOf(HOST)
+      const kept = () =>
+        (JSON.parse(localStorage.getItem('kettu.botGroups') ?? '{}') as Record<string, unknown>)[
+          HOST
+        ]
+      return { store, reads, answers, move, shown, kept }
+    }
+
+    it('takes back only the change that failed, and keeps what the host told', async () => {
+      const { store, reads, answers, move, shown, kept } = await setup()
+      const first = move('bot1', 'b')
+      const second = move('bot2', 'b')
+      expect(shown()?.members).toEqual({ bot1: 'b', bot2: 'b' })
+
+      const told = { ...S2, members: { bot1: 'a', bot2: 'b' } }
+      store.receiveBotGroups(HOST, told)
+      expect(shown()).toEqual({ ...told, members: { bot1: 'b', bot2: 'b' } })
+      answers[1]!.resolve(undefined)
+      await second
+      answers[0]!.reject(offline)
+      await expect(first).rejects.toBe(offline)
+      expect(shown()).toEqual(told)
+
+      reads[0]!.reject(offline)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(shown()).toEqual(told)
+      expect(kept()).toEqual(told)
+    })
+
+    it('keeps a change that is still on its way when another one fails', async () => {
+      const { answers, move, shown, kept } = await setup()
+      const first = move('bot1', 'b')
+      const second = move('bot2', 'b')
+      answers[0]!.reject(offline)
+      await expect(first).rejects.toBe(offline)
+      expect(shown()?.members).toEqual({ bot1: 'a', bot2: 'b' })
+      // Only what the host told or answered is remembered.
+      expect(kept()).toEqual(S0)
+      answers[1]!.resolve(undefined)
+      await second
+      expect(kept()).toEqual({ ...S0, members: { bot1: 'a', bot2: 'b' } })
+    })
+
+    it('does not let an early read that ends late undo what came meanwhile', async () => {
+      const { store, reads, answers, move, shown } = await setup()
+      const read = store.loadBotGroups(HOST)
+      const moved = move('bot2', 'b')
+      answers[0]!.resolve(undefined)
+      await moved
+      reads[0]!.resolve(S0)
+      await read
+      expect(shown()?.members).toEqual({ bot1: 'a', bot2: 'b' })
+
+      const older = store.loadBotGroups(HOST)
+      store.receiveBotGroups(HOST, S2)
+      reads[1]!.resolve(S0)
+      await older
+      expect(shown()).toEqual(S2)
+
+      const before = store.loadBotGroups(HOST)
+      const after = store.loadBotGroups(HOST)
+      reads[3]!.resolve(S2)
+      await after
+      reads[2]!.resolve(S0)
+      await before
+      expect(shown()).toEqual(S2)
+    })
+
+    it('offers no groups on a host from before them, and forgets a host that left', async () => {
+      const { store, reads, shown, kept } = await setup()
+      const read = store.loadBotGroups(HOST)
+      reads[0]!.reject(Object.assign(new Error('unknown'), { code: 'unknown_method' }))
+      await read
+      expect(shown()).toBeUndefined()
+      expect(kept()).toBeUndefined()
+
+      store.receiveBotGroups(HOST, S0)
+      const late = store.loadBotGroups(HOST)
+      store.receiveBotGroups(HOST, undefined)
+      reads[1]!.resolve(S0)
+      await late
+      expect(shown()).toBeUndefined()
+    })
   })
 })

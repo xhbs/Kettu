@@ -20,6 +20,7 @@ import {
   type TransitionEvent,
 } from "react";
 import { resolveToolCallCardHeadState } from "@shared/tool-call-card";
+import { copyOrTell } from "@renderer/lib/clipboard";
 import { anchorBeforeCollapse, useCollapsibleSticky } from "@renderer/lib/collapsible-sticky";
 import { isPageHidden, subscribePageVisibility } from "@renderer/lib/page-visibility";
 
@@ -144,6 +145,12 @@ export type ToolCallGroupProps = {
   label?: string;
   /** Label while any call is running */
   runningLabel?: string;
+  /** Kept whole after the running label, however long that is, e.g. "3 done" */
+  runningNote?: string;
+  /** What a screen reader hears while running, when the running label changes with every call */
+  runningAnnouncement?: string;
+  /** More calls may follow, so the line reads as running between two of them too */
+  ongoing?: boolean;
   /** Total duration in ms – otherwise the sum of the cards' durations, or the time measured while running */
   duration?: number;
   defaultOpen?: boolean;
@@ -171,6 +178,13 @@ const ToolCallGroupOpenContext = createContext(true);
 
 /** True while the enclosing `ToolCallCard` (and any parent `ToolCallGroup`) is expanded. */
 export const ToolCallCardOpenContext = createContext(true);
+
+/** The card's styles, for its sections shown outside a card. React hoists them into <head> once. */
+export const ToolCallStyles = () => (
+  <style href="ui-tool-call-clean" precedence="default">
+    {css}
+  </style>
+);
 
 const BODY_CLOSE_SETTLE_MS = 380;
 
@@ -482,6 +496,9 @@ export function ToolCallGroup({
   children,
   label,
   runningLabel: runningLabelProp,
+  runningNote,
+  runningAnnouncement,
+  ongoing = false,
   duration,
   defaultOpen = false,
   open: openProp,
@@ -519,7 +536,8 @@ export function ToolCallGroup({
   const calls = Children.toArray(children)
     .filter(isValidElement)
     .map((c) => (c as ReactElement<Partial<ToolCallCardProps>>).props);
-  const running = calls.some((c) => c.status === "running");
+  const calling = calls.some((c) => c.status === "running");
+  const running = calling || ongoing;
   const failed = calls.filter((c) => c.status === "error").length;
 
   // Time spent with tools running, added up across stretches (e.g. a pause before a retry)
@@ -574,7 +592,7 @@ export function ToolCallGroup({
         {css}
       </style>
       <span className="ui-tcc-sr" role="status" aria-live="polite">
-        {running ? runningLabel : `${label ?? count}${failed ? `, ${L.failedCount(failed)}` : ""}`}
+        {running ? (runningAnnouncement ?? runningLabel) : `${label ?? count}${failed ? `, ${L.failedCount(failed)}` : ""}`}
       </span>
 
       <div ref={headerRef} className="ui-tcc-group__top" data-stuck={stuck || undefined}>
@@ -599,10 +617,12 @@ export function ToolCallGroup({
             {title}
             {running && <Glint>{title}</Glint>}
           </span>
-          {!running && failed > 0 && <span className="ui-tcc-group__failed">· {L.failedCount(failed)}</span>}
+          {running && runningNote && <span className="ui-tcc-group__note">· {runningNote}</span>}
+          {(!running || ongoing) && failed > 0 && <span className="ui-tcc-group__failed">· {L.failedCount(failed)}</span>}
           {time && (
             <ToolGroupTime
-              running={running}
+              running={calling}
+              ongoing={ongoing}
               since={since}
               duration={duration}
               sum={sum}
@@ -780,7 +800,7 @@ function CopyButton({ text, label, copiedLabel }: { text: string; label: string;
       data-copied={copied || undefined}
       aria-label={copied ? copiedLabel : label}
       title={copied ? copiedLabel : label}
-      onClick={() => copyText(text).then((ok) => ok && setCopied(true))}
+      onClick={() => void copyOrTell(text, () => setCopied(true))}
     >
       <svg className="ui-tcc__copy-icon" viewBox="0 0 16 16" aria-hidden="true">
         <rect x="5.5" y="5.5" width="8.5" height="8.5" rx="2" />
@@ -934,12 +954,14 @@ const ToolCardTime = memo(function ToolCardTime({
  */
 const ToolGroupTime = memo(function ToolGroupTime({
   running,
+  ongoing,
   since,
   duration,
   sum,
   stateRef,
 }: {
   running: boolean;
+  ongoing: boolean;
   since: number | undefined;
   duration: number | undefined;
   sum: number | null;
@@ -1002,9 +1024,11 @@ const ToolGroupTime = memo(function ToolGroupTime({
     };
   }, [running, since, stateRef]);
 
-  const shown = running ? ms : (duration ?? sum ?? ms);
+  // Between two calls the reading stands still
+  const live = running || ongoing;
+  const shown = live ? ms : (duration ?? sum ?? ms);
   if (shown == null) return null;
-  return <span className="ui-tcc-group__time">· {formatMs(shown, running)}</span>;
+  return <span className="ui-tcc-group__time">· {formatMs(shown, live)}</span>;
 });
 
 /** 0.4s, 12.3s, 2m 05s, 3h 12m, 2d 4h – the live timer always shows tenths below a minute */
@@ -1067,23 +1091,6 @@ function highlight(text: string): ReactNode[] {
   }
   if (last < text.length) out.push(text.slice(last));
   return out;
-}
-
-async function copyText(text: string) {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    // Older browsers and non-secure contexts
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.style.cssText = "position:fixed;opacity:0";
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    area.remove();
-    return ok;
-  }
 }
 
 const css = /* css */ `
@@ -1560,6 +1567,7 @@ const css = /* css */ `
 }
 .ui-tcc-group__label.ui-tcc__shine { color: var(--ui-tcc-muted); }
 .ui-tcc-group__failed { flex: none; color: var(--ui-tcc-red); }
+.ui-tcc-group__note { flex: none; color: var(--ui-tcc-muted); font-variant-numeric: tabular-nums; }
 .ui-tcc-group__time { flex: none; color: var(--ui-tcc-faint); font-variant-numeric: tabular-nums; }
 .ui-tcc-group__list { display: grid; gap: 8px; padding: 6px 0 2px; }
 

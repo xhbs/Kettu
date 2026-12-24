@@ -22,8 +22,8 @@ import {
 } from '@shared/bots'
 import {
   summarizeReportPendingWork,
-  type AgentLimitWindows,
   type HostBridgeRef,
+  type RemoteStoppedSession,
   type HostBridgeTarget,
   type RemoteAgentCatalogEntry,
   type RemoteHistoryTurn,
@@ -39,6 +39,7 @@ import {
   type AutoArchiveSettings,
 } from '@shared/session-auto-archive'
 import type { AgentId, FromBot, FromSession, SessionUsage } from '@shared/thread'
+import { cutText } from '@shared/whole-text'
 import { folded, type Caller } from './artifacts/tools'
 import { formatHistoryTurn, HISTORY_TOOL } from './carried-context'
 import { allowsBypassPermissions as allowsClaudeBypass } from './claude/config'
@@ -51,7 +52,6 @@ import {
   remotePickedValues,
   unrankedModesOf,
   type OfferedModel,
-  type OfferedServiceTier,
   type StartPick,
 } from './started-options'
 import {
@@ -66,6 +66,7 @@ import {
   STARTED_MAX,
   startableModes,
   startedCeiling,
+  startedMode,
   unrankedCeiling,
   unrankedModeAllowed,
   type ModeRank,
@@ -79,7 +80,6 @@ import type {
   StartCandidate,
   ToolSession,
   ToolMode,
-  ToolAgentStatus,
   SessionActiveWork,
   ToolSessionPermission,
   ToolChoices,
@@ -93,6 +93,7 @@ import type {
   ToolStopResult,
   ToolSessionStatus,
 } from './session-tools/types'
+import { botChatRefusal, botWorkStarted, followUpReport } from './session-tools/bot-replies'
 import {
   SessionToolError,
   isStartupStormFailure,
@@ -141,11 +142,9 @@ import {
   formatStructuredTargetProject,
   formatTargetProjectText,
   result,
-  limitOutput,
-  modelsText,
-  limitText,
   sessionActiveWork,
   infoOf,
+  pinnedInfo,
   count,
   sessionLine,
   contextUsageOf,
@@ -160,6 +159,15 @@ import {
   basenameOf,
   range,
 } from './session-tools/text'
+import { agentListText } from './session-tools/agent-list'
+import {
+  callingPlugin,
+  pastCeiling,
+  pluginReaches,
+  pluginStanding,
+  type Standing,
+  type StandingTarget,
+} from './session-tools/plugin-caller'
 import { LIST_TARGETS_TOOL, LEVEL_NAMES } from './session-tools/schema'
 import {
   args,
@@ -186,6 +194,7 @@ import {
   repositoriesArg,
   baseBranchArg,
   worktreeArg,
+  omitted,
   retryOfArg,
   afterArg,
   replacesArg,
@@ -194,6 +203,7 @@ import {
   cascadeArg,
 } from './session-tools/args'
 import { sliceReply } from './session-tools/reply'
+import { withRemoteStops } from './sessions/remote-cascade'
 
 export class SessionTools {
   private readonly now: () => number
@@ -571,9 +581,16 @@ export class SessionTools {
     return caller.external?.starterId ?? caller.sessionId
   }
 
-  /** 外部 MCP 严格归属校验：禁止操控（发消息/停止/改名/归档）用户已有的非外部会话。 */
+  /**
+   * 外部 MCP 严格归属校验：禁止操控（发消息/停止/改名/归档）用户已有的非外部会话。
+   * A plugin's call got here by the permission to control the user's sessions, so those it may.
+   */
   private ensureExternalOwnership(caller: Caller, session: ToolSession, action: string): void {
     if (!caller.external) return
+    if (callingPlugin(caller) !== null) {
+      if (!pluginReaches(this.deps.plugins?.(), session.id)) throw notFound(session.id)
+      return
+    }
     if (session.startedBy !== caller.external.starterId) {
       throw notAllowed(
         `External MCP can only ${action} sessions it started, not existing user sessions. ` +
@@ -589,7 +606,7 @@ export class SessionTools {
     targetId: string,
     action: string,
   ): void {
-    if (!caller.external) return
+    if (!caller.external || caller.external.transport === 'plugin') return
     if (!this.deps.dispatcher?.isRemoteStartedBy(caller.external.starterId, hostId, targetId)) {
       throw notAllowed(
         `External MCP can only ${action} remote sessions it started, not existing user sessions.`,
@@ -600,7 +617,7 @@ export class SessionTools {
   /** Finds a local target session in any project, not only the caller's. */
   private localTarget(caller: Caller, sessionId: string | undefined): ToolSession {
     if (sessionId === undefined && caller.external) {
-      throw invalid('id is required when calling from external MCP.')
+      throw invalid('id is required: this caller has no session of its own.')
     }
     const targetId = sessionId ?? caller.sessionId
     const direct = this.deps.info(targetId)
@@ -698,6 +715,10 @@ export class SessionTools {
       if (fallback) resolvedId = fallback
     }
     this.ensureExternalRemoteOwnership(caller, remoteHost.hostId!, resolvedId, action)
+    if (callingPlugin(caller) !== null) {
+      const { session } = await this.inspectForBot(remoteHost, resolvedId, caller)
+      if ((session.origin ?? 'user') !== 'user' || session.botId) throw notFound(resolvedId)
+    }
     return resolvedId
   }
 
@@ -1020,8 +1041,6 @@ export class SessionTools {
     }
 
     const own = this.deps.info(caller.sessionId)?.agentId
-    const starter = this.deps.starterRank(caller.sessionId)
-    const scope = this.scopeOf(caller)
     const listed = this.deps
       .agents()
       .filter((status) => only === undefined || status.id === only)
@@ -1058,7 +1077,7 @@ export class SessionTools {
           harness: status.harnessName,
           is_you: status.id === own,
           status: state,
-          modes: await this.modesOf(status.id, starter, caller, scope),
+          modes: await this.modesOf(status.id, caller, await this.standing(caller, status.id)),
           models: offer.models,
           ...(botId ? { default_model: this.deps.botModel?.(botId, status.id) ?? null } : {}),
           efforts: offer.efforts,
@@ -1072,7 +1091,7 @@ export class SessionTools {
       description: role.description,
       ...role.suggests,
     }))
-    return this.formatAgentList(agents, roles, {
+    return agentListText(agents, roles, {
       limits: withLimits ? this.deps.planLimits?.(only) : undefined,
       note: refused,
     })
@@ -1107,11 +1126,12 @@ export class SessionTools {
         `No agent ${only} can be started on "${remoteHost.name}". Call list_agents(host: "${remoteHost.hostId}") to inspect available agents.`,
       )
     }
-    const scope = this.scopeOf(caller, { hostId: remoteHost.hostId })
     const botId = this.callerBot(caller)
-    const starter = this.deps.starterRank(caller.sessionId)
-    const agents = filtered.map((entry: RemoteAgentCatalogEntry) => {
+    const agentOf = async (entry: RemoteAgentCatalogEntry) => {
       const harness = harnessOf(entry.id)
+      const { starter, scope } = await this.standing(caller, entry.id, {
+        hostId: remoteHost.hostId,
+      })
       const modes = this.isRankedTarget(harness, entry)
         ? startableModes(
             harness,
@@ -1137,90 +1157,15 @@ export class SessionTools {
         efforts: entry.efforts,
         ...(entry.serviceTiers ? { service_tiers: entry.serviceTiers } : {}),
       }
-    })
+    }
+    const agents = await Promise.all(filtered.map(agentOf))
     const old = withLimits && !catalog.limits
-    return this.formatAgentList(agents, catalog.roles, {
+    return agentListText(agents, catalog.roles, {
       hostLabel: remoteHost.name,
       limits: withLimits ? catalog.limits : undefined,
       note: old
         ? `"${remoteHost.name}" runs an older Kettu that does not share plan limits; update it there.`
         : refused,
-    })
-  }
-
-  private formatAgentList(
-    listed: {
-      id: AgentId
-      name: string
-      harness: string
-      is_you: boolean
-      status: ToolAgentStatus
-      modes: { id: string; name: string; description: string }[]
-      models: OfferedModel[] | null
-      default_model?: string | null
-      efforts: string[] | null
-      service_tiers?: OfferedServiceTier[] | null
-    }[],
-    roles: {
-      id: string
-      name: string
-      description: string
-      agent?: string
-      model?: string
-      effort?: string
-    }[],
-    options: { hostLabel?: string; limits?: AgentLimitWindows; note: string | null },
-  ): CallToolResult {
-    const { hostLabel, note } = options
-    const agents = listed.map((item) => {
-      const windows = options.limits?.[item.id]
-      return windows ? { ...item, limits: windows.map(limitOutput) } : item
-    })
-    const roleLines = roles.map((role) => {
-      const details = [
-        role.description || null,
-        role.agent ? `agent: ${role.agent}` : null,
-        role.model ? `model: ${role.model}` : null,
-        role.effort ? `effort: ${role.effort}` : null,
-      ].filter((part): part is string => part !== null)
-      return details.length > 0
-        ? `${role.id}: ${role.name} (${details.join('; ')})`
-        : `${role.id}: ${role.name}`
-    })
-    const where = hostLabel ? ` on "${hostLabel}"` : ' here'
-    const text =
-      agents.length === 0
-        ? `No agent can be started${where}.`
-        : agents
-            .map(
-              (item) =>
-                `${item.id}: ${item.name} (${item.harness}), ${item.status}` +
-                (item.is_you ? ', current account (used when agent is omitted)' : '') +
-                (item.default_model
-                  ? `; default model ${item.default_model} (omit model to follow the Bot)`
-                  : '') +
-                (item.modes.length > 0 ? `; modes ${item.modes.map((m) => m.id).join(', ')}` : '') +
-                (item.models
-                  ? `; models ${modelsText(item.models)}`
-                  : item.efforts
-                    ? `; efforts ${item.efforts.join(', ')}`
-                    : '') +
-                (item.service_tiers && item.service_tiers.length > 0
-                  ? `; service_tiers ${item.service_tiers
-                      .map((tier) =>
-                        tier.name !== tier.id ? `${tier.id} (${tier.name})` : tier.id,
-                      )
-                      .join(', ')}`
-                  : '') +
-                ('limits' in item ? `; limits ${item.limits.map(limitText).join(', ')}` : ''),
-            )
-            .join('\n')
-    const header = hostLabel ? `Agents on "${hostLabel}":\n${text}` : text
-    const body = roleLines.length > 0 ? `${header}\nRoles:\n${roleLines.join('\n')}` : header
-    return result(note ? `${body}\n${note}` : body, {
-      agents,
-      roles,
-      ...(note ? { limits_note: note } : {}),
     })
   }
 
@@ -1305,6 +1250,23 @@ export class SessionTools {
     return 'cross-scope'
   }
 
+  /** How far a session the caller starts or switches may go. */
+  private async standing(
+    caller: Caller,
+    agentId: AgentId,
+    target?: StandingTarget,
+  ): Promise<Standing> {
+    const pluginId = callingPlugin(caller)
+    if (pluginId !== null) {
+      const at = target ?? { projectPath: caller.project }
+      return pluginStanding(this.deps.plugins?.(), pluginId, agentId, at)
+    }
+    return {
+      starter: this.deps.starterRank(caller.sessionId),
+      scope: this.scopeOf(caller, target),
+    }
+  }
+
   private allowsFullAccess(agentId: AgentId): boolean {
     if (this.deps.offersFullAccess) return this.deps.offersFullAccess(agentId)
     return harnessOf(agentId) === 'claude-code' ? allowsClaudeBypass() : true
@@ -1312,9 +1274,8 @@ export class SessionTools {
 
   private async modesOf(
     agentId: AgentId,
-    starter: ModeRank | null,
     caller: Caller,
-    scope: StartedScope,
+    { starter, scope }: Standing,
   ): Promise<{ id: string; name: string; description: string }[]> {
     const harness = harnessOf(agentId)
     if (!this.isRankedTarget(harness)) {
@@ -1343,14 +1304,19 @@ export class SessionTools {
     caller: Caller,
     agentId: AgentId,
     wanted: string,
-    scope: StartedScope,
+    { starter, scope }: Standing,
   ): Promise<string> {
     const harness = harnessOf(agentId)
     if (!this.isRankedTarget(harness)) return ' That is narrower than asked.'
     const asked = modeRank(harness, wanted) ?? 1
     const reasons: string[] = []
-    const starter = this.deps.starterRank(caller.sessionId)
-    if (starter !== null && starter < asked) reasons.push('your own mode allows no wider')
+    if (starter !== null && starter < asked) {
+      reasons.push(
+        callingPlugin(caller) === null
+          ? 'your own mode allows no wider'
+          : `the mode ${pastCeiling(caller, starter)}`,
+      )
+    }
     const inherits = scope === 'same-scope'
     if (!inherits) {
       if (asked === FULL_ACCESS_RANK) {
@@ -1384,8 +1350,8 @@ export class SessionTools {
   private async resolveWantedMode(
     agentId: AgentId,
     value: string,
-    starter: ModeRank | null,
-    scope: StartedScope,
+    { starter, scope }: Standing,
+    caller: Caller,
   ): Promise<
     { kind: 'ranked'; mode: string } | { kind: 'unranked'; optionId: string; value: string }
   > {
@@ -1424,7 +1390,7 @@ export class SessionTools {
       if (!unrankedModeAllowed(matched.id, ceiling)) {
         throw new SessionToolError(
           'not_allowed',
-          `${name} mode ${matched.id} exceeds your session's permission ceiling. ` +
+          `${name} mode ${matched.id} ${pastCeiling(caller, ceiling)}. ` +
             'list_agents gives the modes you can choose.',
         )
       }
@@ -1553,8 +1519,8 @@ export class SessionTools {
         sessionActiveWork(session, remoteMeta ? undefined : this.localWork(session.id)),
       ]),
     )
-    const sessions = listed.map((session) =>
-      infoOf(
+    const sessions = listed.map((session) => ({
+      ...infoOf(
         session,
         ownerId,
         undefined,
@@ -1565,7 +1531,8 @@ export class SessionTools {
         undefined,
         activeWorkById.get(session.id),
       ),
-    )
+      ...pinnedInfo(session),
+    }))
     const scopeSuffix = remoteMeta
       ? ` on "${remoteMeta.hostName}"`
       : showProject
@@ -1696,7 +1663,7 @@ export class SessionTools {
         : ''
     const header =
       `${titleOf(session)} (id: ${session.id}, agent: ${session.agentId}${hostSuffix}), ` +
-      `${toolStatus(session.status)}${waitSuffix}${session.archived ? ', archived' : ''}` +
+      `${toolStatus(session.status)}${waitSuffix}${session.pinned ? ', pinned' : ''}${session.archived ? ', archived' : ''}` +
       `${resolvedMode.text}${choicesText(choices)}${worktreeText(session)}${contextSuffix}, updated ${iso(session.updatedAt)}.` +
       `${activeWorkSuffix}${errorSuffix}${worktreeSuffix}`
     let text = header
@@ -1732,6 +1699,7 @@ export class SessionTools {
         resolvedMode,
         activeWork,
       ),
+      ...pinnedInfo(session),
       ...(selfContextUsage !== undefined ? { context_usage: selfContextUsage } : {}),
       ...(slice !== null
         ? {
@@ -2786,7 +2754,7 @@ export class SessionTools {
     const ownerId = this.ownerId(caller)
     const external = caller.external !== undefined
     const prompt = text(o, 'prompt')
-    const value = o.title === undefined || o.title === null ? undefined : title(o)
+    const value = omitted(o.title) ? undefined : title(o)
     const asked = agent(o)
     const pick: StartPick = {
       model: option(o, 'model'),
@@ -2907,6 +2875,7 @@ export class SessionTools {
         ...(retryOf ? { retryOf } : {}),
         ...(after ? { after } : {}),
         ...(replaces ? { replaces } : {}),
+        report: explicitReport !== false,
       })
     }
     if (retryOf) {
@@ -2964,7 +2933,11 @@ export class SessionTools {
         if (check.ok) replaceableLocalIds.add(check.session.id)
       }
     }
-    const startSlot = detach ? null : await this.reserveStartSlot(ownerId, replaceableLocalIds)
+    // How many sessions a plugin may have is set on its page, and counted before its call gets here.
+    const startSlot =
+      detach || callingPlugin(caller) !== null
+        ? null
+        : await this.reserveStartSlot(ownerId, replaceableLocalIds)
 
     if (remoteHost && remoteHost.hostId) {
       try {
@@ -3023,8 +2996,8 @@ export class SessionTools {
           targetProjectPath = caller.project
         } else {
           throw invalid(
-            'project is required when calling start_session from external MCP without a project ' +
-              'directory. Pass a registered project path or name from list_targets, or null for a ' +
+            'project is required when start_session is called without a project of its own. ' +
+              'Pass a registered project path or name from list_targets, or null for a ' +
               'no-project scratch session.',
           )
         }
@@ -3080,10 +3053,10 @@ export class SessionTools {
           : await this.resolveWantedMode(
               target,
               rawWantedMode,
-              this.deps.starterRank(caller.sessionId),
-              this.scopeOf(caller, {
+              await this.standing(caller, target, {
                 projectPath: targetProjectPath === undefined ? caller.project : targetProjectPath,
               }),
+              caller,
             )
       wanted = resolvedWanted?.kind === 'ranked' ? resolvedWanted.mode : undefined
       const carried = external ? {} : this.deps.carried(caller.sessionId, target)
@@ -3151,10 +3124,16 @@ export class SessionTools {
     if (!session) throw notFound(started)
     const current = await this.deps.mode(started)
     const choices = await this.deps.choices(started)
-    const scope = this.scopeOf(caller, { projectPath: session.projectPath })
     const lowered = wanted !== undefined && current !== null && current.id !== wanted
     const loweredNote =
-      lowered && wanted !== undefined ? await this.loweredText(caller, target, wanted, scope) : ''
+      lowered && wanted !== undefined
+        ? await this.loweredText(
+            caller,
+            target,
+            wanted,
+            await this.standing(caller, target, { projectPath: session.projectPath }),
+          )
+        : ''
     const held = this.deps.held(started)
     const replaced = await this.archiveReplacedSubsessions(caller, ownerId, replaces, started, null)
     const targetProject = session.projectOwner ?? session.projectPath
@@ -3284,6 +3263,7 @@ export class SessionTools {
       retryOf?: string
       after?: string
       replaces?: string[]
+      report: boolean
     },
   ): Promise<CallToolResult> {
     let targetHost: HostBridgeTarget
@@ -3486,7 +3466,7 @@ export class SessionTools {
         resolvedRoleRef = params.roleRef
       }
     }
-    const dispatchTitle = params.title ?? params.prompt.replace(/\s+/g, ' ').trim().slice(0, 80)
+    const dispatchTitle = params.title ?? cutText(params.prompt.replace(/\s+/g, ' ').trim(), 80)
     const outcome = await this.deps.botDispatch!({
       botId,
       hostId: targetHost.hostId,
@@ -3511,6 +3491,7 @@ export class SessionTools {
       ...(params.fromFolderWork ? { fromFolderWork: true as const } : {}),
       ...(params.retryOf ? { retryOf: params.retryOf } : {}),
       ...(params.after ? { after: params.after } : {}),
+      ...(params.report ? {} : { report: false as const }),
     })
     if (outcome.status === 'failed') {
       throw new SessionToolError(
@@ -3535,14 +3516,7 @@ export class SessionTools {
         ` The user can allow it on "${outcome.targetHostName}" with the switch "Let Bots work on the current branch" in Project settings > Worktree settings (off by default; a computer that is offline or runs an older Kettu counts as off).` +
         ' Otherwise, to run directly in the project folder, use a read-only grant, an authorized extra folder, or a regular user session.'
       : ''
-    const baseMessage =
-      outcome.status === 'waiting_host'
-        ? `Target computer "${outcome.targetHostName}" is offline. Saved request ${outcome.requestId} for "${dispatchTitle}" on ${targetPlace} as waiting for the computer: it starts by itself once the computer is back online, or expires if it is not back within 24 hours, and the user is notified once at each. Kettu will report back when it finishes.`
-        : outcome.status === 'queued' && outcome.waitsFor
-          ? `Queued request ${outcome.requestId} for "${dispatchTitle}" on ${outcome.targetHostName} / ${targetPlace}; it starts once request ${outcome.waitsFor} is done, and fails if that is not done. Kettu will report back when it finishes.`
-          : outcome.status === 'queued'
-            ? `Concurrency limit reached. Queued request ${outcome.requestId} for "${dispatchTitle}" on ${outcome.targetHostName} / ${targetPlace}.`
-            : `Started "${dispatchTitle}" (id: ${sessionId}, request: ${outcome.requestId}) on "${outcome.targetHostName}" / ${targetPlace}. Kettu will report back when it finishes.`
+    const baseMessage = botWorkStarted(outcome, dispatchTitle, targetPlace, params.report)
     const replaced = await this.archiveReplacedSubsessions(
       caller,
       this.ownerId(caller),
@@ -3699,8 +3673,9 @@ export class SessionTools {
     // Permission mode: honor explicit mode within caller ceiling and target capabilities;
     // when omitted, inherit the caller's effective permission tier (including Full access).
     let resolvedMode: ToolMode | null = null
-    const scope = this.scopeOf(caller, { hostId: remoteHost.hostId })
-    const starter = this.deps.starterRank(caller.sessionId)
+    const { starter, scope } = await this.standing(caller, chosenAgent.id, {
+      hostId: remoteHost.hostId,
+    })
     const rankedTarget = this.isRankedTarget(targetHarness, chosenAgent)
     const allowRemoteFull = scope === 'same-scope' && chosenAgent.offersFullAccess
     const remoteCeiling: ModeRank =
@@ -3732,7 +3707,7 @@ export class SessionTools {
         if (!unrankedModeAllowed(matched.id, unrankedCap)) {
           throw new SessionToolError(
             'not_allowed',
-            `${chosenAgent.name} on "${remoteHost.name}" mode ${matched.id} exceeds your session's permission ceiling.`,
+            `${chosenAgent.name} on "${remoteHost.name}" mode ${matched.id} ${pastCeiling(caller, unrankedCap)}.`,
           )
         }
         options.mode = matched.id
@@ -3763,9 +3738,16 @@ export class SessionTools {
         remotePermissionMode = workflowPermissionForRank(modeRank(targetHarness, effective) ?? 1)
       }
     } else if (rankedTarget && (starter !== null || params.detach)) {
-      const inherited = inheritedMode(targetHarness, remoteCeiling, {
-        allowFullAccess: allowRemoteFull,
-      })
+      // A plugin's session starts as the user's own would there; an agent's, as the agent works.
+      const inherited =
+        callingPlugin(caller) === null
+          ? inheritedMode(targetHarness, remoteCeiling, { allowFullAccess: allowRemoteFull })
+          : startedMode(
+              targetHarness,
+              chosenAgent.startMode ?? defaultMode(targetHarness),
+              remoteCeiling,
+              { allowFullAccess: allowRemoteFull },
+            )
       if (starter !== null) {
         options.mode = inherited
         resolvedMode = { id: inherited, name: modeLabel(targetHarness, inherited).name }
@@ -4085,8 +4067,14 @@ export class SessionTools {
         !bot && (!botId || remoteOrigin === 'bot_work' || remoteOrigin === undefined)
       const sendTo = async (sid: string, activeBot?: FromBot): Promise<ToolDelivery> => {
         const rearmed = shouldRearm ? await this.deps.rearmBotWork?.(remoteHost.hostId, sid) : null
-        const reportFlag =
-          this.deps.botReportsWorkTo?.(remoteHost.hostId, sid, ownerId) === true ? false : reported
+        const reportFlag = followUpReport(
+          this.deps,
+          remoteHost.hostId,
+          sid,
+          ownerId,
+          reported,
+          rearmed,
+        )
         const useNow = activeBot ? urgent && ownerDirect && activeBot.level !== 'read' : urgent
         const attributedBot = activeBot ?? ownWorkBot
         try {
@@ -4172,7 +4160,7 @@ export class SessionTools {
       throw notAllowed('You cannot send a message to your own session.')
     }
     if (session.origin === 'bot_main') {
-      throw notAllowed('Use handoff_to_bot instead of sending directly to a Bot main conversation.')
+      throw notAllowed(botChatRefusal(this.deps.canHandOff?.(caller.sessionId) === true))
     }
     if (session.origin === 'bot_work' && this.deps.handoffFollowUp) {
       let delivery: ToolDelivery | null
@@ -4222,11 +4210,9 @@ export class SessionTools {
         const rearmed = isCollaborativeOwnWork
           ? await this.deps.rearmBotWork?.(null, session.id)
           : null
-        const botReportFlag =
-          isCollaborativeOwnWork &&
-          this.deps.botReportsWorkTo?.(null, session.id, caller.sessionId) === true
-            ? false
-            : reported
+        const botReportFlag = isCollaborativeOwnWork
+          ? followUpReport(this.deps, null, session.id, caller.sessionId, reported, rearmed)
+          : reported
         const sendBotMessage = async (activeLevel: BotGrantLevel) => {
           const bot = this.fromBot(botId, activeLevel)
           const from: FromSession = {
@@ -4285,9 +4271,8 @@ export class SessionTools {
     const rearmed =
       session.origin === 'bot_work' ? await this.deps.rearmBotWork?.(null, session.id) : null
     const localReportFlag =
-      session.origin === 'bot_work' &&
-      this.deps.botReportsWorkTo?.(null, session.id, ownerId) === true
-        ? false
+      session.origin === 'bot_work'
+        ? followUpReport(this.deps, null, session.id, ownerId, reported, rearmed)
         : reported
     const ownWorkBot =
       botId && session.origin === 'bot_work' && session.botId === botId
@@ -4342,7 +4327,7 @@ export class SessionTools {
     }
     const rawWantedMode = mode(o)
     const summarize = summarizeArg(o)
-    const followUpText = o.text === undefined || o.text === null ? undefined : text(o, 'text')
+    const followUpText = omitted(o.text) ? undefined : text(o, 'text')
     const reported = external ? false : report(o)
 
     if (
@@ -4461,8 +4446,10 @@ export class SessionTools {
       this.deps.agentLabel?.(targetAgentId) ??
       targetAgentId
 
-    const scope = this.scopeOf(caller, { projectPath: session.projectPath })
-    const callerStarter = this.deps.starterRank(caller.sessionId)
+    const { starter: callerStarter, scope } = await this.standing(caller, targetAgentId, {
+      projectPath: session.projectPath,
+      sessionId: session.id,
+    })
     const botGrantRank: ModeRank | null =
       effectiveBotGrant !== null ? ((grantLevelRank(effectiveBotGrant) + 1) as ModeRank) : null
     const baseCeiling: ModeRank = targetRanked
@@ -4489,29 +4476,35 @@ export class SessionTools {
       const resolved = await this.resolveWantedMode(
         targetAgentId,
         rawWantedMode,
-        botGrantRank !== null
-          ? callerStarter !== null
-            ? (Math.min(callerStarter, botGrantRank) as ModeRank)
-            : botGrantRank
-          : callerStarter,
-        scope,
+        {
+          starter:
+            botGrantRank !== null
+              ? callerStarter !== null
+                ? (Math.min(callerStarter, botGrantRank) as ModeRank)
+                : botGrantRank
+              : callerStarter,
+          scope,
+        },
+        caller,
       )
       if (resolved.kind === 'ranked') {
         const allowed = startableModes(targetHarness as RankedHarness, effectiveCeiling, {
           allowFullAccess,
         })
         if (!allowed.includes(resolved.mode)) {
+          const rank = modeRank(targetHarness as RankedHarness, resolved.mode) ?? 1
           const reason =
-            botGrantRank !== null &&
-            (modeRank(targetHarness as RankedHarness, resolved.mode) ?? 1) > botGrantRank
+            botGrantRank !== null && rank > botGrantRank
               ? `exceeds this Bot's ${LEVEL_NAMES[effectiveBotGrant!]} grant ceiling`
-              : scope !== 'same-scope' &&
-                  modeRank(targetHarness as RankedHarness, resolved.mode) === FULL_ACCESS_RANK
-                ? 'full access is not allowed across this scope'
-                : !allowFullAccess &&
+              : callingPlugin(caller) !== null && rank > effectiveCeiling
+                ? pastCeiling(caller, effectiveCeiling)
+                : scope !== 'same-scope' &&
                     modeRank(targetHarness as RankedHarness, resolved.mode) === FULL_ACCESS_RANK
-                  ? `${targetAgentName} does not offer full access in this environment`
-                  : "exceeds your session's permission ceiling"
+                  ? 'full access is not allowed across this scope'
+                  : !allowFullAccess &&
+                      modeRank(targetHarness as RankedHarness, resolved.mode) === FULL_ACCESS_RANK
+                    ? `${targetAgentName} does not offer full access in this environment`
+                    : "exceeds your session's permission ceiling"
           throw notAllowed(
             `${targetAgentName} mode ${resolved.mode} cannot be set here: ${reason}.`,
           )
@@ -4520,7 +4513,7 @@ export class SessionTools {
       } else {
         if (!unrankedModeAllowed(resolved.value, effectiveCeiling)) {
           throw notAllowed(
-            `${targetAgentName} mode ${resolved.value} exceeds your session's permission ceiling.`,
+            `${targetAgentName} mode ${resolved.value} ${pastCeiling(caller, effectiveCeiling)}.`,
           )
         }
         unrankedModeEntry = { optionId: resolved.optionId, value: resolved.value }
@@ -4593,9 +4586,8 @@ export class SessionTools {
         rearmed = (await this.deps.rearmBotWork?.(null, session.id)) ?? null
       }
       const localReportFlag =
-        session.origin === 'bot_work' &&
-        this.deps.botReportsWorkTo?.(null, session.id, ownerId) === true
-          ? false
+        session.origin === 'bot_work'
+          ? followUpReport(this.deps, null, session.id, ownerId, reported, rearmed)
           : reported
       ownWorkBot =
         botId && session.origin === 'bot_work' && session.botId === botId
@@ -4779,11 +4771,10 @@ export class SessionTools {
     if ('error' in picked) throw invalid(picked.error)
     const options: Record<string, string | boolean> = { ...picked.options }
 
-    const scope = this.scopeOf(caller, {
+    const { starter: callerStarter, scope } = await this.standing(caller, chosenAgent.id, {
       projectPath: remoteSession.projectPath,
       hostId: remoteHost.hostId,
     })
-    const callerStarter = this.deps.starterRank(caller.sessionId)
     const botGrantRank: ModeRank | null =
       effectiveBotGrant !== null ? ((grantLevelRank(effectiveBotGrant) + 1) as ModeRank) : null
     const baseCeiling: ModeRank = targetRanked
@@ -4822,7 +4813,7 @@ export class SessionTools {
         }
         if (!unrankedModeAllowed(matched.id, effectiveCeiling)) {
           throw notAllowed(
-            `${chosenAgent.name} on "${remoteHost.name}" mode ${matched.id} exceeds your session's permission ceiling.`,
+            `${chosenAgent.name} on "${remoteHost.name}" mode ${matched.id} ${pastCeiling(caller, effectiveCeiling)}.`,
           )
         }
         options.mode = matched.id
@@ -4838,14 +4829,17 @@ export class SessionTools {
           allowFullAccess: allowRemoteFull,
         })
         if (!allowed.includes(normalized)) {
+          const rank = modeRank(targetHarness, normalized) ?? 1
           const reason =
-            botGrantRank !== null && (modeRank(targetHarness, normalized) ?? 1) > botGrantRank
+            botGrantRank !== null && rank > botGrantRank
               ? `exceeds this Bot's ${LEVEL_NAMES[effectiveBotGrant!]} grant ceiling`
-              : scope !== 'same-scope' && modeRank(targetHarness, normalized) === FULL_ACCESS_RANK
-                ? 'full access is not allowed across this scope'
-                : !allowRemoteFull && modeRank(targetHarness, normalized) === FULL_ACCESS_RANK
-                  ? `${chosenAgent.name} on "${remoteHost.name}" does not offer full access`
-                  : "exceeds your session's permission ceiling"
+              : callingPlugin(caller) !== null && rank > effectiveCeiling
+                ? pastCeiling(caller, effectiveCeiling)
+                : scope !== 'same-scope' && modeRank(targetHarness, normalized) === FULL_ACCESS_RANK
+                  ? 'full access is not allowed across this scope'
+                  : !allowRemoteFull && modeRank(targetHarness, normalized) === FULL_ACCESS_RANK
+                    ? `${chosenAgent.name} on "${remoteHost.name}" does not offer full access`
+                    : "exceeds your session's permission ceiling"
           throw notAllowed(
             `${chosenAgent.name} on "${remoteHost.name}" mode ${normalized} cannot be set here: ${reason}.`,
           )
@@ -5135,7 +5129,7 @@ export class SessionTools {
         mapHostError(error)
       }
       const stoppedIds = [targetId, ...outcome.stoppedSessions.map((item) => item.id)]
-      await this.deps.finishStop?.({
+      const work = await this.deps.finishStop?.({
         ...(stopId !== undefined ? { stopId } : {}),
         callerSessionId: ownerId,
         targetHostId: remoteHost.hostId,
@@ -5155,7 +5149,7 @@ export class SessionTools {
         updatedTitle,
         updatedStatus,
         cascade,
-        outcome,
+        work ? withRemoteStops(outcome, work) : outcome,
         remoteHost.name,
       )
     }
@@ -5180,13 +5174,17 @@ export class SessionTools {
     })
     let outcome: ToolStopResult
     try {
-      outcome = await this.deps.stop(session.id, cascade)
+      outcome = botId
+        ? await this.deps.stop(session.id, cascade, (item) =>
+            this.remoteStopRefusal(caller, botId, item),
+          )
+        : await this.deps.stop(session.id, cascade)
     } catch (error) {
       if (stopId !== undefined) this.deps.cancelStop?.(stopId)
       throw error
     }
     const stoppedIds = [session.id, ...outcome.stoppedSessions.map((item) => item.id)]
-    await this.deps.finishStop?.({
+    const work = await this.deps.finishStop?.({
       ...(stopId !== undefined ? { stopId } : {}),
       callerSessionId: ownerId,
       targetHostId: null,
@@ -5200,8 +5198,30 @@ export class SessionTools {
       titleOf(updated),
       toolStatus(updated.status),
       cascade,
-      outcome,
+      work ? withRemoteStops(outcome, work) : outcome,
     )
+  }
+
+  /**
+   * Why a Bot may not stop a session on another computer along with the one that started it: it
+   * needs the same access there as to stop it by itself, but a cascade never asks the user for it.
+   */
+  private async remoteStopRefusal(
+    caller: Caller,
+    botId: string,
+    item: RemoteStoppedSession,
+  ): Promise<string | null> {
+    const host = await this.deps.dispatcher!.resolveHost(item.hostId)
+    const { session } = await this.inspectForBot(host, item.id, caller)
+    const reach = botReach(session, botId)
+    if (reach === 'own') return null
+    const level =
+      reach === 'user' && this.isOwnerDirectBot(caller)
+        ? this.botLevelFor(caller, session, host)
+        : null
+    return level === null || level === 'read'
+      ? 'This Bot has no access to manage sessions in that project.'
+      : null
   }
 
   private formatStopResult(
@@ -5213,6 +5233,8 @@ export class SessionTools {
     hostName?: string,
   ): CallToolResult {
     const label = hostName ? `"${title}" (id: ${id} on "${hostName}")` : `"${title}" (id: ${id})`
+    const remoteStopped = outcome.remoteStopped ?? []
+    const remoteFailed = outcome.remoteFailed ?? []
     const summaryParts: string[] = []
     if (outcome.stoppedTurn) summaryParts.push('stopped its active turn')
     if (outcome.clearedQueue > 0) {
@@ -5236,11 +5258,29 @@ export class SessionTools {
           `(${outcome.stoppedTasks.map((name) => `"${name}"`).join(', ')})`,
       )
     }
+    if (remoteStopped.length > 0) {
+      summaryParts.push(
+        `stopped ${count(remoteStopped.length, 'session', 'sessions')} on other computers ` +
+          `(${remoteStopped.map((item) => `"${item.title}" [${item.id} on "${item.hostName}"]`).join(', ')})`,
+      )
+    }
+    const failed =
+      remoteFailed.length > 0
+        ? ` NOT stopped, and Kettu will not try again: ${remoteFailed
+            .map((item) => `"${item.title}" [${item.id} on "${item.hostName}"]: ${item.reason}`)
+            .join('; ')}`
+        : ''
     const message =
       outcome.alreadyIdle || summaryParts.length === 0
         ? `${label} was already idle (status: ${status}; cascade: ${cascade ? 'on' : 'off'}).`
         : `Stopped ${label} (status: ${status}; cascade: ${cascade ? 'on' : 'off'}): ${summaryParts.join('; ')}.`
-    return result(message, {
+    const elsewhere = ({ id, title, hostId, hostName }: RemoteStoppedSession) => ({
+      id,
+      title,
+      host_id: hostId,
+      host_name: hostName,
+    })
+    return result(`${message}${failed}`, {
       id,
       title,
       status,
@@ -5248,7 +5288,15 @@ export class SessionTools {
       stopped_turn: outcome.stoppedTurn,
       cleared_queue: outcome.clearedQueue,
       stopped_subagents: outcome.stoppedSubagents,
-      stopped_sessions: outcome.stoppedSessions,
+      stopped_sessions: [...outcome.stoppedSessions, ...remoteStopped.map(elsewhere)],
+      ...(remoteFailed.length > 0
+        ? {
+            failed_sessions: remoteFailed.map((item) => ({
+              ...elsewhere(item),
+              reason: item.reason,
+            })),
+          }
+        : {}),
       stopped_tasks: outcome.stoppedTasks,
       already_idle: outcome.alreadyIdle,
     })

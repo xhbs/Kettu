@@ -79,7 +79,6 @@ import {
   isFontFamilyName,
   isLinkSite,
   isSessionTitleConstraints,
-  isSidebarPage,
   isToolbarHiddenList,
   isToolbarItemList,
   isToolbarPartition,
@@ -137,6 +136,7 @@ import {
   ZOOM_PERCENT_MIN,
   DEFAULT_AGENT_UNSET,
 } from '@shared/settings'
+import { isSidebarOrder, isSidebarPageList } from '@shared/sidebar-pages'
 import { isComputerApp, isStopShortcut } from '@shared/computer-use'
 import { REMOTE_DESKTOP_QUALITIES } from '@shared/remote-desktop'
 import { sanitizeHostWorkspaces, validateHostWorkspaces } from '@shared/host-workspaces'
@@ -184,6 +184,8 @@ import {
   DEFAULT_BOT_GLOBAL_SETTINGS,
 } from '@shared/bots'
 import { isOwnRelayId, isRelayRoutingMode, MAX_REGIONS, relayOrigin } from '@shared/remote/relay'
+import { isPluginNoticeChoices, readPluginNoticeChoices } from '@shared/plugin-notice-choices'
+import { isPluginSlotChoices, readPluginSlotChoices } from '@shared/plugin-slot-key'
 import { isTrayWidgetList, readTrayWidgets } from '@shared/tray-widgets'
 import {
   isRegionId,
@@ -408,6 +410,18 @@ const isThemeMix: Check = (value, path) => {
   return null
 }
 
+const isThemeComponents: Check = (value, path) => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return `"${path}" must be an object`
+  }
+  // A part this version does not know stays, for the versions that do.
+  for (const [part, choice] of Object.entries(value)) {
+    const problem = isThemeId(choice, `${path}.${part}`)
+    if (problem) return problem
+  }
+  return null
+}
+
 const isAppIconChoice: Check = (value, path) =>
   normalizeAppIcon(value) !== null
     ? null
@@ -584,15 +598,23 @@ const PAGES_LIST = SIDEBAR_PAGES.map((page) => JSON.stringify(page)).join(', ')
 
 /** Pages of the sidebar, each at most once. */
 const isSidebarPages: Check = (value, path) =>
-  Array.isArray(value) && value.every(isSidebarPage) && new Set(value).size === value.length
+  isSidebarPageList(value)
     ? null
-    : `"${path}" must list pages of ${PAGES_LIST}, each at most once`
+    : `"${path}" must list pages of ${PAGES_LIST} or of plugins, each at most once`
 
-/** The sidebar's order: every page once. */
-const isSidebarOrder: Check = (value, path) =>
-  isSidebarPages(value, path) === null && (value as unknown[]).length === SIDEBAR_PAGES.length
+/** The sidebar's order: every page of Kettu's once, and plugins' anywhere between them. */
+const isOrder: Check = (value, path) =>
+  isSidebarOrder(value) ? null : `"${path}" must list each of ${PAGES_LIST} once`
+
+/** By entry of a plugin, whether the user has it shown. */
+const isPluginSlots: Check = (value, path) =>
+  isPluginSlotChoices(value)
     ? null
-    : `"${path}" must list each of ${PAGES_LIST} once`
+    : `"${path}" must say true or false for entries of plugins, by name`
+
+/** By kind of a plugin's notifications, how it shows. */
+const isPluginKinds: Check = (value, path) =>
+  isPluginNoticeChoices(value) ? null : `"${path}" must hold a sound and when for kinds, by name`
 
 /** Menu bar panel widgets: valid { kind, size } items, each kind at most once. */
 const isTrayWidgets: Check = (value, path) =>
@@ -606,12 +628,12 @@ const TOOLBAR_HIDEABLE_LIST = TOOLBAR_HIDEABLE_ITEMS.map((item) => JSON.stringif
 const isToolbarItems: Check = (value, path) =>
   isToolbarItemList(value)
     ? null
-    : `"${path}" must list items of ${TOOLBAR_LIST}, each at most once`
+    : `"${path}" must list items of ${TOOLBAR_LIST} or of plugins, each at most once`
 
 const isToolbarHidden: Check = (value, path) =>
   isToolbarHiddenList(value)
     ? null
-    : `"${path}" must list items of ${TOOLBAR_HIDEABLE_LIST}, each at most once`
+    : `"${path}" must list items of ${TOOLBAR_HIDEABLE_LIST} or of plugins, each at most once`
 
 const TOOLBAR_APPEARANCE_KEYS = new Set(['toolbarLeft', 'toolbarRight', 'toolbarHidden'])
 
@@ -712,8 +734,10 @@ const LENIENT_FIELDS: Partial<Record<FieldSection, Record<string, (value: unknow
     sidebarStyle: readSidebarStyle,
     sidebarOrder: readSidebarOrder,
     sidebarHidden: readSidebarPages,
+    pluginSlots: readPluginSlotChoices,
     trayWidgets: readTrayWidgets,
   },
+  notifications: { pluginKinds: readPluginNoticeChoices },
   usage: {
     indicators: readUsageIndicators,
     disabledLogAgents: readDisabledLogAgents,
@@ -871,6 +895,7 @@ const SECTION_FIELDS = {
     confirmQuitWhileRunning: isBoolean,
     openAtLogin: isBoolean,
     background: isBoolean,
+    minimizeOnClose: isBoolean,
     trayIcon: isBoolean,
     sessionTitles: isBoolean,
     promptSuggestions: isBoolean,
@@ -920,12 +945,15 @@ const SECTION_FIELDS = {
     theme: oneOf('system', 'light', 'dark'),
     colorTheme: isThemeId,
     themeMix: isThemeMix,
+    themeComponents: isThemeComponents,
+    trustInKettuLook: isBoolean,
     appIcon: isAppIconChoice,
     macSyncAppBundleIcon: isBoolean,
     trayIconStyle: isTrayIconStyleChoice,
     trayIconColor: isTrayIconColorChoice,
     effortStyle: oneOf(...EFFORT_STYLES),
     effortGlow: isBoolean,
+    effortTranslated: isBoolean,
     uiSize: isUiSizeChoice,
     textSize: isTextSizeChoice,
     codeSize: isCodeSizeChoice,
@@ -945,8 +973,9 @@ const SECTION_FIELDS = {
     sidebarArrangement: oneOf(...SIDEBAR_ARRANGEMENTS),
     projectSort: oneOf(...PROJECT_SORT_MODES),
     thisComputerName: oneOf(...THIS_COMPUTER_NAMES),
-    sidebarOrder: isSidebarOrder,
+    sidebarOrder: isOrder,
     sidebarHidden: isSidebarPages,
+    pluginSlots: isPluginSlots,
     toolbarLeft: isToolbarItems,
     toolbarRight: isToolbarItems,
     toolbarHidden: isToolbarHidden,
@@ -961,6 +990,8 @@ const SECTION_FIELDS = {
     botWork: isBoolean,
     updates: isBoolean,
     planLimits: isBoolean,
+    plugins: isBoolean,
+    pluginKinds: isPluginKinds,
     sound: isBoolean,
     soundTiming: oneOf(...NOTIFICATION_SOUND_TIMINGS),
     sounds: isNotificationSoundMap,
@@ -1042,6 +1073,7 @@ const SECTION_FIELDS = {
     defaultQuality: oneOf(...REMOTE_DESKTOP_QUALITIES),
     autoLockOnDisconnect: isBoolean,
     smartModifierMap: isBoolean,
+    shareClipboard: isBoolean,
   },
   shortcuts: {
     overrides: isShortcutOverrides,
@@ -2661,7 +2693,8 @@ export function validateSettingsPatch(raw: unknown): SettingsPatch {
 }
 
 /**
- * Devices reach the computer only while Kettu runs, so remote access keeps it in the background.
+ * Devices reach the computer only while Kettu runs, so remote access keeps it in the background:
+ * here on macOS, and in `closeBehavior` elsewhere, which leaves the user's own choice saved.
  * Without the relay they reach it only directly, so direct connections stay on then; with it they
  * keep the owner's choice, and the hosts hold them on while this computer is not signed in.
  */
@@ -2670,7 +2703,7 @@ function holdForRemote(
   edit?: <K extends keyof SettingsFile>(section: K) => SettingsFile[K],
 ): void {
   if (!settings.remote.enabled) return
-  if (!settings.general.background) {
+  if (process.platform === 'darwin' && !settings.general.background) {
     ;(edit ? edit('general') : settings.general).background = true
   }
   const hasCloud =
@@ -3369,6 +3402,9 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
   if (raw.usageLogsVersion !== undefined && raw.usageLogsVersion !== 1) {
     problems.push('"usageLogsVersion" must be 1')
   }
+  if (Array.isArray(raw.projectMoves)) {
+    settings.projectMoves = raw.projectMoves.filter((id) => typeof id === 'string')
+  }
   for (const section of FIELD_SECTIONS) {
     const value = raw[section]
     if (value === undefined) continue
@@ -3412,7 +3448,9 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
         continue
       }
       const lenient = LENIENT_FIELDS[section]?.[key]
-      if (lenient && Array.isArray(value[key])) {
+      const keyed = key === 'pluginSlots' || key === 'pluginKinds'
+      const holds = Array.isArray(value[key]) || (keyed && isRecord(value[key]))
+      if (lenient && holds) {
         target[key] = lenient(value[key])
         continue
       }
@@ -4169,6 +4207,7 @@ const SETTINGS_MARKERS: ReadonlySet<string> = new Set([
   'remoteDirectVersion',
   'startedSessionsLimitsVersion',
   'usageLogsVersion',
+  'projectMoves',
 ])
 
 function isSection(key: keyof SettingsFile): key is SettingsSection {
@@ -4182,6 +4221,7 @@ export type SettingsSection = Exclude<
   | 'remoteDirectVersion'
   | 'startedSessionsLimitsVersion'
   | 'usageLogsVersion'
+  | 'projectMoves'
 >
 
 /** The sections whose values differ, so each consumer is told only about what it uses. */

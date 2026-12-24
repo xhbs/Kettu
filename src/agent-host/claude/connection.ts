@@ -15,7 +15,6 @@ import { canonicalClaudeModel } from '@shared/agents'
 import { carriedEffort, carriedLevel } from '@shared/effort'
 import { mcpCallOf } from '@shared/mcp-call'
 import type { Platform } from '@shared/platform'
-import { isTransientOrProxyNetworkError } from '../proxy-health'
 import type { ConfigOption, PendingElicitation, TokenTotals, ToolEntry } from '@shared/thread'
 import {
   AgentRequestError,
@@ -49,7 +48,6 @@ import {
 } from '../connection'
 import type { HostedContext } from '../driver'
 import { formFields, isWebUrl } from '../elicitation'
-import { hasQuotaOrRateLimitJsonError } from '../errors'
 import { deleteEnv, getEnv, type Env } from '../find-command'
 import { t } from '../i18n'
 import { frontmatter } from '../marketplace/frontmatter'
@@ -58,6 +56,7 @@ import {
   firstUserMessage,
   isPreambleSummaryTitle,
   mergeConfig,
+  renamedByMessage,
   repeatsFirstMessage,
   titleWithoutAhead,
   toolEntryId,
@@ -88,11 +87,13 @@ import {
   DEFAULT_EFFORT,
   DEFAULT_MODEL,
   defaultModeFromSettings,
+  EFFORT_ENV,
   effortLevelsForModel,
   modelInfo,
   OPTION_IDS,
   resolveListedModel,
   settingsModel,
+  startingEffort,
   type InheritedEffort,
   type SessionChoices,
 } from './config'
@@ -120,13 +121,19 @@ import {
   QUESTIONS_SKIPPED,
   REJECTED,
 } from './permissions'
+import { mcpPreToolUseMatcher, writeOptionHook } from './pre-tool-use'
 import { findClaudeTranscript } from '../prompt-cache'
+import { ReplayGate } from '../replay-pace'
+import { claudeRequestError, isProviderKeyError } from './request-errors'
+import { replayHistory } from './replay'
 import { lastRunningTotal } from './running-total'
 import { isOutsideStepAllowedPaths } from '../routines/scope'
 import { readSettings } from '../settings-file'
 import { applyEntrypoint, usesCustomClaudeEndpoint } from './entrypoint'
 import { removeFlagSettings, writeFlagSettings, writeMcpConfig } from './flag-settings'
 import { buildOfficialClaudeIsolationEnv } from '../providers/adapters'
+import { namedAsLaunched } from './model-rows'
+import { RESOURCE_NOT_FOUND, startsAsNew } from './no-history'
 import { folderHooks, heldEnv, heldHelpers } from './project-hooks'
 import { declaredServers } from './project-mcp'
 import {
@@ -151,6 +158,7 @@ import {
   transcriptRecords,
   type TranscriptRecord,
 } from './rewind'
+import { titleGivenByUser } from './title-source'
 import { TerminalCommands } from './terminal-commands'
 import { askedQuestions, toolView } from './tools'
 import type {
@@ -229,8 +237,6 @@ const AUTH_STATUS_MS = 10_000
 /** How long a context read waits for a query it just opened to connect its MCP servers. */
 const MCP_CONNECT_MS = 10_000
 const MCP_POLL_MS = 100
-/** JSON-RPC's code for a session the agent does not have, which the host reads. */
-const RESOURCE_NOT_FOUND = -32002
 const INVALID_PARAMS = -32602
 const USER_SOURCES: SettingSource[] = ['user', 'project', 'local']
 /** Minimal system prompt for hidden lightweight utility sessions (`titles`, summaries, drafts). */
@@ -257,10 +263,6 @@ function hiddenUserSettings(settings: Record<string, unknown>): Record<string, u
   }
   return picked
 }
-
-/** How Claude Code says a request failed for want of a sign-in. */
-const SIGN_IN_TEXT =
-  /please run \/login|not logged in|invalid api key|oauth token (has expired|revoked)|authentication_failed/i
 
 const CLAUDE_MODEL_ALIASES: ReadonlySet<string> = new Set([
   'default',
@@ -333,23 +335,6 @@ export function canUseClaudeGenerateSessionTitle(params: {
     if (candidate && !isRecognizedClaudeModel(candidate)) return false
   }
   return true
-}
-
-/**
- * Classifies whether a Claude Code turn error requires sign-in.
- * Checks structured JSON `type`/`code` for quota or rate-limit rejections first so HTTP 403
- * gateway quota errors (which the CLI may tag as `authentication_failed`) stay ordinary errors.
- */
-export function isClaudeSignInError(
-  failure: string | null,
-  text: string,
-  notice?: string | null,
-): boolean {
-  if (hasQuotaOrRateLimitJsonError(text)) return false
-  if (notice && notice !== text && hasQuotaOrRateLimitJsonError(notice)) return false
-  if (isTransientOrProxyNetworkError(text)) return false
-  if (notice && notice !== text && isTransientOrProxyNetworkError(notice)) return false
-  return failure === 'authentication_failed' || SIGN_IN_TEXT.test(text)
 }
 
 export interface TurnAssistantReply {
@@ -769,32 +754,10 @@ function claudeServers(servers: readonly McpServer[]): Record<string, McpServerC
   )
 }
 
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
 function toolInputRecord(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {}
-}
-
-/** Regex matcher scoping `PreToolUse` only to MCP servers with auto-allowed tools or Kettu's gateway. */
-function mcpPreToolUseMatcher(servers: readonly McpServer[]): string | null {
-  const names = [
-    ...new Set(
-      servers.flatMap((server) =>
-        server.type !== 'stdio' &&
-        ((server.autoAllow?.length ?? 0) > 0 || server.name === SERVICE_NAME)
-          ? [server.name]
-          : [],
-      ),
-    ),
-  ]
-  if (names.length === 0) return null
-  return names.length === 1
-    ? `^mcp__${escapeRegExp(names[0]!)}__`
-    : `^mcp__(?:${names.map(escapeRegExp).join('|')})__`
 }
 
 function errorText(error: unknown): string {
@@ -1048,6 +1011,7 @@ export class ClaudeConnection implements AgentConnection {
    */
   private readonly modelWindows = new Map<string, number>()
   private readonly targets = new Map<string, SessionTarget>()
+  private readonly gate = new ReplayGate(() => {})
   private readonly pending = new Map<string, Pending>()
   /** Prompts awaiting `ready()` by session id so `cancel()` aborts dispatch even across reopens. */
   private readonly pendingPrompts = new Map<string, PendingPrompt>()
@@ -1327,25 +1291,19 @@ export class ClaudeConnection implements AgentConnection {
     }
     const session = await this.open(sessionId, cwd, options, { resume: true })
     this.rememberUuids(session, history)
-    for (const delivery of session.mapper.replay(history)) this.deliver(delivery, true)
-    // Each subagent's history is its own, replayed into its session after its parent's.
-    for (const child of session.mapper.replayed) {
-      this.children.set(child.taskId, sessionId)
-      let messages: StoredMessage[] = []
-      try {
-        messages = await this.withConfigDir(() =>
-          sdk.getSubagentMessages(sessionId, child.taskId, { dir: cwd }),
-        )
-      } catch (error) {
-        this.context.hooks.log(
-          'warn',
-          `Could not read subagent ${child.taskId}: ${errorText(error)}`,
-        )
-      }
-      const mapper = new ClaudeMapper(child.taskId, cwd, undefined, this.plansFolder())
-      const prompter = { parentId: sessionId, messageId: child.toolUseId }
-      for (const delivery of mapper.replay(messages, prompter)) this.deliver(delivery, true)
+    const host = {
+      sessionId,
+      cwd,
+      plans: this.plansFolder(),
+      mapper: session.mapper,
+      deliver: (delivery: Delivery) => this.deliver(delivery, true),
+      child: (taskId: string) => void this.children.set(taskId, sessionId),
+      subagentMessages: (taskId: string) =>
+        this.withConfigDir(() => sdk.getSubagentMessages(sessionId, taskId, { dir: cwd })),
+      log: this.context.hooks.log,
     }
+    const pace = { signal: options.signal, check: () => void this.requireSdk() }
+    await this.gate.run(sessionId, () => replayHistory(host, history, pace))
     return setupOf(session)
   }
 
@@ -1754,10 +1712,7 @@ export class ClaudeConnection implements AgentConnection {
       },
       nativeTitleFailed: false,
       ultracodeDefault: settings.known ? settings.values.ultracode === true : null,
-      inheritedEffort: {
-        env: this.env.CLAUDE_CODE_EFFORT_LEVEL,
-        modelSettings: settings.values.modelSettings,
-      },
+      inheritedEffort: { modelSettings: settings.values.modelSettings },
       customEffortLevels: options.providerLaunch?.effortLevels,
       quiet: how.quiet === true,
       process: null,
@@ -1868,6 +1823,17 @@ export class ClaudeConnection implements AgentConnection {
       ...settings.values,
       env: { ...baseSettingsEnv, ...flagEnv },
     }
+    // Claude Code runs every request at this variable's level, whatever level the session picks, and
+    // reads it again whenever its settings change. The session only starts at it.
+    const pinnedEffort = effectiveClaudeEnv(
+      env as Env,
+      effectiveTitleSettings,
+      EFFORT_ENV,
+      cliPlatform,
+    )?.toLowerCase()
+    if (pinnedEffort || !hidden) flags.env = { ...flagEnv, [EFFORT_ENV]: '' }
+    session.inheritedEffort = { ...session.inheritedEffort, env: pinnedEffort }
+    const startEffort = startingEffort(pinnedEffort, session.customEffortLevels)
     session.provider = providerKey((name) =>
       effectiveClaudeEnv(env as Env, effectiveTitleSettings, name, cliPlatform),
     )
@@ -1948,6 +1914,16 @@ export class ClaudeConnection implements AgentConnection {
         hooks: [
           (hookInput, toolUseId, { signal }) =>
             this.preToolUseStepAllowedPaths(session, hookInput, toolUseId, signal),
+        ],
+      })
+    }
+    if (!bare) preToolUseHooks.push(writeOptionHook(() => session.choices.mode))
+    // Every tool goes past the plugins that may stop one, whatever its permission says.
+    if (!bare) {
+      preToolUseHooks.push({
+        hooks: [
+          (hookInput, toolUseId, { signal }) =>
+            this.showToPlugins(session, hookInput, toolUseId, signal),
         ],
       })
     }
@@ -2119,6 +2095,7 @@ export class ClaudeConnection implements AgentConnection {
         ],
       },
       ...(plugins.length > 0 ? { plugins } : {}),
+      ...(startEffort ? { effort: startEffort } : {}),
       ...(settingsFile ? { settings: settingsFile } : {}),
       extraArgs: {
         'replay-user-messages': null,
@@ -2183,7 +2160,11 @@ export class ClaudeConnection implements AgentConnection {
       const accountSettings = forwardedUserSettings ?? (held ? {} : settings.values)
       this.reportAccount(init.account, accountSettings)
     }
-    session.models = init.models ?? []
+    session.models = namedAsLaunched(
+      init.models ?? [],
+      settings.values.modelPicker,
+      providerFlagEnv ?? {},
+    )
     const model =
       options.providerLaunch?.claudeFlagEnv?.ANTHROPIC_MODEL ??
       (typeof settings.values.model === 'string'
@@ -2192,7 +2173,7 @@ export class ClaudeConnection implements AgentConnection {
           ? flags.model
           : (this.env.ANTHROPIC_MODEL ?? null))
     session.choices.model = settingsModel(session.models, model)
-    if (typeof settings.values.effortLevel === 'string') {
+    if (typeof settings.values.effortLevel === 'string' && !startEffort) {
       session.choices.effort = settings.values.effortLevel
     }
     session.choices.fast = init.fast_mode_state !== undefined && init.fast_mode_state !== 'off'
@@ -2291,12 +2272,28 @@ export class ClaudeConnection implements AgentConnection {
       for await (const message of query) {
         if (session.query !== query) break
         this.context.hooks.traffic('in', message)
+        const replayed = this.gate.released(session.id)
+        if (replayed) await replayed
+        if (session.query !== query) break
         this.handle(session, message)
       }
     } catch (error) {
       failure = error
     }
     this.ended(session, query, failure)
+  }
+
+  private requestError(session: Session, turn: Turn, text: string): AgentRequestError {
+    return claudeRequestError(
+      {
+        failure: turn.failure,
+        text,
+        notice: turn.notice,
+        gateway: session.titleConfig.customGateway,
+        kettuProvider: Boolean(session.options.providerLaunch),
+      },
+      missingSession(text) ? RESOURCE_NOT_FOUND : undefined,
+    )
   }
 
   /** The query ended: the session reopens on its next prompt, and a running turn fails. */
@@ -2324,15 +2321,7 @@ export class ClaudeConnection implements AgentConnection {
     else if (turn.error) turn.reject(turn.error)
     else if (turn.failure) {
       const text = turn.notice || turn.failure
-      const signIn = isClaudeSignInError(turn.failure, text, turn.notice)
-      const missing = !signIn && missingSession(text)
-      turn.reject(
-        new AgentRequestError(
-          signIn ? 'auth_required' : 'agent_error',
-          text,
-          missing ? RESOURCE_NOT_FOUND : undefined,
-        ),
-      )
+      turn.reject(this.requestError(session, turn, text))
     } else {
       const message = failure ? errorText(failure) : t('claude.stoppedEarly')
       turn.reject(new AgentRequestError('agent_error', message))
@@ -2424,6 +2413,8 @@ export class ClaudeConnection implements AgentConnection {
           this.takeModel(session, fallback)
       } else if (system.subtype === 'elicitation_complete') {
         this.pageDone(message as ElicitationCompleteMessage)
+      } else if (system.subtype === 'thinking_tokens') {
+        if (!system.agent_id && !system.parent_tool_use_id) turn?.onActivity?.()
       } else if (system.subtype === 'session_title_changed') {
         if (session.options.hidden) return
       }
@@ -2874,14 +2865,8 @@ export class ClaudeConnection implements AgentConnection {
         (result.subtype === 'success' ? result.result : result.errors?.join('\n')) ||
         turn.notice ||
         result.subtype
-      const signIn = isClaudeSignInError(turn.failure, text, turn.notice)
-      const missing = !signIn && missingSession(text)
-      turn.error = new AgentRequestError(
-        signIn ? 'auth_required' : 'agent_error',
-        text,
-        missing ? RESOURCE_NOT_FOUND : undefined,
-      )
-      if (missing) session.stale = true
+      turn.error = this.requestError(session, turn, text)
+      if (turn.error.code === RESOURCE_NOT_FOUND) session.stale = true
     } else {
       if (result.is_error) {
         this.context.hooks.log(
@@ -3015,11 +3000,14 @@ export class ClaudeConnection implements AgentConnection {
     turn.pendingSteers.clear()
     for (const delivery of session.mapper.workSettled()) this.deliver(delivery)
     if (turn.error && !turn.cancelled) {
-      // A turn that failed to sign in reopens its query, which reads the sign-in again.
-      if (turn.error.kind === 'auth_required') session.stale = true
+      // A turn that failed for its sign-in or key reopens its query, which reads them again.
+      if (turn.error.kind === 'auth_required' || isProviderKeyError(turn.error)) {
+        session.stale = true
+      }
       turn.reject(turn.error)
       return
     }
+    if (!turn.cancelled) session.options = { ...session.options, folderMoved: false }
     turn.resolve(this.turnResult(turn, turn.cancelled ? 'cancelled' : turn.stopReason))
     if (!turn.texts && !session.options.hidden) void this.title(session)
   }
@@ -3067,12 +3055,16 @@ export class ClaudeConnection implements AgentConnection {
     const query = session.query
     let title: string | null = null
     let generated = false
+    let byUser = false
     try {
       const info = await this.withConfigDir(() =>
         sdk.getSessionInfo(session.id, { dir: session.cwd }),
       )
       const stored = info?.customTitle?.trim() ? info.customTitle : null
-      if (stored && !repeatsFirstMessage(stored, asked)) title = stored
+      if (stored && !repeatsFirstMessage(stored, asked)) {
+        title = stored
+        byUser = (await this.titleRenamed(session.id, stored)) === true
+      }
       if (!title && query?.generateSessionTitle && this.canGenerateSessionTitle(session)) {
         generated = true
         // Not persisted yet: a title that only repeats the message must not block the next ask.
@@ -3092,7 +3084,7 @@ export class ClaudeConnection implements AgentConnection {
     }
     if (session.titleText === null) return
     const value = title ? titleWithoutAhead(title).replace(/\s+/g, ' ').trim() : ''
-    if (!value || !this.keepTitle(session, value, asked, !generated)) {
+    if (!value || !this.keepTitle(session, value, asked, byUser)) {
       // The same text gets one answer. Text that arrived while asking, after a repeat, is asked.
       if (!value || session.titleRev === rev) session.titleForRev = session.titleRev
       if (generated && !value && session.titleConfig.customGateway) {
@@ -3114,11 +3106,17 @@ export class ClaudeConnection implements AgentConnection {
     }
   }
 
-  /**
-   * Whether `value` says more than the message it came from, and so can replace the title. A
-   * `stored` one is Claude Code's custom title, which a `/rename` gives.
-   */
-  private keepTitle(session: Session, value: string, asked: string, stored: boolean): boolean {
+  /** Whether the user gave the open session `title` with `/rename`; null when it cannot be read. */
+  async titleRenamed(sessionId: string, title: string): Promise<boolean | null> {
+    const session = this.sessions.get(sessionId)
+    if (!session) return null
+    const root = path.join(this.configFolder(), 'projects')
+    const file = await findClaudeTranscript(root, session.cwd, sessionId)
+    return file === null ? null : titleGivenByUser(file, title).catch(() => null)
+  }
+
+  /** Whether `value` says more than the message it came from, and so can replace the title. */
+  private keepTitle(session: Session, value: string, asked: string, byUser: boolean): boolean {
     if (repeatsFirstMessage(value, asked)) return false
     let accepted = false
     this.deliver({
@@ -3133,9 +3131,10 @@ export class ClaudeConnection implements AgentConnection {
           return { patches: [], effects: [] }
         }
         accepted = true
+        const renamed = byUser || renamedByMessage(value, ctx.thread)
         return {
           patches: [{ op: 'session.update', changes: { title: value, updatedAt: ctx.now } }],
-          effects: [{ kind: 'title', title: value, ...(stored ? { byUser: true as const } : {}) }],
+          effects: [{ kind: 'title', title: value, ...(renamed ? { byUser: true as const } : {}) }],
         }
       },
     })
@@ -3262,8 +3261,7 @@ export class ClaudeConnection implements AgentConnection {
     try {
       reopened = await this.open(sessionId, session.cwd, session.options, { resume: true })
     } catch (error) {
-      // Claude Code keeps no history for a session never prompted, so it starts again as new.
-      if (!(error instanceof AgentRequestError) || error.code !== RESOURCE_NOT_FOUND) throw error
+      if (!startsAsNew(error, session.options)) throw error
       if (this.done) throw this.closedError()
       if (!isCurrent()) {
         throw new AgentRequestError(
@@ -4178,6 +4176,70 @@ export class ClaudeConnection implements AgentConnection {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
         permissionDecisionReason: result.message || REJECTED,
+      },
+    }
+  }
+
+  /**
+   * Shows a tool to the plugins that may stop it before it runs. Claude Code takes the strictest
+   * answer of its hooks, so what another one allowed still stops here. A question and a plan are
+   * the user's to answer already.
+   */
+  private async showToPlugins(
+    session: Session,
+    hookInput: PreToolUseHookInput,
+    toolUseId: string | undefined,
+    signal: AbortSignal,
+  ): Promise<PreToolUseHookOutput> {
+    const toolName = hookInput.tool_name
+    const own = hookInput.agent_id && this.children.get(hookInput.agent_id) === session.id
+    const targetId = own ? hookInput.agent_id! : session.id
+    const target = this.targets.get(targetId)
+    if (
+      !target?.beforeTool ||
+      !target.hasToolPlugins?.() ||
+      toolName === 'AskUserQuestion' ||
+      toolName === 'ExitPlanMode' ||
+      isClaudeRowlessCall(toolName)
+    ) {
+      return {}
+    }
+    const input = toolInputRecord(hookInput.tool_input)
+    const id = toolUseId ?? hookInput.tool_use_id
+    const ctx = target.context()
+    const mcp = mcpCallOf(toolName)
+    const answer = await target
+      .beforeTool(
+        {
+          toolCallId: id,
+          toolEntryId: toolEntryId(ctx, id),
+          output: session.mapper.permissionTool(
+            ctx,
+            { type: 'tool_use', id, name: toolName, input },
+            targetId,
+          ),
+          options: permissionOptions(toolName, {}, session.modes),
+          ...(toolName === 'PowerShell' ? { shell: 'powershell' as const } : {}),
+          ...(mcp?.direct
+            ? { mcpTool: { server: mcp.server, tool: mcp.tool, rawInput: input } }
+            : {}),
+        },
+        signal,
+      )
+      .catch(() => ({ stop: CANCELLED }))
+    // Plan mode keeps its own rules: the user's yes to a plugin does not let a tool past them.
+    if (!answer || ('approved' in answer && session.choices.mode === 'plan')) return {}
+    if ('approved' in answer) {
+      this.rememberStepApproved(session, id)
+      return {
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' },
+      }
+    }
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: answer.stop,
       },
     }
   }

@@ -6,6 +6,8 @@ import {
   sessionImportDedupeKey,
   type DiscoverImportableParams,
   type DiscoverImportableResult,
+  type ImportableTitlesParams,
+  type ImportableTitlesResult,
   type PreviewImportableParams,
   type SessionImportBatchItemResult,
   type SessionImportBatchParams,
@@ -44,6 +46,7 @@ import { OUTSIDE_WINDOW_MS, LISTED_SESSIONS } from './constants'
 import { sanitizedTitle, isIgnoredCodexTitle } from './titles'
 import { isListAllFallbackError, classifyImportBatchError } from './notices'
 import { outsideValuesOf } from './config-values'
+import { refuseMovedChat } from './moved-bot-chats'
 
 /** What it needs of the session manager. */
 export interface SessionImportsHost {
@@ -162,6 +165,11 @@ export class SessionImports {
       }
     }
     return this.host.deps.importDiscovery.discover(params)
+  }
+
+  /** Reads on for the titles a listing left pending. */
+  async importableTitles({ dedupeKeys }: ImportableTitlesParams): Promise<ImportableTitlesResult> {
+    return { titles: (await this.host.deps.importDiscovery?.readTitles(dedupeKeys)) ?? [] }
   }
 
   /** Ephemeral on-demand preview for a candidate session (never persisted or logged). */
@@ -638,6 +646,10 @@ export class SessionImports {
       resolved
     const autoAddProject = params.autoAddProject !== false
 
+    if (candidate?.session.tooLarge && !params.replica) {
+      throw invalidParams(t('session.importTooLarge'))
+    }
+
     // Guard unregistered isolated config directories unless continuing as a Tier C replica.
     if (
       candidate?.session.unregisteredConfigDir &&
@@ -782,6 +794,7 @@ export class SessionImports {
     const existing = own ?? (match ? this.host.recordOf(match.sessionId) : undefined)
 
     if (existing && !params.fork) {
+      refuseMovedChat(existing)
       let changed = false
       const live = this.host.live.get(existing.id)
       const targetChanged =
@@ -1084,6 +1097,7 @@ export class SessionImports {
     if (noProject) record.scratch = true
     // It keeps the times of its source, and one just imported is no session left without activity.
     record.unarchivedAt = this.host.now()
+    record.importTimeKept = true
     this.host.stampConfig(record)
     try {
       await seed?.()

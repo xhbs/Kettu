@@ -3,6 +3,7 @@
 // its clients.
 
 import type { ContinuePausedInfo } from './agent-host'
+import type { WorktreeHold, WorktreeInspection, WorktreeSavedCommits } from './git'
 import { HARNESS_IDS, harnessOf, isAgentId } from './agents'
 import { pickLocalized } from './listing-locale'
 import type { CatalogServer, SkillSource } from './marketplace'
@@ -118,6 +119,7 @@ export const WORKFLOW_ID_CHARS = 64
 export const TASK_TEXT_CHARS = 100_000
 export const TASK_TITLE_CHARS = 120
 export const TASK_NOTE_CHARS = 8_000
+export const STEP_SPEED_CHARS = 60
 export const REPORT_NOTE_CHARS = 8_000
 export const PICK_REASON_CHARS = 300
 /** A task's notes, kept whole for the steps that come after them. */
@@ -312,6 +314,11 @@ export interface StepPick {
   effort: string | null
   /** Optional per-step fast-mode override; omitted or null leaves the agent's own default. */
   fast?: boolean | null
+  /**
+   * A speed tier `fast` cannot say, such as `ultrafast`. It wins over `fast`, which then holds what
+   * a host before 0.1.102 runs the step at, since that host drops this field.
+   */
+  serviceTier?: string | null
   /** 可选：固定或覆盖该步骤的目标主机名/ID（省略或 null 表示遵循步骤声明或本机）。 */
   host?: string | null
   /** 可选：固定或覆盖该步骤在目标主机上的项目路径或项目名。 */
@@ -879,6 +886,41 @@ export interface TaskView extends TaskSummary {
   circuitBreaker?: TaskCircuitBreaker | null
   /** What it delivered so far; absent from an older host. */
   deliverables?: TaskDeliverable[]
+  /** Worktrees of its parallel branches that were not removed; absent when there are none. */
+  keptWorktrees?: TaskKeptWorktree[]
+}
+
+/** A parallel branch's worktree that an ended task left on disk, since it holds work. */
+export interface TaskKeptWorktree {
+  lane: string
+  path: string
+  branch: string
+  holds: WorktreeHold[]
+}
+
+/** A worktree of an ended task that is still on disk, as looked at before the task is deleted. */
+export interface TaskLeftWorktree {
+  lane: string
+  path: string
+  branch: string
+  /** The task's own, which stays with its branch however the task ended. */
+  own?: true
+  /** What in it is kept nowhere else; `unknown` when its drive is not there. */
+  holds: WorktreeHold[]
+  /** Why it could not be looked at. */
+  unchecked?: string
+  /** How many sessions outside the task work in it. */
+  others?: number
+  /** What removing it would lose, to send back as shown; absent when it cannot be removed. */
+  state?: WorktreeInspection
+}
+
+export interface TaskWorktreeRemoved {
+  task: TaskView
+  /** What keeps the rest of it on disk, when not all of it could go. */
+  kept?: WorktreeHold[]
+  /** Commits no branch has any more, and where they stay for a while. */
+  saved?: WorktreeSavedCommits[]
 }
 
 /**
@@ -1389,6 +1431,7 @@ export function isStepPick(value: unknown): value is StepPick {
     name(pick.model) &&
     name(pick.effort) &&
     (pick.fast === undefined || pick.fast === null || typeof pick.fast === 'boolean') &&
+    optionalText(pick.serviceTier, STEP_SPEED_CHARS) &&
     optionalText(pick.host, STEP_HOST_CHARS) &&
     optionalText(pick.project, STEP_PROJECT_CHARS) &&
     (pick.permissionMode === undefined ||

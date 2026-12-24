@@ -56,6 +56,7 @@ import {
   useComboboxFilter,
 } from '@renderer/components/ui/combobox'
 import { InputGroupAddon } from '@renderer/components/ui/input-group'
+import { Ring } from '@renderer/components/ui/ring'
 import { Separator } from '@renderer/components/ui/separator'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { Spinner } from '@renderer/components/ui/spinner'
@@ -78,13 +79,13 @@ import {
   splitChoiceName,
 } from '@renderer/features/session/composer/model-list'
 import { ModelMark, ProviderModelMark } from '@renderer/features/session/composer/model-mark'
+import { useLevelName } from '@renderer/features/session/composer/level-name'
 import { useOptionNames } from '@renderer/features/session/composer/option-names'
 import { SwitchRows } from '@renderer/features/session/composer/switch-rows'
 import { harnessProblem } from '@renderer/features/agents/harness-problem'
 import { FixButton } from '@renderer/features/agents/fix-button'
 import { fixAction, foundBinaryAction } from '@renderer/features/agents/problem-fix'
 import { listedInstalled } from '@renderer/features/agents/readiness'
-import { Ring } from '@renderer/features/session/composer/usage'
 import { planReset } from '@renderer/features/sidebar/plan-usage'
 import { confirmCliUpdate } from '@renderer/features/updates/command-confirm-model'
 import { limitsForModel } from '@shared/plan-limits'
@@ -92,7 +93,7 @@ import { tightestLimit } from '@shared/session-groups'
 import { useLimitView } from '@renderer/hooks/use-limit-view'
 import { limitLabel } from '@renderer/lib/format'
 import { errorMessage, hostAt } from '@renderer/lib/host'
-import { LIMIT_TEXT, limitLevel, limitPercent, type LimitLevel } from '@renderer/lib/plan-limit'
+import { LIMIT_STROKE, LIMIT_TEXT, limitLevel, limitPercent } from '@renderer/lib/plan-limit'
 import { newestLimits } from '@renderer/lib/plan-readings'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
@@ -1217,7 +1218,7 @@ function AgentButtonLabel({
   emptyLabel?: ReactNode
 }) {
   const { t } = useTranslation('session')
-  const names = useOptionNames()
+  const levelName = useLevelName()
   const start = useStartConfig(agentId, values, hostId)
   if (!agentId) {
     return (
@@ -1245,7 +1246,9 @@ function AgentButtonLabel({
           {shownModelName}
         </span>
       )}
-      {level && <span className="shrink-0 text-secondary">{names.level(level)}</span>}
+      {level && (
+        <span className="shrink-0 text-secondary">{levelName(level.value, level.name)}</span>
+      )}
     </>
   )
 }
@@ -1267,7 +1270,7 @@ function ModelButtonLabel({
   hostId: string | null
 }) {
   const { t } = useTranslation('session')
-  const names = useOptionNames()
+  const levelName = useLevelName()
   const start = useStartConfig(agentId, values, hostId)
   const { modelName, shownModelName, level } = resolveButtonLabels({
     agentId,
@@ -1281,7 +1284,7 @@ function ModelButtonLabel({
       <span className="min-w-0 truncate text-secondary" title={modelName ?? undefined}>
         {shownModelName ?? t('newSession.modelMenu.model')}
       </span>
-      {level && <span className="shrink-0">{names.level(level)}</span>}
+      {level && <span className="shrink-0">{levelName(level.value, level.name)}</span>}
     </>
   )
 }
@@ -1349,12 +1352,6 @@ function RailRow({
   )
 }
 
-const RING_TONE = {
-  ok: 'limit-ok',
-  warn: 'limit-warn',
-  bad: 'limit-bad',
-} as const satisfies Record<LimitLevel, string>
-
 /** The tightest window's pie and percentage, with every window in the tooltip. */
 function UsageNote({ limits, now }: { limits: AgentStatus['limits']; now: number }) {
   const { t } = useTranslation('session')
@@ -1376,7 +1373,7 @@ function UsageNote({ limits, now }: { limits: AgentStatus['limits']; now: number
           />
         }
       >
-        <Ring share={(percent ?? 0) / 100} tone={RING_TONE[level]} className="size-3" />
+        <Ring look="pie" value={(percent ?? 0) / 100} size={12} className={LIMIT_STROKE[level]} />
         {percent === null ? '—' : `${percent}%`}
       </TooltipTrigger>
       <TooltipContent side="right" className="flex flex-col items-start gap-0.5">
@@ -1769,7 +1766,7 @@ function PaneSelect({ option, onPick }: { option: SelectOption; onPick: (value: 
         <SegmentedControl
           aria-labelledby={labelId}
           value={value}
-          segments={option.choices.map((c) => ({ value: c.value, label: c.name }))}
+          segments={option.choices.map((c) => ({ value: c.value, label: names.choice(c.name) }))}
           onChange={onPick}
           className="w-full"
           itemClassName="px-1.5"
@@ -1787,6 +1784,7 @@ function PaneSelect({ option, onPick }: { option: SelectOption; onPick: (value: 
 /** The shown agent's effort as segments, as the composer's model menu has it. */
 function PaneEffort({ effort, onPick }: { effort: SelectOption; onPick: (value: string) => void }) {
   const names = useOptionNames()
+  const levelName = useLevelName()
   const labelId = useId()
   const { stops, shown } = dialStops(effort, String(effort.value))
   return (
@@ -1801,7 +1799,7 @@ function PaneEffort({ effort, onPick }: { effort: SelectOption; onPick: (value: 
         <SegmentedControl
           aria-labelledby={labelId}
           value={shown ?? ''}
-          segments={stops.map((s) => ({ value: s.value, label: names.level(s) }))}
+          segments={stops.map((s) => ({ value: s.value, label: levelName(s.value, s.name) }))}
           onChange={onPick}
           wrap
           className="w-full"

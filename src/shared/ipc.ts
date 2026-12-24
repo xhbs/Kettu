@@ -1,3 +1,4 @@
+import type { ThemeComponentSource } from './theme-components/files'
 import type { AccountStatus } from './account'
 import type { AgentsApi, HostMethod } from './agent-host'
 import type { ProviderImportLink, ProviderImportLinkErrorReason } from './provider-links'
@@ -50,7 +51,7 @@ import type { DebugStatus } from './debug'
 import type { ComputerPermissionKind, ComputerUseStatus } from './computer-use'
 import type { FileAccessStatus, StartAccessRecovery } from './file-access'
 import type { EditorApp, EditorList } from './editors'
-import type { AttentionNotice } from './attention'
+import type { AttentionNotice, AttentionReminder } from './attention'
 import type { BusySession, BusyTerminal } from './host-control'
 import type { HostSessionChange } from './host-sessions'
 import type { Locale } from './locale'
@@ -119,9 +120,11 @@ import type {
   ShareAccess,
   SharingConnectResult,
   SharingOpenResult,
+  SharingPageInvokes,
   SharingResult,
   SharingStatus,
   SharingTarget,
+  UnlinkedPagesApi,
 } from './sharing'
 import type {
   ManagedSshServer,
@@ -131,6 +134,7 @@ import type {
   SshBulkUpdatePatch,
   SshCredentialMeta,
   SshCredentialUpsertInput,
+  SshConfigDiscoveryResult,
   SshImportCandidate,
   SshKeyFileInspection,
   SshServerUpsertInput,
@@ -153,6 +157,7 @@ import type {
   RemoteDesktopBinaryViewerOpenParams,
   RemoteDesktopRemoteMethod,
 } from './remote-desktop'
+import type * as screens from './screen-window'
 import type { PreparedReport, ReportFileView, ReportRequest, ReportSubmitResult } from './report'
 import type {
   ThemePackageExportOptions,
@@ -165,6 +170,7 @@ import type {
 import type { ThemeInstallResult, ThemeMarketplaceInstallResult, ThemesState } from './themes'
 import type { IslandState } from './island'
 import type { NativePluginId, NativePluginRecord, NativePluginsSnapshot } from './native-plugins'
+import type { PluginSlotKey } from './plugin-slot-key'
 import type { AgentId, HarnessId } from './thread'
 import type {
   TrayHostAgents,
@@ -312,7 +318,11 @@ export type AppCommand =
       entryId?: string
       hostId?: string
       fromDeepLink?: boolean
+      /** The reminder this handles, whose notice was opened. */
+      reminderId?: string
     }
+  /** Put a due reminder off: its notice shows in the window, with the times to pick from. */
+  | { kind: 'snooze-reminder'; sessionId: string; reminder: AttentionReminder; title: string }
   /** Read-only navigation to an already-registered project from a `kettu://project` deep link. */
   | { kind: 'open-project-target'; path?: string; id?: string; hostId?: string }
   | { kind: 'open-overview-request'; sessionId: string; entryId: string; enlarge?: boolean }
@@ -321,6 +331,10 @@ export type AppCommand =
   | { kind: 'open-usage' }
   | { kind: 'open-artifacts' }
   | { kind: 'open-marketplace' }
+  /** A `kettu://marketplace/...` link: shows that listing's page and installs nothing. */
+  | { kind: 'open-marketplace-listing'; address: string }
+  /** What a plugin's line outside the window leads to, by its entry and the line's id. */
+  | { kind: 'open-plugin-line'; entry: PluginSlotKey; item?: string }
   /** The sidebar's update card, with its list when it has one. */
   | { kind: 'open-updates' }
   | { kind: 'go-back' }
@@ -334,6 +348,8 @@ export type AppCommand =
   | { kind: 'close'; browser?: true }
   /** Report a problem, from the Help menu or the end of a recording, with its span then. */
   | { kind: 'report-problem'; span?: { from: number; to: number } }
+  /** A computer's screen comes back from the window of its own that shows it. */
+  | { kind: 'show-screen'; handover: screens.ScreenHandover }
   /** An area capture finished, which `area-capture:take` hands over. */
   | { kind: 'area-captured' }
   /** 主窗口因关闭隐藏、隐藏、最小化或 macOS 应用隐藏而不可见，当前页会话不计为前台已读。 */
@@ -439,7 +455,7 @@ export type AppIconBundleStatus =
   'unsupported' | 'idle' | 'applied' | 'reset' | 'unwritable' | 'not-packaged' | 'failed'
 
 /** Request/response contract of every `ipcRenderer.invoke` channel, keyed by channel name. */
-export interface IpcInvokeContract {
+export interface IpcInvokeContract extends screens.ScreenWindowInvokes, SharingPageInvokes {
   'app:get-info': { args: []; result: AppInfo }
   /** Whether the user is at the computer and the calling window is the one they look at. */
   'app:user-at-window': { args: []; result: boolean }
@@ -472,6 +488,7 @@ export interface IpcInvokeContract {
     result: ThemeMarketplaceInstallResult
   }
   'themes:read-css': { args: [id: string]; result: string | null }
+  'themes:read-components': { args: [id: string]; result: ThemeComponentSource[] }
   'themes:read-tweak-css': { args: [id: string]; result: string }
   'themes:read-code-theme': { args: [id: string, asset: string]; result: string | null }
   'themes:set-tweak': {
@@ -503,6 +520,11 @@ export interface IpcInvokeContract {
   'dialog:choose-mcpb-file': { args: []; result: string | null }
   'dialog:choose-extension-file': { args: []; result: string | null }
   'dialog:choose-publish-zip': { args: []; result: string | null }
+  // A folder or file of the user's for a setting, starting at the one it holds now.
+  'dialog:choose-path': {
+    args: [kind: 'folder' | 'file', current: string | null]
+    result: string | null
+  }
   'dialog:choose-migration-folder': { args: [defaultPath: string | null]; result: string | null }
   'dialog:choose-migration-package': {
     args: [mode: 'auto' | 'file' | 'folder']
@@ -536,6 +558,7 @@ export interface IpcInvokeContract {
   }
   // `name`: the zip's file name, as the Bot's host gave it; the path written, false when cancelled.
   'dialog:export-bot': { args: [name: string, zip: ArrayBuffer]; result: string | false }
+  'dialog:export-file': { args: [name: string, content: ArrayBuffer]; result: string | false }
   // Copies a file from a local Bot's workspace to where the save dialog chooses; false if cancelled.
   'dialog:save-bot-file': { args: [botId: string, path: string]; result: boolean }
   // `defaultPath`: the folder the dialog opens in, the session's; an empty list when cancelled.
@@ -601,10 +624,14 @@ export interface IpcInvokeContract {
   'island:retry': { args: []; result: void }
   /** 客户端原生插件（Tier 3）：列出、安装、卸载、启停与重启本机原生插件。 */
   'native-plugins:list': { args: []; result: NativePluginRecord[] }
-  'native-plugins:install': { args: [id: NativePluginId]; result: NativePluginRecord }
+  /** A recalled plugin is installed or turned on only with that recall's id as the user's yes. */
+  'native-plugins:install': {
+    args: [id: NativePluginId, acceptRecall: string | null]
+    result: NativePluginRecord
+  }
   'native-plugins:uninstall': { args: [id: NativePluginId]; result: NativePluginRecord }
   'native-plugins:set-enabled': {
-    args: [id: NativePluginId, enabled: boolean]
+    args: [id: NativePluginId, enabled: boolean, acceptRecall: string | null]
     result: NativePluginRecord
   }
   'native-plugins:restart': { args: [id: NativePluginId]; result: NativePluginRecord }
@@ -658,6 +685,8 @@ export interface IpcInvokeContract {
   'artifact:close': { args: [url: string]; result: void }
   /** Registers an isolated Tier-2 GenUI HTML document bound to the calling window and returns its URL. */
   'genui:open-frame': { args: [html: string]; result: string }
+  /** The same for a plugin's own page, under its stricter policy. */
+  'genui:open-plugin-frame': { args: [html: string]; result: string }
   /** Releases and revokes an isolated Tier-2 GenUI frame URL previously opened by the calling window. */
   'genui:close-frame': { args: [url: string]; result: void }
   'artifact:thumbnail': {
@@ -738,9 +767,6 @@ export interface IpcInvokeContract {
   }
   'sharing:set-code': { args: [id: string, code: string]; result: SharingResult }
   'sharing:new-code': { args: [id: string]; result: SharingResult }
-  'sharing:open-link': { args: [id: string]; result: SharingOpenResult }
-  'sharing:visitors': { args: [id: string]; result: number | null }
-  'sharing:unpublish': { args: [id: string]; result: SharingResult }
   // Fills or clears inputs of a server the settings keep; answers which inputs are set, never values.
   'marketplace:set-keys': { args: [patch: MarketKeysPatch]; result: MarketKeyState }
   'marketplace:set-agent-env': {
@@ -766,7 +792,7 @@ export interface IpcInvokeContract {
   'ssh-vault:delete-credential': { args: [id: string]; result: SshVaultSnapshot }
   'ssh-vault:discover-config': {
     args: []
-    result: { state: 'ok'; candidates: SshImportCandidate[] } | { state: 'failed'; reason: string }
+    result: SshConfigDiscoveryResult
   }
   'ssh-vault:import-servers': {
     args: [candidates: SshImportCandidate[], options?: SshBatchImportOptions]
@@ -1208,7 +1234,7 @@ export type IpcInvokeArgs<C extends IpcInvokeChannel> = IpcInvokeContract[C]['ar
 export type IpcInvokeResult<C extends IpcInvokeChannel> = IpcInvokeContract[C]['result']
 
 /** Events main sends to the renderer, keyed by channel name. */
-export interface IpcEventContract {
+export interface IpcEventContract extends screens.ScreenWindowEvents {
   'settings:changed': SettingsFile
   'themes:changed': ThemesState
   'power:changed': PowerState
@@ -1305,7 +1331,7 @@ export interface RemotePairingEvent {
 }
 
 /** Messages the renderer sends to main without waiting for an answer. */
-export interface IpcSendContract {
+export interface IpcSendContract extends screens.ScreenWindowSends {
   'agent-host:connect': []
   'terminal-host:connect': []
   'device-host:connect': []
@@ -1355,6 +1381,8 @@ export interface HostResetEvent {
   failed: boolean
   /** Main revoked this window's IPC access until it reloads; the host itself may still be running. */
   revoked?: boolean
+  /** Why it stays down, for the user, when the host itself could say. */
+  reason?: string
 }
 
 /** Messages main sends to the preload alone; they are never forwarded to the page. */
@@ -1517,10 +1545,12 @@ export interface KettuApi {
       size: { width: number; height: number },
     ): Promise<string | null>
   }
-  /** Desktop isolated frames for Tier-2 GenUI HTML micro-apps; absent in the web client. */
+  /** Desktop isolated frames for GenUI micro-apps and plugins' own pages; absent in the web client. */
   genui?: {
     /** Registers an isolated HTML document bound to this window and returns its `kettu-genui://` URL. */
     openFrame(html: string): Promise<string>
+    /** The same for a plugin's own page, under its stricter policy. */
+    openPluginFrame(html: string): Promise<string>
     /** Revokes and frees a previously opened `kettu-genui://` frame URL. */
     closeFrame(url: string): Promise<void>
   }
@@ -1542,7 +1572,7 @@ export interface KettuApi {
     onChanged(listener: (status: AccountStatus) => void): () => void
   }
   /** Publishing artifacts online; main holds the account's token and makes every request. */
-  sharing: {
+  sharing: UnlinkedPagesApi & {
     status(): Promise<SharingStatus>
     /** Reads the Kettu account's pages and storage from the service again. */
     refresh(): Promise<SharingStatus>
@@ -1600,9 +1630,7 @@ export interface KettuApi {
     trustHostKeys(entries: SshTrustHostKeyEntry[]): Promise<SshVaultSnapshot>
     upsertCredential(input: SshCredentialUpsertInput): Promise<SshCredentialMeta>
     deleteCredential(id: string): Promise<SshVaultSnapshot>
-    discoverConfig(): Promise<
-      { state: 'ok'; candidates: SshImportCandidate[] } | { state: 'failed'; reason: string }
-    >
+    discoverConfig(): Promise<SshConfigDiscoveryResult>
     importServers(
       candidates: SshImportCandidate[],
       options?: SshBatchImportOptions,
@@ -1632,8 +1660,9 @@ export interface KettuApi {
     /** The discovery request waiting for the owner's answer, if any. */
     pendingDiscovery(): Promise<DiscoveryRequestEvent | null>
     /**
-     * Adds the device of a discovery request, under `name`, or turns it down; `gone` when it was
-     * answered elsewhere first, or ended.
+     * Adds the device of a discovery request, under `name`, or turns it down, which also takes
+     * back an earlier add until the device is stored; `gone` when it was answered elsewhere
+     * first, or ended.
      */
     answerDiscovery(requestId: number, add: boolean, name: string): Promise<'gone' | null>
     onDiscovery(listener: (event: DiscoveryRequestEvent) => void): () => void
@@ -1850,6 +1879,8 @@ export interface KettuApi {
     ): Promise<ThemeMarketplaceInstallResult>
     /** Validated `theme.css` text (merged base + tweak) for an active theme, or null when absent. */
     readCss(id: string): Promise<string | null>
+    /** The templates of the parts an installed theme draws itself. */
+    readComponents(id: string): Promise<ThemeComponentSource[]>
     /** User's custom CSS tweak layer for `id`, or empty string when absent. */
     readTweakCss(id: string): Promise<string>
     /** Validated package or tweak TextMate code theme JSON text for an active theme, or null. */
@@ -1903,6 +1934,8 @@ export interface KettuApi {
     chooseExtensionFile(): Promise<string | null>
     /** Picks a local .zip archive for publishing to the Marketplace. */
     choosePublishZip(): Promise<string | null>
+    /** Picks a folder or file for a setting, starting at the one it holds now. */
+    choosePath(kind: 'folder' | 'file', current?: string | null): Promise<string | null>
     /** Picks an external workbench directory to scan read-only (shows hidden folders). */
     chooseMigrationFolder(defaultPath?: string | null): Promise<string | null>
     /** Picks a standard migration folder (`kettu-migration.json`), Bot `.zip`, or `ROLE.md` folder. */
@@ -1923,6 +1956,11 @@ export interface KettuApi {
      * browser downloaded it, or false when the user cancelled.
      */
     exportBot(name: string, zip: ArrayBuffer): Promise<string | boolean>
+    /**
+     * Asks where to save a file a plugin made of what the user exports. The path written, true
+     * where a browser downloaded it, or false when the user cancelled.
+     */
+    exportFile(name: string, content: ArrayBuffer): Promise<string | boolean>
     /**
      * Asks where to save a copy of a local Bot's workspace file. Returns true when saved, or false
      * when the user cancelled.
@@ -2021,9 +2059,13 @@ export interface KettuApi {
   /** 客户端原生插件（Tier 3）：按需装卸、启停、独立更新与运行状态订阅。 */
   nativePlugins: {
     list(): Promise<NativePluginRecord[]>
-    install(id: NativePluginId): Promise<NativePluginRecord>
+    install(id: NativePluginId, acceptRecall?: string): Promise<NativePluginRecord>
     uninstall(id: NativePluginId): Promise<NativePluginRecord>
-    setEnabled(id: NativePluginId, enabled: boolean): Promise<NativePluginRecord>
+    setEnabled(
+      id: NativePluginId,
+      enabled: boolean,
+      acceptRecall?: string,
+    ): Promise<NativePluginRecord>
     restart(id: NativePluginId): Promise<NativePluginRecord>
     checkUpdates(id?: NativePluginId | null): Promise<NativePluginRecord[]>
     update(id: NativePluginId): Promise<NativePluginRecord>
@@ -2301,4 +2343,6 @@ export interface KettuApi {
   }
   /** Local Remote Desktop host controls and permission probes (`sh.kettu.remote-desktop`). */
   remoteDesktop: RemoteDesktopApi
+  /** Computers' screens in windows of their own, which only the desktop app has. */
+  screenWindows?: screens.ScreenWindowsApi
 }

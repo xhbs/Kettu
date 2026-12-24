@@ -220,6 +220,8 @@
   --color-kind-slides-tint: var(--kind-slides-tint);
   --color-kind-sheet: var(--kind-sheet);
   --color-kind-sheet-tint: var(--kind-sheet-tint);
+  --color-kind-diagram: var(--kind-diagram);
+  --color-kind-diagram-tint: var(--kind-diagram-tint);
   --color-warning: var(--warning);
   --color-warning-tint: var(--warning-tint);
   --color-link: var(--link);
@@ -618,6 +620,8 @@
   --motion-easing: cubic-bezier(0.2, 0.8, 0.2, 1);
   --motion-none: off;
   --ease: var(--ease-out-quint);
+  /* Lists that fold away: a soft start, then a long settle. */
+  --ease-fold: cubic-bezier(0.32, 0.72, 0, 1);
   --duration-instant: calc(60ms * var(--motion-scale));
   --duration-xs: calc(120ms * var(--motion-scale));
   --duration-sm: calc(140ms * var(--motion-scale));

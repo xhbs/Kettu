@@ -17,6 +17,11 @@ const HOST_MESSAGE =
 const TRANS_MESSAGE =
   "Import Trans from '@renderer/components/trans' instead of 'react-i18next' so TypeScript and tsgo do not expand every locale namespace."
 
+const RANDOM_ID = {
+  selector: "MemberExpression[property.name='randomUUID']",
+  message: 'Use randomId from @shared/random-id: a page over plain http has no crypto.randomUUID.',
+}
+
 export default defineConfig([
   globalIgnores([
     'out',
@@ -114,8 +119,15 @@ export default defineConfig([
             "ImportDeclaration[source.value='react'] > ImportSpecifier[imported.name='lazy']",
           message: LAZY_MESSAGE,
         },
+        RANDOM_ID,
       ],
     },
+  },
+  {
+    // The web client loads the shared code too.
+    files: ['src/shared/**/*.ts'],
+    ignores: ['src/shared/random-id.ts'],
+    rules: { 'no-restricted-syntax': ['error', RANDOM_ID] },
   },
   {
     // Colors live in src/renderer/src/styles/tokens.css; tools/lint/css-colors.mjs covers the CSS.
@@ -151,6 +163,49 @@ export default defineConfig([
     ignores: ['src/main/live-contents.ts', '**/*.test.ts'],
     plugins: { kettu },
     rules: { 'kettu/no-unguarded-window-contents': 'error' },
+  },
+  {
+    // What an artifact or Office file holds goes into its XML or HTML, and onto the page, as it is:
+    // replace() would expand $& and the like in it and break the file or show other words.
+    files: [
+      'src/agent-host/artifacts/**/*.ts',
+      'src/main/artifacts/**/*.ts',
+      'src/renderer/src/viewers/**/*.{ts,tsx}',
+      'src/shared/{office-xml,xlsx-read,pptx-deck}.ts',
+    ],
+    ignores: ['**/*.test.ts'],
+    plugins: { kettu },
+    rules: { 'kettu/no-replacement-text': 'error' },
+  },
+  {
+    // The host's and the daemon's requests take the proxy from one place each. The files left out
+    // are that place and what it is made of: the proxy's own check, and the transports that are
+    // handed the way out.
+    files: ['src/agent-host/**/*.ts', 'src/daemon/**/*.ts'],
+    ignores: [
+      '**/*.test.ts',
+      'src/agent-host/testing/**',
+      'src/agent-host/network.ts',
+      'src/agent-host/proxy-{fetch,resolve,health}.ts',
+      'src/agent-host/plugin-runtime/{http-open,ws}.ts',
+      'src/daemon/proxy.ts',
+    ],
+    plugins: { kettu },
+    rules: { 'kettu/one-way-out': 'error' },
+  },
+  {
+    // Where the shared parts themselves are drawn, and affectUI's own. A sheet's charts are the file's.
+    files: ['src/renderer/src/**/*.tsx'],
+    ignores: [
+      '**/*.test.tsx',
+      'src/renderer/src/components/affect/**',
+      'src/renderer/src/components/ui/**',
+      'src/renderer/src/components/plan-rings.tsx',
+      'src/renderer/src/features/theme-components/**',
+      'src/renderer/src/viewers/**',
+    ],
+    plugins: { kettu },
+    rules: { 'kettu/shared-parts': 'error' },
   },
   {
     // shadcn/ui components export their variant helpers next to the component.

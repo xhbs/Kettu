@@ -685,6 +685,22 @@ describe('start option normalization, wanted deduplication, and pre-start valida
     expect(loadedModels?.choices).toEqual(piModels.choices)
   })
 
+  it('keeps the program the options were read from over a restart', async () => {
+    const root = await tempFolder('kettu-agent-options-programs-')
+    const open = () =>
+      new AgentOptionsStore({ file: agentOptionsFile(root, () => {}), changed: () => {} })
+    const store = open()
+    expect(store.programOf('codex')).toBeNull()
+    store.setProgram('codex', 'runtime:0.120.0|bin:/bin/codex:1:10:100')
+    await store.flush()
+    const reloaded = open()
+    await reloaded.load()
+    expect(reloaded.programOf('codex')).toBe('runtime:0.120.0|bin:/bin/codex:1:10:100')
+    expect(
+      parseAgentOptionsFile({ version: 1, agents: {}, programs: { codex: 7, nobody: 'x' } }),
+    ).not.toHaveProperty('programs')
+  })
+
   it('keeps which cached commands stack', () => {
     const plan = { name: 'plan', description: 'Plan', stackable: true }
     const compact = { name: 'compact', description: 'Compact' }
@@ -953,6 +969,41 @@ describe('AgentOptionsStore.reorderPinned (#9499)', () => {
     const reloaded = open()
     await reloaded.load()
     expect(reloaded.get('antigravity')?.pinned).toEqual(['a', 'hidden', 'b'])
+  })
+})
+
+describe('AgentOptionsStore with up to eight pins (#8687)', () => {
+  const open = (root: string) =>
+    new AgentOptionsStore({ file: agentOptionsFile(root, () => {}), changed: () => {} })
+  const pins = (store: AgentOptionsStore) => store.get('antigravity')?.pinned
+
+  it('keeps eight over a restart and refuses a ninth', async () => {
+    const root = await tempFolder('kettu-agent-options-eight-')
+    const eight = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+    const store = open(root)
+    store.setPinned('antigravity', eight.slice(0, 7))
+    store.pin('antigravity', 'h', true)
+    expect(() => store.pin('antigravity', 'i', true)).toThrow()
+    expect(() => store.setPinned('antigravity', [...eight, 'i'])).toThrow()
+    await store.flush()
+
+    const reloaded = open(root)
+    await reloaded.load()
+    expect(pins(reloaded)).toEqual(eight)
+  })
+
+  it('keeps the pins a client that shows only four leaves out of its list', async () => {
+    const store = open(await tempFolder('kettu-agent-options-older-client-'))
+    store.setPinned('antigravity', ['a', 'b', 'c', 'd', 'e', 'f'])
+    // Dragged the second to the top.
+    store.setPinned('antigravity', ['b', 'a', 'c', 'd'])
+    expect(pins(store)).toEqual(['b', 'a', 'c', 'd', 'e', 'f'])
+    // Turned one off.
+    store.setPinned('antigravity', ['b', 'c', 'd'])
+    expect(pins(store)).toEqual(['b', 'c', 'd', 'e', 'f'])
+    // Reset to automatic.
+    store.setPinned('antigravity', [])
+    expect(pins(store)).toBeUndefined()
   })
 })
 

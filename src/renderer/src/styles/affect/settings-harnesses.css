@@ -17,6 +17,12 @@
   background: var(--danger-tint);
   color: var(--danger);
 }
+:is(.kettu-settings, .kettu-sd) .ui-ss-badge.k-badge-pending {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(2px * var(--spacing-scale));
+  padding-right: 3px;
+}
 :is(.kettu-settings, .kettu-sd) .k-badge-action {
   display: inline-flex;
   align-items: center;
@@ -109,6 +115,17 @@
   font-weight: var(--weight-medium);
   color: var(--strong);
   text-align: left;
+}
+:is(.kettu-settings, .kettu-sd) .k-disclosure--inline {
+  width: auto;
+  margin-right: auto;
+  font-size: var(--ui-size);
+}
+:is(.kettu-settings, .kettu-sd) .k-log--full {
+  max-height: calc(240px * var(--ui-scale));
+  margin-top: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 :is(.kettu-settings, .kettu-sd) .k-disclosure > svg {
   color: var(--muted);

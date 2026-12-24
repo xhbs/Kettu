@@ -8,6 +8,7 @@ import type {
 } from '@shared/model-requests'
 import type { SessionView } from '@shared/thread'
 import { useSessionView } from '@renderer/features/session/use-thread'
+import { copyText } from '@renderer/lib/copy-text'
 import { errorMessage, host } from '@renderer/lib/host'
 
 // The newest page is read again this long after the session's latest request changes, so a
@@ -22,6 +23,8 @@ export interface ModelRequestsState {
   overview: ModelRequestsOverview | null
   /** Whether the turns are all the source holds, not the pages read of it so far. */
   whole: boolean
+  /** Whether the source let go of whole turns before these. */
+  latest: boolean
   /** Whether turns before these remain to be read. */
   more: boolean
   loadingOlder: boolean
@@ -86,6 +89,7 @@ export function useModelRequests(sessionId: string): ModelRequestsState & {
     turns: [],
     overview: null,
     whole: false,
+    latest: false,
     more: false,
     loadingOlder: false,
     olderFailed: false,
@@ -126,6 +130,7 @@ export function useModelRequests(sessionId: string): ModelRequestsState & {
         source: page.source,
         turns: replace ? page.turns : mergeTurns(s.turns, page.turns),
         whole: page.whole === true,
+        latest: page.latest === true,
         more: replace ? page.before !== null : s.more,
         olderFailed: replace ? false : s.olderFailed,
         error: null,
@@ -154,7 +159,8 @@ export function useModelRequests(sessionId: string): ModelRequestsState & {
   const status = session?.status
 
   // An overview that failed to read, as while the host restarts, is read with the next page.
-  const missing = state.available === true && state.overview === null
+  // So is one of another source, as once the agent's own record takes over from its messages.
+  const missing = state.available === true && state.overview?.source !== state.source
   useEffect(() => {
     if (missing) void readOverview()
   }, [missing, stamp, readOverview])
@@ -390,9 +396,7 @@ export function useRequestRaw(sessionId: string, raw: string | null): RequestRaw
         // The card closed or moved on while it was read, so nothing asks for the copy any more.
         if (epochRef.current !== epoch) return
       }
-      try {
-        await navigator.clipboard.writeText(JSON.stringify(whole.records, null, 2))
-      } catch {
+      if (!(await copyText(JSON.stringify(whole.records, null, 2)))) {
         patch(epoch, { copying: false, copyError: { kind: 'write' } })
         return
       }

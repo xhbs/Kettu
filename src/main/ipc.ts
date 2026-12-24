@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { homedir, networkInterfaces } from 'node:os'
-import { basename, join, posix, win32 } from 'node:path'
+import { basename, isAbsolute, join, posix, win32 } from 'node:path'
 import {
   app,
   BrowserWindow,
@@ -165,6 +165,9 @@ import {
   mergeSettings,
   validateSettingsPatch,
 } from './settings-schema'
+import { parseScreenHandover, screenHostId } from '@shared/screen-window'
+import { registerPageClipboardIpc } from './remote-desktop/clipboard'
+import type { ScreenWindows } from './remote-desktop/screen-windows'
 import type { HostPairingListener, RemoteHost } from './remote-host'
 import { listenChoices } from '../remote-host/addresses'
 import type { RemoteOffers } from './remote-offer'
@@ -172,6 +175,7 @@ import { isRendererUrl, rendererPage } from './renderer'
 import type { TrayHostAgentsFeed } from './tray-host-agents'
 import { limitKeys } from './tray-limit-reads'
 import type { TrayPanel } from './tray-panel'
+import { readPanelComponents } from './tray-themes'
 import type { SettingsStore } from './settings'
 import type { Sharing } from './sharing'
 import { listSshConfigHosts } from './ssh-config'
@@ -220,6 +224,8 @@ import {
   revealThemeFile,
 } from './theme-dialogs'
 import { exportConversationFile } from './conversation-export'
+import { PageOwners } from './page-cleanup'
+import { exportPluginFile } from './plugin-export'
 import { exportUsageFile } from './usage-export'
 import { exportBotFile, saveBotWorkspaceFile } from './bot-export'
 import type { ThemeStore } from './themes'
@@ -231,6 +237,7 @@ import {
   isDevToolsContents,
   isOverlay,
   isPanel,
+  isScreenContents,
   reloadMainWindow,
   syncWindowColorMode,
 } from './window'
@@ -255,6 +262,7 @@ export interface IpcDeps {
   terminalHost: TerminalHost
   deviceHost: DeviceHost
   connectRemoteDesktop(sender: WebContents): void
+  screenWindows: ScreenWindows
   artifacts: Artifacts
   genUiFrames: GenUiFrames
   browserViews: BrowserViews
@@ -392,6 +400,7 @@ const START_ERROR_LIMIT = 16_384
 const PANEL_CHANNELS = new Set<string>([
   'settings:get',
   'themes:get',
+  'themes:read-components',
   'remote:status',
   'island:status',
   'agent-host:connect',
@@ -406,10 +415,27 @@ const PANEL_CHANNELS = new Set<string>([
   'tray:host-agents',
 ])
 
-/**
- * Whether the sender may use `channel`: any for the window's page, the panel's few for its own.
- * The panel is told by its window, since a page can change its URL with history.pushState.
- */
+// What the page of a window that shows a computer's screen may call: the look and the language, the
+// connection to a computer, and its own window.
+const SCREEN_CHANNELS = new Set<string>([
+  'settings:get',
+  'themes:get',
+  'themes:read-css',
+  'themes:read-components',
+  'remote-desktop:open-viewer',
+  'remote-desktop:read-clipboard',
+  'remote-desktop:write-clipboard',
+  'screen-window:target',
+  'screen-window:taken',
+  'screen-window:give-back',
+  'screen-window:close-own',
+])
+
+/** The panel is told by its window, since a page can change its URL with history.pushState. */
+const fromPanel = (event: IpcMainInvokeEvent | IpcMainEvent): boolean =>
+  isPanel(event.sender) || rendererPage(event.senderFrame?.url) === 'tray'
+
+/** Whether the sender may use `channel`: any for the window's page, the panel's few for its own. */
 export function mayUse(event: IpcMainInvokeEvent | IpcMainEvent, channel: string): boolean {
   // The overlays' pages talk only to their own channels, which each checks itself.
   const page = rendererPage(event.senderFrame?.url)
@@ -420,8 +446,8 @@ export function mayUse(event: IpcMainInvokeEvent | IpcMainEvent, channel: string
   )
     return false
   if (page === 'overlay' || page === 'computer-overlay') return false
-  const panel = isPanel(event.sender) || page === 'tray'
-  return !panel || PANEL_CHANNELS.has(channel)
+  if (isScreenContents(event.sender) || page === 'screen') return SCREEN_CHANNELS.has(channel)
+  return !fromPanel(event) || PANEL_CHANNELS.has(channel)
 }
 
 function handle<C extends IpcInvokeChannel>(
@@ -1018,6 +1044,7 @@ export function registerIpcHandlers({
   terminalHost,
   deviceHost,
   connectRemoteDesktop,
+  screenWindows,
   artifacts,
   genUiFrames,
   browserViews,
@@ -1141,6 +1168,12 @@ export function registerIpcHandlers({
     if (typeof id !== 'string' || !THEME_ID.test(id)) return null
     if (!allowedThemeIds().has(id)) return null
     return themes.readPackageCss(id)
+  })
+  handle('themes:read-components', 1, async ({ event }, id) => {
+    if (typeof id !== 'string') return []
+    return fromPanel(event)
+      ? readPanelComponents(id, allowedThemeIds(), themes)
+      : themes.readComponents(id)
   })
   handle('themes:read-tweak-css', 1, async (_, id) => {
     if (typeof id !== 'string' || !THEME_ID.test(id)) return ''
@@ -1313,6 +1346,25 @@ export function registerIpcHandlers({
     return result.canceled ? null : (result.filePaths[0] ?? null)
   })
 
+  handle('dialog:choose-path', 2, async ({ window }, kind, current) => {
+    if (kind !== 'folder' && kind !== 'file') throw new Error('kind must be folder or file')
+    if (current !== null && typeof current !== 'string') {
+      throw new Error('current must be a string or null')
+    }
+    const options: Electron.OpenDialogOptions = {
+      title: t(kind === 'folder' ? 'dialogs.chooseFolder' : 'dialogs.chooseFile'),
+      ...(current && isAbsolute(current) ? { defaultPath: current } : {}),
+      properties:
+        kind === 'folder'
+          ? ['openDirectory', 'createDirectory', 'dontAddToRecent']
+          : ['openFile', 'dontAddToRecent'],
+    }
+    const result = window
+      ? await dialog.showOpenDialog(window, options)
+      : await dialog.showOpenDialog(options)
+    return result.canceled ? null : (result.filePaths[0] ?? null)
+  })
+
   handle('dialog:choose-migration-folder', 1, async ({ window }, defaultPath) => {
     if (defaultPath !== null && typeof defaultPath !== 'string') {
       throw new Error('defaultPath must be a string or null')
@@ -1375,6 +1427,10 @@ export function registerIpcHandlers({
   )
 
   handle('dialog:export-bot', 2, ({ window }, name, zip) => exportBotFile(window, name, zip))
+
+  handle('dialog:export-file', 2, ({ window }, name, content) =>
+    exportPluginFile(window, name, content),
+  )
   handle('dialog:save-bot-file', 2, ({ window }, botId, relPath) =>
     saveBotWorkspaceFile(window, botId, relPath),
   )
@@ -1592,6 +1648,9 @@ export function registerIpcHandlers({
   handle('artifact:open', 1, ({ event }, id) => artifacts.open(event.sender, id))
   handle('artifact:close', 1, ({ event }, url) => artifacts.close(event.sender, url))
   handle('genui:open-frame', 1, ({ event }, html) => genUiFrames.open(event.sender, html))
+  handle('genui:open-plugin-frame', 1, ({ event }, html) =>
+    genUiFrames.open(event.sender, html, 'plugin'),
+  )
   handle('genui:close-frame', 1, ({ event }, url) => genUiFrames.close(event.sender, url))
   handle('artifact:thumbnail', 3, (_, id, version, layout) =>
     artifacts.thumbnail(id, version, layout),
@@ -1639,6 +1698,8 @@ export function registerIpcHandlers({
   handle('sharing:open-link', 1, (_, id) => sharing.openLink(id))
   handle('sharing:visitors', 1, (_, id) => sharing.visitors(id))
   handle('sharing:unpublish', 1, (_, id) => sharing.unpublish(id))
+  handle('sharing:open-page', 1, (_, ref) => sharing.openPage(ref))
+  handle('sharing:stop-page', 1, (_, ref) => sharing.stopPage(ref))
   handle('sharing:set-auto', 1, (_, enabled) => sharing.setAuto(enabled))
   // The store checks the patch against the server's spec in the settings.
   handle('marketplace:set-keys', 1, (_, patch) => marketKeys.set(patch))
@@ -1734,30 +1795,25 @@ export function registerIpcHandlers({
 
   handle('remote:status', 0, () => remoteStatus())
   // Each code belongs to the page that opened it, which alone hears it and answers it.
-  const codeOwners = new Map<number, WebContents>()
+  const codeOwners = new PageOwners<WebContents>((id) => remoteHost.closePairing(id))
   handle('remote:pair', 0, ({ event }) => {
     const page = event.sender
     const codeId = remoteHost.pair((pairing) => {
-      if (pairing.state === 'added' || pairing.state === 'void') codeOwners.delete(codeId!)
+      if (pairing.state === 'added' || pairing.state === 'void') codeOwners.release(codeId!)
       sendEvent(page, 'remote:pairing', { codeId: codeId!, pairing })
     })
     if (codeId === null) return null
-    codeOwners.set(codeId, page)
-    page.once('destroyed', () => {
-      if (codeOwners.get(codeId) !== page) return
-      codeOwners.delete(codeId)
-      remoteHost.closePairing(codeId)
-    })
+    codeOwners.add(codeId, page)
     return codeId
   })
   const ownCode = (sender: WebContents, value: unknown): number | null => {
     const codeId = pairingCode(value)
-    return codeOwners.get(codeId) === sender ? codeId : null
+    return codeOwners.owns(codeId, sender) ? codeId : null
   }
   handle('remote:pair-close', 1, ({ event }, codeId) => {
     const owned = ownCode(event.sender, codeId)
     if (owned === null) return
-    codeOwners.delete(owned)
+    codeOwners.release(owned)
     remoteHost.closePairing(owned)
   })
   handle('remote:pair-answer', 3, ({ event }, codeId, add, name) => {
@@ -2050,22 +2106,20 @@ export function registerIpcHandlers({
   handle('hosts:status', 0, () => hostsStatus())
   // Each pairing belongs to the page that pasted its link or typed the SSH address, which alone
   // hears it.
-  const pairOwners = new Map<number, WebContents>()
+  const pairOwners = new PageOwners<WebContents>((id) => remoteHost.closeHostPairing(id))
   const pairFor = async (
     page: WebContents,
     start: (listener: HostPairingListener) => Promise<number | null>,
   ): Promise<HostPairStart> => {
+    // One can end before its id is back here.
+    let over = false
     const pairId = await start((id, pairing) => {
-      if (pairing.state === 'added' || pairing.state === 'failed') pairOwners.delete(id)
+      over ||= pairing.state === 'added' || pairing.state === 'failed'
+      if (over) pairOwners.release(id)
       sendEvent(page, 'hosts:pairing', { pairId: id, pairing })
     })
     if (pairId === null) return { kind: 'unavailable' }
-    pairOwners.set(pairId, page)
-    page.once('destroyed', () => {
-      if (pairOwners.get(pairId) !== page) return
-      pairOwners.delete(pairId)
-      remoteHost.closeHostPairing(pairId)
-    })
+    if (!over) pairOwners.add(pairId, page)
     return { kind: 'pairing', pairId }
   }
   handle('hosts:pair', 2, async ({ event }, value, target): Promise<HostPairStart> => {
@@ -2144,12 +2198,12 @@ export function registerIpcHandlers({
     const pairId = pairingCode(value)
     // Only a computer that serves devices itself can let the host it connects to in.
     const letIn = reverse && settings.get().remote.enabled
-    if (pairOwners.get(pairId) === event.sender) remoteHost.matchHostPairing(pairId, match, letIn)
+    if (pairOwners.owns(pairId, event.sender)) remoteHost.matchHostPairing(pairId, match, letIn)
   })
   handle('hosts:pair-close', 1, ({ event }, value) => {
     const pairId = pairingCode(value)
-    if (pairOwners.get(pairId) !== event.sender) return
-    pairOwners.delete(pairId)
+    if (!pairOwners.owns(pairId, event.sender)) return
+    pairOwners.release(pairId)
     remoteHost.closeHostPairing(pairId)
   })
   handle('hosts:rename', 2, (_, id, name) =>
@@ -2530,6 +2584,31 @@ export function registerIpcHandlers({
       params && typeof params === 'object' ? (params as Record<string, unknown>) : undefined,
     )
   })
+  registerPageClipboardIpc(handle, clipboard)
+  handle('screen-windows:list', 0, () => screenWindows.list())
+  handle('screen-window:target', 0, ({ event }) => screenWindows.targetOf(event.sender))
+  on('screen-window:open', (_, value) => {
+    const handover = parseScreenHandover(value)
+    if (handover) screenWindows.open(handover)
+  })
+  on('screen-window:focus', (_, value) => {
+    const hostId = screenHostId(value)
+    if (hostId) screenWindows.focus(hostId)
+  })
+  on('screen-window:ask-back', (_, value) => {
+    const hostId = screenHostId(value)
+    if (hostId) screenWindows.askBack(hostId)
+  })
+  on('screen-window:close', (_, value) => {
+    const hostId = screenHostId(value)
+    if (hostId) screenWindows.close(hostId)
+  })
+  on('screen-window:taken', (event) => screenWindows.setTaken(event.sender))
+  on('screen-window:give-back', (event, value) => {
+    const handover = parseScreenHandover(value)
+    if (handover) screenWindows.giveBack(event.sender, handover)
+  })
+  on('screen-window:close-own', (event) => screenWindows.closeOf(event.sender))
   on('host-sessions:connect', (event) => {
     hostSessions.connect(event.sender)
     remoteHost.connectWindowEvents(event.sender)

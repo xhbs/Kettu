@@ -2,6 +2,7 @@
 // settings and the host's actions in Settings, with the checks the window's calls have. Main and
 // the daemon each hand it what they run, so it never imports Electron.
 
+import type { ThemeComponentSource } from '@shared/theme-components/files'
 import { stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { ComputerUseStatus } from '@shared/computer-use'
@@ -22,6 +23,7 @@ import {
 } from '@shared/remote/device'
 import {
   parseReverseHost,
+  type DiscoveryApprover,
   type DiscoveryRequestEvent,
   type ReverseGrant,
   type ReverseHost,
@@ -258,7 +260,12 @@ export interface AdminRemote {
   /** The request of a device of the account that waits now, if any. */
   pendingDiscovery(): DiscoveryRequestEvent | null
   /** An answer to it from the paired device named `by`: true when it was the first and counted. */
-  answerDiscovery(requestId: number, add: boolean, name: string, by: string): Promise<boolean>
+  answerDiscovery(
+    requestId: number,
+    add: boolean,
+    name: string,
+    by: DiscoveryApprover,
+  ): Promise<boolean>
   /**
    * Keeps the calling device's own host as a host of this computer's client; `unsupported` where
    * there is none, as under the daemon, and null when it could not be kept.
@@ -307,6 +314,8 @@ export interface AdminSharing {
   openLink(id: unknown): Promise<SharingOpenResult>
   visitors(id: unknown): Promise<number | null>
   unpublish(id: unknown): Promise<SharingResult>
+  openPage(ref: unknown): Promise<SharingOpenResult>
+  stopPage(ref: unknown): Promise<SharingResult>
   setAuto(enabled: unknown): SharingResult
 }
 
@@ -325,6 +334,7 @@ export interface AdminThemes {
     select: ThemeSelect,
   ): Promise<ThemeMarketplaceInstallResult>
   readPackageCss?(id: string): Promise<string | null>
+  readComponents?(id: string): Promise<ThemeComponentSource[]>
   readTweakCss?(id: string): Promise<string>
   readPackageAssetBytes?(
     id: string,
@@ -695,6 +705,7 @@ export class HostAdmin {
         title,
         body,
         ...(message.allowOnce ? { allowOnce: message.allowOnce } : {}),
+        ...(message.reminder ? { reminder: message.reminder, soundScenario: 'approval' } : {}),
       }
     }
     this.deps.send({ type: 'attention', attention }, null)
@@ -972,7 +983,7 @@ export class HostAdmin {
         }
         const { requestId, add, name } = fields(params)
         if (typeof add !== 'boolean') throw invalid('"add" must be a boolean')
-        const by = this.deviceNamed(deviceId)
+        const by = { id: deviceId, name: this.deviceNamed(deviceId) }
         const counted = await remote.answerDiscovery(
           pairingCode(requestId),
           add,
@@ -1130,6 +1141,10 @@ export class HostAdmin {
         return this.sharing().visitors(fields(params).id)
       case 'sharing.unpublish':
         return this.sharing().unpublish(fields(params).id)
+      case 'sharing.openPage':
+        return this.sharing().openPage(fields(params).ref)
+      case 'sharing.stopPage':
+        return this.sharing().stopPage(fields(params).ref)
       case 'sharing.setAuto':
         return this.sharing().setAuto(fields(params).enabled)
       case 'updates.status': {
@@ -1442,6 +1457,11 @@ export class HostAdmin {
         const { id } = fields(params)
         if (typeof id !== 'string' || !THEME_ID.test(id)) throw invalid('Not a theme id')
         return (await this.deps.themes.readPackageCss?.(id)) ?? null
+      }
+      case 'themes.components': {
+        const { id } = fields(params)
+        if (typeof id !== 'string' || !THEME_ID.test(id)) throw invalid('Not a theme id')
+        return (await this.deps.themes.readComponents?.(id)) ?? []
       }
       case 'themes.readTweakCss': {
         const { id } = fields(params)

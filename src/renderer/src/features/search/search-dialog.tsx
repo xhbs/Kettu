@@ -1,8 +1,17 @@
-import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ComponentProps,
+  type ReactElement,
+  type ReactNode,
+} from 'react'
 import { Dialog as DialogPrimitive } from '@base-ui/react/dialog'
 import {
   Add01Icon,
-  Archive01Icon,
+  Archive03Icon,
   ArrowRight01Icon,
   BrowserIcon,
   Clock01Icon,
@@ -15,6 +24,7 @@ import {
   KeyboardIcon,
   PaintBoardIcon,
   GridTableIcon,
+  HierarchySquare02Icon,
   PencilEdit02Icon,
   PieChartIcon,
   Presentation01Icon,
@@ -36,21 +46,25 @@ import {
   CommandMenu,
   type Command,
   type CommandGroup,
+  type CommandWords,
 } from '@renderer/components/affect/command-menu'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { WORKFLOW_ICON } from '@renderer/features/session/new-session/workflow-picks'
-import { VIEW_ICONS } from '@renderer/features/plugin-views/icons'
 import { openPluginPage } from '@renderer/features/marketplace/plugin-landing'
 import { PluginTile } from '@renderer/features/plugin-views/plugin-tile'
 import { runPluginAction } from '@renderer/features/plugin-views/run-action'
+import { pluginIcon } from '@renderer/features/slots/plugin-icon'
+import { openPluginMain } from '@renderer/stores/plugin-page'
 import { Button } from '@renderer/components/ui/button'
 import { Dialog, DialogPortal } from '@renderer/components/ui/dialog'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import type { ArtifactKind } from '@renderer/features/artifacts/model'
 import { keyCaps } from '@renderer/features/shell/shortcuts'
 import { ProjectMark } from '@renderer/features/shell/project-icon'
+import { useThemeComponent } from '@renderer/features/theme-components/hooks'
+import { ThemedControl } from '@renderer/features/theme-components/themed-control'
 import { hydrateSessionSummary } from '@renderer/stores/archived-sessions'
 import { artifactListShown, useArtifactsStore } from '@renderer/stores/artifacts'
 import { useBotsStore } from '@renderer/stores/bots'
@@ -86,6 +100,7 @@ import {
   GLOBAL_SCOPE_KIND,
   isSearchEntryStale,
   isSearchGroupStale,
+  parentThatMatched,
   resolveGroupMoreAction,
   resolveSearchFeedbackState,
   type HostSearchFailure,
@@ -104,6 +119,7 @@ import {
   type SearchScope,
 } from './search-model'
 import { useConversationHits } from './use-conversation-hits'
+import { usePluginResults } from './use-plugin-results'
 import {
   useArchivedSessionMatchCount,
   useConversationEntries,
@@ -265,6 +281,14 @@ function openEntry(entry: SearchEntry): void {
       else runAction(entry.action)
       break
     case 'pluginAction':
+      if (entry.run) {
+        entry.run()
+        break
+      }
+      if (entry.viewId !== undefined) {
+        openPluginMain({ hostId: entry.hostId, pluginId: entry.pluginId, viewId: entry.viewId })
+        break
+      }
       void runPluginAction({
         hostId: entry.hostId,
         pluginId: entry.pluginId,
@@ -308,13 +332,15 @@ function SearchPalette() {
     [expansionContext],
   )
   const archived = useLazyArchivedSessions(includeArchived, query)
-  const found = useSearchEntries({ includeArchived, lazyArchived: archived.summaries })
+  const found = useSearchEntries({ includeArchived, lazyArchived: archived.items })
   const conversations = useConversationHits(query, includeArchived)
   const others = useOtherHosts()
   const namesHosts = useNamesHosts()
   const windowHost = useWindowHost()
   const said = useConversationEntries(conversations.hits, includeArchived)
-  const entries = useMemo(() => [...found, ...said], [found, said])
+  const added = usePluginResults(query)
+  const { rows } = added
+  const entries = useMemo(() => [...found, ...said, ...rows], [found, said, rows])
   const results = useMemo(
     () => runSearch(entries, query, scope, expanded),
     [entries, query, scope, expanded],
@@ -329,6 +355,34 @@ function SearchPalette() {
         part.match ? <mark key={i}>{part.text}</mark> : <Fragment key={i}>{part.text}</Fragment>,
       ),
     [words],
+  )
+  const themed = useThemeComponent('search.result')
+  const drawRow = useMemo(
+    () =>
+      themed
+        ? (
+            row: ReactElement<ComponentProps<'button'>>,
+            command: Command,
+            { icon, label, hint, detail, keys }: CommandWords,
+          ) => (
+            <ThemedControl
+              of={themed}
+              control={row}
+              data={{
+                kind: command.kind ?? 'action',
+                title: command.label,
+                about: command.hint,
+                snippet: command.detail,
+                when: command.trail,
+                keys,
+                selected: row.props['aria-selected'] === true,
+                disabled: command.disabled === true,
+              }}
+              parts={{ icon, title: label, about: hint, snippet: detail }}
+            />
+          )
+        : undefined,
+    [themed],
   )
 
   // The artifact list is read while the palette shows; routines, bots and tasks load with the window.
@@ -350,6 +404,7 @@ function SearchPalette() {
     (scope === 'bots' && !botsLoaded) ||
     (scope === 'tasks' && !tasksLoaded)
 
+  const pluginsSearching = scope === 'all' && added.searching
   const feedback = resolveSearchFeedbackState({
     scope,
     includeArchived,
@@ -358,7 +413,7 @@ function SearchPalette() {
     scopeLoading,
     conversations: {
       short: conversations.short,
-      searching: conversations.searching,
+      searching: conversations.searching || pluginsSearching,
       failures: conversations.failures,
     },
     archived: {
@@ -401,6 +456,7 @@ function SearchPalette() {
               moreAction.kind === 'scope'
                 ? `${SHOW_ALL}${moreAction.scope}`
                 : `${EXPAND}${moreAction.expandKey}`,
+            kind: 'more',
             label: t('search.showAll', { count: group.total }),
             icon: <Icon icon={ArrowRight01Icon} size={16} />,
             ...(groupStale ? { disabled: true } : {}),
@@ -415,7 +471,13 @@ function SearchPalette() {
       label,
       logo,
       commands: [
-        ...group.items.map((entry) => commandOf(entry, isSearchEntryStale(entry, stale))),
+        ...group.items.map((entry) => {
+          const command = commandOf(entry, isSearchEntryStale(entry, stale))
+          const parent = entry.kind === 'session' ? parentThatMatched(entry.parent, words) : null
+          if (parent === null) return command
+          const hint = [t('search.subSessionOf', { title: parent }), entry.meta]
+          return { ...command, hint: hint.filter(Boolean).join(' \u00b7 ') }
+        }),
         ...more,
       ],
     }
@@ -467,12 +529,16 @@ function SearchPalette() {
     // A quick answer shows nothing in between; a slow one shows rows where the results will be.
     empty = (
       <div className="kettu-search-empty" role="status">
-        {conversations.slow &&
+        {pluginsSearching ? (
+          <span>{t('search.searchingPlugins')}</span>
+        ) : (
+          conversations.slow &&
           (scope === 'conversations' ? (
             <ConversationSkeleton />
           ) : (
             <span>{t('search.searching')}</span>
-          ))}
+          ))
+        )}
       </div>
     )
   } else if (feedback.emptyMode === 'loading-archived') {
@@ -636,6 +702,7 @@ function SearchPalette() {
       : feedback.showArchivedLoadingNote
         ? t('search.loadingArchived')
         : null,
+    results.groups.length > 0 && pluginsSearching && t('search.searchingPlugins'),
   ].filter(Boolean)
 
   // The count of what was found, for those who cannot see the list change.
@@ -655,7 +722,7 @@ function SearchPalette() {
       onMouseDown={(e) => e.preventDefault()}
       onClick={() => setIncludeArchived((on) => !on)}
     >
-      <Icon icon={Archive01Icon} size={13} />
+      <Icon icon={Archive03Icon} size={13} />
       <span>{t('search.includeArchived')}</span>
     </button>
   ) : undefined
@@ -678,6 +745,7 @@ function SearchPalette() {
       status={status}
       labels={{ input: t('nav.search'), scopes: t('search.scopes'), list: t('nav.search') }}
       mark={mark}
+      drawItem={drawRow}
       hints={
         <>
           <span className="sr-only" role="status">
@@ -751,12 +819,14 @@ const KIND_ICON: Record<ArtifactKind, IconSvgElement> = {
   web: BrowserIcon,
   canvas: PaintBoardIcon,
   sheet: GridTableIcon,
+  diagram: HierarchySquare02Icon,
 }
 
 /** One result as the menu's row: its mark, its name, a line about it and when, and its keys. */
 function commandOf(entry: SearchEntry, disabled = false): Command {
   const base = {
     id: entry.key,
+    kind: entry.kind,
     label: entry.title,
     hint: entry.meta ?? undefined,
     trail: entry.trailing ?? undefined,
@@ -824,7 +894,7 @@ function commandOf(entry: SearchEntry, disabled = false): Command {
     case 'pluginAction':
       return {
         ...base,
-        icon: <Icon icon={entry.icon ? VIEW_ICONS[entry.icon] : FlashIcon} size={16} />,
+        icon: <Icon icon={entry.icon ? pluginIcon(entry.icon) : FlashIcon} size={16} />,
       }
   }
 }

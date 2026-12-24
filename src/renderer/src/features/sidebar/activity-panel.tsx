@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from 'react'
 import { ArrowDown01Icon } from '@hugeicons/core-free-icons'
+import { AnimatePresence } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { Project, ProjectGroup } from '@shared/agent-host'
@@ -25,6 +26,7 @@ import {
   type ActivityViewId,
   type ActivityViewSizingMode,
 } from '@shared/sidebar-activity-layout'
+import { needsYou, userWaitingCount } from '@shared/session-groups'
 import { isGloballyPinned } from '@shared/session-pin'
 import { retryHostState } from '@renderer/app/bootstrap'
 import { Button } from '@renderer/components/ui/button'
@@ -109,10 +111,12 @@ import {
   useSidebarGlide,
 } from './sidebar-glide'
 import { moveHost, moveRowFocus, toggleGroup, useHasNoProjectRow } from './sidebar-group-actions'
+import { useShownRows } from './shown-rows'
 import { SidebarFilterBar } from './sidebar-view-controls'
 import { FilterChip, ProjectsHeadingMenuItems, ProjectsHeadingTools } from './projects-heading'
 import { SortableList } from './sortable-list'
 import { useSidebarStatusMatches } from './use-sidebar-status-matches'
+import { useViewFold } from './view-fold'
 
 const EMPTY_PROJECT_GROUPS: readonly ProjectGroup[] = []
 
@@ -135,10 +139,12 @@ function FoldedViewSignals({
 
 /** Independently scrollable explorer view body with glide-fill hover and header scroll hairline. */
 function ExplorerViewBody({
+  closing,
   syncScroll,
   onScrolledChange,
   children,
 }: {
+  closing: boolean
   syncScroll?: boolean
   onScrolledChange: (scrolled: boolean) => void
   children: ReactNode
@@ -168,7 +174,7 @@ function ExplorerViewBody({
   }, [onScrolledChange, syncScroll])
 
   return (
-    <div ref={bodyRef} className="kettu-ab-view__body">
+    <div ref={bodyRef} inert={closing} className="kettu-ab-view__body">
       <div ref={contentRef} className="flex min-h-0 flex-col">
         {children}
       </div>
@@ -183,6 +189,7 @@ function ExplorerViewSection({
   headless = false,
   count,
   open,
+  closing,
   sizing,
   height,
   sashDraggable,
@@ -208,6 +215,8 @@ function ExplorerViewSection({
   headless?: boolean
   count?: number | null
   open: boolean
+  /** Folded, with its list still gliding shut. */
+  closing: boolean
   sizing: ActivityViewSizingMode
   height?: number
   sashDraggable?: boolean
@@ -261,7 +270,7 @@ function ExplorerViewSection({
         {count != null && <span className="kettu-ab-view__count">{count}</span>}
       </button>
       {chip}
-      {!open && foldedSummary}
+      <AnimatePresence initial={false}>{!open && foldedSummary}</AnimatePresence>
       {headerEnd}
       {tools && <span className="kettu-ab-view__tools">{tools}</span>}
     </div>
@@ -313,8 +322,8 @@ function ExplorerViewSection({
         headContent
       )}
       {open && subHeader}
-      {open && (
-        <ExplorerViewBody syncScroll={syncScroll} onScrolledChange={setScrolled}>
+      {(open || closing) && (
+        <ExplorerViewBody closing={closing} syncScroll={syncScroll} onScrolledChange={setScrolled}>
           {children}
         </ExplorerViewBody>
       )}
@@ -386,8 +395,11 @@ function useProjectsFoldedSignals({
           ? includePins || !noProjectPinned(noProjects, h)
           : owner !== undefined && scopedProjectKeys.has(normalizeProjectPathKey(owner.path))
         if (!inScope) continue
-        if (summary.status === 'awaiting_permission' || summary.permissionCount > 0) {
+        if (needsYou(summary) || userWaitingCount(summary) > 0 || summary.folderAsk) {
           waiting = true
+        } else if (summary.status === 'awaiting_permission' || summary.permissionCount > 0) {
+          // A Bot answers for its work session.
+          running = true
         }
         if (summary.status === 'running' || summary.status === 'starting') {
           running = true
@@ -412,6 +424,7 @@ function useProjectsFoldedSignals({
 export function ActivityPanel() {
   const { t } = useTranslation(['sidebar', 'bots', 'common'])
   const panelRef = useRef<HTMLDivElement>(null)
+  useShownRows(panelRef)
   const viewsRef = useRef<HTMLDivElement>(null)
   const viewElsRef = useRef<Partial<Record<ActivityViewId, HTMLElement | null>>>({})
 
@@ -635,6 +648,8 @@ export function ActivityPanel() {
     ]
   }, [byHost, showBots, botsOpen, projectsOpen])
 
+  const listed = useViewFold(viewsRef, orderedViews, loaded && sidebarView !== 'activity')
+
   // Sash resize state (live drag preview + persisted client heights).
   const storedHeights = useViewStore((s) => s.activityViewHeights)
   const [dragHeights, setDragHeights] = useState<ActivityViewHeightsMap | null>(null)
@@ -851,6 +866,7 @@ export function ActivityPanel() {
                     name={t('bots:sidebar.section')}
                     count={botsSummary.totalCount > 0 ? botsSummary.totalCount : null}
                     open={botsOpen}
+                    closing={!botsOpen && listed.has('bots')}
                     sizing={layout.mode}
                     height={layout.height}
                     sashDraggable={sashDraggable}
@@ -887,6 +903,7 @@ export function ActivityPanel() {
                   headless={byHost}
                   count={shownProjects.length > 0 ? shownProjects.length : null}
                   open={projectsOpen}
+                  closing={!projectsOpen && listed.has('projects')}
                   sizing={layout.mode}
                   height={layout.height}
                   sashDraggable={sashDraggable}

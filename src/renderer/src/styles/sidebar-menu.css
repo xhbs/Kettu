@@ -25,7 +25,7 @@
     [data-slot$='sub-trigger'],
     [data-slot$='checkbox-item'],
     [data-slot$='radio-item']
-  ) {
+  ):not([data-kc]) {
   min-height: calc(30px * var(--ui-scale));
   height: calc(30px * var(--ui-scale));
   gap: 10px;
@@ -34,7 +34,7 @@
   white-space: nowrap;
 }
 /* An item that says why it is disabled, on lines of its own under the name. */
-[data-menu-look='kettu'] [data-slot$='menu-item'][data-reason] {
+[data-menu-look='kettu'] [data-slot$='menu-item'][data-reason]:not([data-kc]) {
   height: auto;
   padding-block: 6px;
   white-space: normal;
@@ -180,6 +180,10 @@
     .kettu-row-end:has(> .kettu-bot-fold) {
     opacity: 1;
     pointer-events: auto;
+  }
+  /* One avatar or +N beside the room of the two buttons. */
+  .kettu-host-row[data-has-tools] .kettu-row-end:has(> .kettu-bot-fold) {
+    min-width: calc(76px * var(--ui-scale));
   }
   .kettu-host-row .kettu-row-end > .kettu-bot-fold + .kettu-host-row__end {
     min-width: calc(48px * var(--ui-scale));

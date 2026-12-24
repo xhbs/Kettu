@@ -40,7 +40,6 @@ import type { ReplayKeeper } from '../artifacts/entries'
 import type { BotTargetAccessAnswer } from '../bots/tools'
 import type { AgentConnection, PermissionAnswer, SessionTarget } from '../connection'
 import { pathKey } from '../paths'
-import type { AnsweredServer } from '../project-mcp'
 import type { FolderServer, FolderSettings } from '../project-settings'
 import type { AgyAutoCompactState } from '../acp/agy-compact'
 import type { LastRequest as SessionLastRequest } from '@shared/model-requests'
@@ -96,6 +95,8 @@ interface TurnCacheCheck {
   compacted: boolean
   /** Number of model requests observed during this turn. */
   requestCount: number
+  /** The most input tokens one of its requests had, cached ones included; absent until one says. */
+  peakContextTokens?: number
 }
 
 /** 回合取消链路的关键阶段单调时间戳（毫秒），用于定位停止卡顿阶段（#4721 / #4722）。 */
@@ -110,6 +111,22 @@ export interface TurnCancelTrace {
 
 export function elapsedCancelMs(start: number, end: number): number {
   return Math.max(0, Math.round(end - start))
+}
+
+/** The level a message from outside runs at, with Kettu's gate for it and the one it replaced. */
+export interface OutsideTurn {
+  level: BotGrantLevel
+  /** Whom it answers, by which its level is measured again when the owner lowers it. */
+  sender: { role?: string; chatId?: string }
+  running: boolean
+  before: PermissionScope | null
+  applied: PermissionScope | null
+  /** Whether the agent's mode was set for it already. */
+  set?: true
+  /** Helpers at work since before it, which the owner or someone at full access had started. */
+  trusted: string[]
+  /** Whether something waits for the helpers it left. */
+  held?: true
 }
 
 export interface Turn {
@@ -151,6 +168,10 @@ export interface Turn {
   promptDispatched?: boolean
   /** What must finish before the agent gets the prompt; the turn fails when it does. */
   ready?: Promise<void>
+  /** Whether its message goes to the agent (`giving`) or got there (`given`); unset before. */
+  handover?: 'giving' | 'given'
+  /** The queued items it took. */
+  took?: string[]
   /** 取消请求发出后的阶段耗时追踪记录，在 endTurn/failTurn 收敛时消费并输出日志。 */
   cancelTrace?: TurnCancelTrace
   fallback: ReturnType<typeof setTimeout> | null
@@ -329,6 +350,14 @@ export interface PendingRequest {
   answer(answer: PermissionAnswer): void
 }
 
+/** The mode asked for a session somebody but the user starts, and the rank its starter has. */
+export interface StartedModeAsk {
+  starter: ModeRank | null
+  wanted: string | null
+  /** A plugin whose sessions stop at Auto, and at the agent's own mode: held as any other start. */
+  toAuto?: true
+}
+
 /**
  * The mode of a session another session's agent, plugin, or workflow started: the starter's
  * server-verified rank (null for an unranked harness), the mode it asked for, the server-verified
@@ -339,6 +368,11 @@ export interface StartedModeHold {
   wanted: string | null
   scope: StartedScope
   ceiling: ModeRank | null
+  /**
+   * A plugin starts it: it begins in the mode the user's own new session of the agent would, and
+   * goes no further than `starter`, or than that mode when the user set none for the plugin.
+   */
+  byPlugin?: true
 }
 
 export interface PendingRestart {
@@ -423,6 +457,8 @@ export interface Live {
   /** Last interactive turn sender preserved across internal turns (`portId === null`) for browser routing. */
   lastBrowserSender: TurnSender | null
   failure: Failure | null
+  /** The user, or the agent having no such session, settled that the next attach opens a new one. */
+  startOver?: boolean
   /** The sign-in notices it shows, settled once the agent reports it is signed in. */
   signInNotices: string[]
   unread: boolean
@@ -627,6 +663,8 @@ export interface Live {
   routineUserTakenOver: boolean
   /** Set while a Bot's message runs in this user session under `routineScope`, cleared at its end. */
   botTurn: boolean
+  /** Someone outside's turn, or the background work it left: what it runs at, and what to put back. */
+  outsideTurn: OutsideTurn | null
   /** A session another session's agent or a workflow started: what its mode is held to. */
   startedMode: StartedModeHold | null
   /** Task-level permission policy handed to a workflow step session, if any. */
@@ -764,14 +802,6 @@ export interface ProjectAsk {
   files: string[]
   /** The servers the harness runs itself once the folder's settings may apply. */
   selfRun?: string[]
-}
-
-/** A session's open card for its folder, with what its answer is kept for. */
-export interface ProjectCard {
-  entryId: string
-  folder: string
-  servers: AnsweredServer[]
-  settings: { harness: HarnessId; digest: string } | null
 }
 
 /** 单条 Bot 目标授权卡片的活跃等待者，按 `(sessionId, entryId)` 隔离以避免跨会话冲突并统一管理超时句柄。 */

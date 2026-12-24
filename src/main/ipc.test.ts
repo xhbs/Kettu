@@ -393,6 +393,7 @@ describe('mayUse', () => {
     contents.mainFrame.url = 'http://localhost:5173/tray.html'
     for (const channel of [
       'settings:get',
+      'themes:read-components',
       'remote:status',
       'island:status',
       'agent-host:connect',
@@ -406,6 +407,8 @@ describe('mayUse', () => {
     }
     for (const channel of [
       'settings:update',
+      'themes:read-css',
+      'themes:install-marketplace',
       'shell:open-file',
       'editors:open-default',
       'terminal-host:connect',
@@ -415,6 +418,7 @@ describe('mayUse', () => {
       'remote:discovery-answer',
       'hosts:pair-discovered',
       'genui:open-frame',
+      'genui:open-plugin-frame',
       'genui:close-frame',
       'island:retry',
     ]) {
@@ -431,6 +435,40 @@ describe('mayUse', () => {
       'tray:open',
       'tray:host-agents',
       'app:get-info',
+    ]) {
+      expect(mayUse(eventFrom(contents), channel)).toBe(false)
+    }
+  })
+
+  it("takes only its own channels from a window that shows another computer's screen", () => {
+    const contents = new FakeContents()
+    contents.mainFrame.url = 'http://localhost:5173/screen.html'
+    for (const channel of [
+      'settings:get',
+      'themes:get',
+      'themes:read-css',
+      'remote-desktop:open-viewer',
+      'remote-desktop:read-clipboard',
+      'remote-desktop:write-clipboard',
+      'screen-window:target',
+      'screen-window:taken',
+      'screen-window:give-back',
+      'screen-window:close-own',
+    ]) {
+      expect(mayUse(eventFrom(contents), channel)).toBe(true)
+    }
+    for (const channel of [
+      'settings:update',
+      'agent-host:connect',
+      'host-sessions:connect',
+      'hosts:status',
+      'shell:open-file',
+      'terminal-host:connect',
+      'remote-desktop:connect',
+      'tray:open',
+      'screen-windows:list',
+      'screen-window:open',
+      'screen-window:close',
     ]) {
       expect(mayUse(eventFrom(contents), channel)).toBe(false)
     }

@@ -333,6 +333,7 @@ export const HARNESS_CAPABILITIES: Readonly<Record<HarnessId, HarnessCapabilityM
     usageHistory: SUPPORTED,
     sideChat: SUPPORTED,
   }),
+  plugin: acpProfile(LIMITS_NOT_YET_SUPPORTED),
   'fake-agent': acpProfile(SUPPORTED, {
     fork: SUPPORTED,
     contextBreakdown: SUPPORTED,
@@ -355,6 +356,7 @@ export const HARNESS_CAPABILITIES: Readonly<Record<HarnessId, HarnessCapabilityM
   }),
   kilo: acpProfile(SUPPORTED),
   kimi: acpProfile(SUPPORTED),
+  kiro: acpProfile(SUPPORTED),
   minimax: acpProfile(SUPPORTED),
   'mistral-vibe': acpProfile(SUPPORTED),
   qoder: acpProfile(SUPPORTED),
@@ -388,7 +390,6 @@ export const HARNESS_CAPABILITIES: Readonly<Record<HarnessId, HarnessCapabilityM
   glm: acpProfile(LIMITS_NOT_YET_SUPPORTED),
   hermes: acpProfile(LIMITS_NOT_YET_SUPPORTED),
   kimchi: acpProfile(LIMITS_NOT_YET_SUPPORTED),
-  kiro: acpProfile(LIMITS_NOT_YET_SUPPORTED),
   nova: acpProfile(LIMITS_NOT_YET_SUPPORTED),
   omp: acpProfile(LIMITS_NOT_YET_SUPPORTED),
   stakpak: acpProfile(LIMITS_NOT_YET_SUPPORTED),

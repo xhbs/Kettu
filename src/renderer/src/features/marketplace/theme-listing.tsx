@@ -2,6 +2,7 @@
 // package's picture for the mode when it has one), then the header, the facts grid, contrast and
 // custom CSS notes, what installing changes and the description.
 
+import { useListingText } from './use-item-text'
 import { useMemo, useState, type CSSProperties } from 'react'
 import {
   Alert02Icon,
@@ -20,7 +21,6 @@ import {
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import { communityDescription, communityName } from '@shared/market-community'
 import type { MarketListing, MarketThemePart } from '@shared/market-publish'
 import { cleanItemCopy } from '@shared/marketplace-item'
 import {
@@ -64,6 +64,8 @@ import {
 import { ListingReadme, ScreenshotsSection, WhatHappensSection } from './item-page-sections'
 import { publisherItem } from './published-keys'
 import { ReportDialog } from './report-dialog'
+import { useInstalledLine, useNeededKettu } from './share-hooks'
+import { CopyLinkButton, UpdateKettuButton } from './share-link'
 import { SaveThemeDialog } from './save-theme-dialog'
 import {
   summaryContrastTotal,
@@ -92,23 +94,25 @@ export function ThemeListingPage({
   back: () => void
   preview?: boolean
 }) {
-  const { t, i18n } = useTranslation(['marketplace', 'settings', 'common', 'files'])
+  const { t } = useTranslation(['marketplace', 'settings', 'common', 'files'])
   const scope = useHostScope()
   const formatReason = useReason()
-  const locale = i18n.language
   const appDark = useDark()
   const [reporting, setReporting] = useState(false)
   const [savePackageOpen, setSavePackageOpen] = useState(false)
   const [checkingUpdates, setCheckingUpdates] = useState(false)
 
-  const localizedName = communityName(listing, locale)
-  const localizedDescription = communityDescription(listing, locale)
+  const { name: localizedName, description: localizedDescription } = useListingText(listing, {
+    preview,
+  })
   const publisherName = formatPublisherLabel(listing.handle, listing.official)
   const updated = Date.parse(listing.updatedAt)
 
   const action = useMarketplaceThemeAction(listing.id, localizedName)
   const installed = preview ? undefined : action.installed
   const summary = listing.theme
+  const installedLine = useInstalledLine()
+  const needsKettu = useNeededKettu(listing, !preview && !installed)
 
   const supportedModes: ThemeMode[] = useMemo(() => {
     if (summary?.modes && summary.modes.length > 0) return [...summary.modes]
@@ -389,6 +393,7 @@ export function ThemeListingPage({
       />
 
       <ItemHero
+        kind="theme"
         tile={
           <ThemePreview
             light={lightPreview}
@@ -402,6 +407,14 @@ export function ThemeListingPage({
         verified={listing.official}
         kindLabel={t('marketplace:kind.theme')}
         description={localizedDescription}
+        note={
+          needsKettu
+            ? t('marketplace:share.needsKettu', {
+                needed: needsKettu.kettu,
+                current: needsKettu.current,
+              })
+            : installedLine(installed?.marketplace?.version, action.updateVersion)
+        }
         onPublisher={
           preview ? undefined : () => openMarketplace({ item: publisherItem(listing.handle), tab })
         }
@@ -444,6 +457,8 @@ export function ThemeListingPage({
                   {t('marketplace:listing.installed')}
                 </span>
               )
+            ) : needsKettu ? (
+              <UpdateKettuButton />
             ) : (
               <Button
                 size="md"
@@ -455,6 +470,7 @@ export function ThemeListingPage({
                 {t('marketplace:get.verb.use')}
               </Button>
             )}
+            <CopyLinkButton url={listing.shareUrl} />
             {overflowItems.length > 0 && (
               <Dropdown
                 align="end"

@@ -5,21 +5,13 @@ import type { AppCommand, KettuApi, QuitRequest } from '@shared/ipc'
 import { isLocale, type Locale } from '@shared/locale'
 import { TERMINAL_METHODS, type TerminalEvent, type TerminalsApi } from '@shared/terminal-host'
 import { DEVICE_METHODS, type DeviceEvent } from '@shared/device-host'
-import {
-  REMOTE_DESKTOP_METHODS,
-  type RemoteDesktopBinaryViewerHandle,
-  type RemoteDesktopBinaryViewerOpenParams,
-  type RemoteDesktopEvent,
-  type RemoteDesktopViewerError,
-  type RemoteDesktopViewerInbound,
-  type RemoteDesktopViewerOutbound,
-  type RemoteDesktopViewerToHostControl,
-} from '@shared/remote-desktop'
+import { REMOTE_DESKTOP_METHODS, type RemoteDesktopEvent } from '@shared/remote-desktop'
 import { hostRequestLimit } from '@shared/host-request-limits'
 import { filePaths } from './attachments'
 import { HostsClient } from './hosts-client'
 import { hostTransport, invoke, send, subscribe } from './ipc'
 import { PortClient, type ClientPort } from './port-client'
+import { openRemoteDesktopBinaryViewer, ownClipboard } from './rd-viewer'
 
 const agents = new PortClient<HostEvent>({
   label: 'agent host',
@@ -74,131 +66,6 @@ const remoteDesktop = new PortClient<RemoteDesktopEvent>({
   transport: hostTransport('remote-desktop'),
   lazy: true,
 })
-
-let nextRdViewerSessionId = 1
-const pendingRdViewerSessions = new Map<
-  number,
-  {
-    closed: boolean
-    attach: (port: ClientPort) => void
-    fail: (error: RemoteDesktopViewerError) => void
-  }
->()
-
-ipcRenderer.on('remote-desktop:viewer-port', (event, sessionId: number) => {
-  const [port] = event.ports as unknown as ClientPort[]
-  const entry = pendingRdViewerSessions.get(sessionId)
-  pendingRdViewerSessions.delete(sessionId)
-  if (!port) {
-    if (entry && !entry.closed) {
-      entry.fail({ code: 'unavailable', message: 'Remote host service is not running' })
-    }
-    return
-  }
-  if (!entry || entry.closed) {
-    port.close()
-    return
-  }
-  entry.attach(port)
-})
-
-function openRemoteDesktopBinaryViewer(
-  hostId: string | null,
-  params?: RemoteDesktopBinaryViewerOpenParams,
-): RemoteDesktopBinaryViewerHandle {
-  const sessionId = nextRdViewerSessionId++
-  const listeners = new Set<(message: RemoteDesktopViewerInbound) => void>()
-  const queuedInbound: RemoteDesktopViewerInbound[] = []
-  const queuedOutbound: RemoteDesktopViewerToHostControl[] = []
-  let port: ClientPort | null = null
-  let closed = false
-
-  const deliver = (message: RemoteDesktopViewerInbound): void => {
-    if (closed) return
-    if (listeners.size === 0) {
-      if (queuedInbound.length < 256) queuedInbound.push(message)
-      return
-    }
-    for (const listener of [...listeners]) listener(message)
-  }
-
-  const entry = {
-    closed: false,
-    attach: (nextPort: ClientPort): void => {
-      if (closed) {
-        nextPort.close()
-        return
-      }
-      port = nextPort
-      nextPort.onmessage = (ev: { data: unknown }) => {
-        if (closed || !ev.data || typeof ev.data !== 'object') return
-        deliver(ev.data as RemoteDesktopViewerInbound)
-      }
-      nextPort.start()
-      for (const msg of queuedOutbound.splice(0)) {
-        if (closed) break
-        nextPort.postMessage({
-          type: 'control',
-          message: msg,
-        } satisfies RemoteDesktopViewerOutbound)
-      }
-    },
-    fail: (error: RemoteDesktopViewerError): void => {
-      if (closed) return
-      deliver({ type: 'error', error })
-    },
-  }
-
-  if (typeof hostId !== 'string' || hostId.length === 0) {
-    queueMicrotask(() => {
-      deliver({ type: 'fallback-rpc', routeKind: 'local' })
-    })
-  } else {
-    pendingRdViewerSessions.set(sessionId, entry)
-    send('remote-desktop:open-viewer', sessionId, hostId, params)
-  }
-
-  return {
-    send(message) {
-      if (closed) return
-      if (port) {
-        port.postMessage({ type: 'control', message } satisfies RemoteDesktopViewerOutbound)
-      } else if (queuedOutbound.length < 128) {
-        queuedOutbound.push(message)
-      }
-    },
-    onMessage(listener) {
-      listeners.add(listener)
-      if (queuedInbound.length > 0) {
-        for (const msg of queuedInbound.splice(0)) {
-          if (closed || !listeners.has(listener)) break
-          listener(msg)
-        }
-      }
-      return () => {
-        listeners.delete(listener)
-      }
-    },
-    close() {
-      if (closed) return
-      closed = true
-      entry.closed = true
-      pendingRdViewerSessions.delete(sessionId)
-      listeners.clear()
-      queuedInbound.length = 0
-      queuedOutbound.length = 0
-      if (port) {
-        try {
-          port.postMessage({ type: 'close' } satisfies RemoteDesktopViewerOutbound)
-        } catch {
-          // Ignore close send errors.
-        }
-        port.close()
-        port = null
-      }
-    },
-  }
-}
 
 // Without a listener, main falls back to a native dialog instead of waiting forever.
 const quitListeners = new Set<(request: QuitRequest) => void>()
@@ -380,6 +247,7 @@ const api: KettuApi = {
   },
   genui: {
     openFrame: (html) => invoke('genui:open-frame', html),
+    openPluginFrame: (html) => invoke('genui:open-plugin-frame', html),
     closeFrame: (url) => invoke('genui:close-frame', url),
   },
   remote: {
@@ -521,6 +389,8 @@ const api: KettuApi = {
     openLink: (id) => invoke('sharing:open-link', id),
     visitors: (id) => invoke('sharing:visitors', id),
     unpublish: (id) => invoke('sharing:unpublish', id),
+    openPage: (ref) => invoke('sharing:open-page', ref),
+    stopPage: (ref) => invoke('sharing:stop-page', ref),
     setAuto: (enabled) => invoke('sharing:set-auto', enabled),
     onChanged: onSharingChanged,
   },
@@ -579,6 +449,7 @@ const api: KettuApi = {
     installMarketplace: (listingId, options) =>
       invoke('themes:install-marketplace', listingId, options ?? {}),
     readCss: (id) => invoke('themes:read-css', id),
+    readComponents: (id) => invoke('themes:read-components', id),
     readTweakCss: (id) => invoke('themes:read-tweak-css', id),
     readCodeTheme: (id, asset) => invoke('themes:read-code-theme', id, asset),
     setTweak: (id, input) => invoke('themes:set-tweak', id, input),
@@ -610,6 +481,7 @@ const api: KettuApi = {
     chooseMcpbFile: () => invoke('dialog:choose-mcpb-file'),
     chooseExtensionFile: () => invoke('dialog:choose-extension-file'),
     choosePublishZip: () => invoke('dialog:choose-publish-zip'),
+    choosePath: (kind, current = null) => invoke('dialog:choose-path', kind, current),
     chooseMigrationFolder: (defaultPath = null) =>
       invoke('dialog:choose-migration-folder', defaultPath),
     chooseMigrationPackage: (mode = 'auto') => invoke('dialog:choose-migration-package', mode),
@@ -617,6 +489,7 @@ const api: KettuApi = {
     exportConversation: (title, markdown) => invoke('dialog:export-conversation', title, markdown),
     exportUsage: (name, format, content) => invoke('dialog:export-usage', name, format, content),
     exportBot: (name, zip) => invoke('dialog:export-bot', name, zip),
+    exportFile: (name, content) => invoke('dialog:export-file', name, content),
     saveBotFile: (botId, path) => invoke('dialog:save-bot-file', botId, path),
   },
   debug: {
@@ -676,9 +549,10 @@ const api: KettuApi = {
   },
   nativePlugins: {
     list: () => invoke('native-plugins:list'),
-    install: (id) => invoke('native-plugins:install', id),
+    install: (id, acceptRecall) => invoke('native-plugins:install', id, acceptRecall ?? null),
     uninstall: (id) => invoke('native-plugins:uninstall', id),
-    setEnabled: (id, enabled) => invoke('native-plugins:set-enabled', id, enabled),
+    setEnabled: (id, enabled, acceptRecall) =>
+      invoke('native-plugins:set-enabled', id, enabled, acceptRecall ?? null),
     restart: (id) => invoke('native-plugins:restart', id),
     checkUpdates: (id) => invoke('native-plugins:check-updates', id ?? null),
     update: (id) => invoke('native-plugins:update', id),
@@ -900,7 +774,16 @@ const api: KettuApi = {
     onEvent: (listener) => remoteDesktop.onEvent(listener),
     onConnection: (listener) => remoteDesktop.onConnection(listener),
     openBinaryViewer: (hostId, params) => openRemoteDesktopBinaryViewer(hostId, params),
+    clipboard: ownClipboard,
   } as KettuApi['remoteDesktop'],
+  screenWindows: {
+    list: () => invoke('screen-windows:list'),
+    onChanged: subscribe('screen-windows:changed'),
+    open: (handover) => send('screen-window:open', handover),
+    focus: (hostId) => send('screen-window:focus', hostId),
+    askBack: (hostId) => send('screen-window:ask-back', hostId),
+    close: (hostId) => send('screen-window:close', hostId),
+  },
 }
 
 contextBridge.exposeInMainWorld('kettu', api)

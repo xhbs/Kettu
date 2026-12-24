@@ -55,6 +55,7 @@ import { Icon } from '@renderer/components/affect/app-shell'
 import { ChatComposer } from '@renderer/components/affect/chat-composer'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import { ThemeRegionBackground } from '@renderer/components/theme-region-background'
+import { useThemeComponent } from '@renderer/features/theme-components/hooks'
 import { Button } from '@renderer/components/ui/button'
 import {
   DropdownMenu,
@@ -77,6 +78,8 @@ import { Skeleton } from '@renderer/components/ui/skeleton'
 import { toast } from '@renderer/components/ui/toast'
 import { useReferenceData } from '@renderer/features/git/gh-reference-data'
 import { TrayStyles } from '@renderer/features/session/composer/affect-styles'
+import { SendFace } from '@renderer/features/session/composer/send-face'
+import { ThemedTools } from '@renderer/features/session/composer/themed-tools'
 import { ThreadSkeleton } from '@renderer/features/session/session-states'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { useNarrowWindow } from '@renderer/features/shell/narrow'
@@ -85,7 +88,8 @@ import { SHEET, SHEET_PANEL } from '@renderer/features/shell/sheet'
 import { TITLE_FIELD, TITLE_NAME } from '@renderer/features/shell/title-name'
 import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
 import { useRenaming } from '@renderer/features/sidebar/use-renaming'
-import { errorMessage, host, hostAt, taskHost } from '@renderer/lib/host'
+import { errorMessage, host, hostAt, sessionHost, taskHost } from '@renderer/lib/host'
+import { sendErrorMessage, sendOnce } from '@renderer/lib/send-once'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { layoutStorage } from '@renderer/lib/storage'
 import { cn } from '@renderer/lib/utils'
@@ -96,6 +100,7 @@ import { useTasksStore } from '@renderer/stores/tasks'
 import { openNewSession, setTaskFlow, taskPanel } from '@renderer/stores/view'
 import { useWorkflowsStore, workflowsKey } from '@renderer/stores/workflows'
 import { DeliverableRows } from './deliverables'
+import { KeptWorktreesCard } from './kept-worktrees'
 import { Flowchart } from './flowchart'
 import { latestRound, progressText, workflowTitle } from './model'
 import {
@@ -104,7 +109,8 @@ import {
   removeStepAttachment,
   type StepAttachmentDraft,
 } from './step-attachments'
-import { CancelTaskDialog, DeleteTaskDialog, TaskMenuItems, TaskTitleField } from './task-menu'
+import { DeleteTasksDialog } from './delete-task-dialog'
+import { CancelTaskDialog, TaskMenuItems, TaskTitleField } from './task-menu'
 import { updateTask } from './actions'
 import { TaskInspector, type TaskInspectorTab } from './task-inspector'
 import { TaskRing } from './task-ring'
@@ -297,6 +303,7 @@ export default function TaskPage({ taskId, flow }: { taskId: string; flow: boole
       {view && hasNeeds && <PinnedNeedsBar view={view} onFocusNeed={handleFocusNeed} />}
       {/* Top Deliverables Card visible across both Flowchart & Timeline once the task ends */}
       {view && view.status !== 'running' && <TopDeliverablesCard view={view} />}
+      {view && <KeptWorktreesCard view={view} />}
       {flow ? (
         // The vertical flowchart's canvas fills the sheet and pans/zooms smoothly.
         <div className="flex min-h-0 flex-1 flex-col gap-2 px-5 pt-3 pb-3">
@@ -543,8 +550,8 @@ function TaskBar({
         </Button>
       </NoDrag>
       <CancelTaskDialog task={task} open={cancelling} onOpenChange={setCancelling} />
-      <DeleteTaskDialog
-        task={task}
+      <DeleteTasksDialog
+        tasks={[task]}
         open={deleting}
         onOpenChange={setDeleting}
         onDeleted={() => openNewSession(null, null)}
@@ -774,6 +781,7 @@ function StepActionComposer({
   const [sendingByKey, setSendingByKey] = useState<Record<string, true>>({})
   const field = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const toolsTheme = useThemeComponent('composer.tools')
   const mountedRef = useRef(true)
 
   useEffect(() => {
@@ -900,19 +908,36 @@ function StepActionComposer({
     if (!canSubmitTaskStepDraft(targetSendMode, liveDraft)) return
     const trimmed = sentText.trim()
     setSendingByKey((prev) => ({ ...prev, [targetKey]: true }))
-    useTasksStore.getState().setStepDraftError(targetTaskId, targetStepId, null)
+    const forgetError = () =>
+      useTasksStore.getState().setStepDraftError(targetTaskId, targetStepId, null)
+    forgetError()
     try {
       if (targetSendMode === 'queue' && targetSessionId) {
-        await host('sessions.queue', {
-          sessionId: targetSessionId,
-          content: [{ type: 'text', text: trimmed }],
-          ...(i18n.language ? { language: i18n.language } : {}),
+        const clearSent = () =>
+          useTasksStore.getState().clearStepDraft(targetTaskId, targetStepId, {
+            mode: 'text-only',
+            onlyIfTextEquals: sentText,
+            onlyIfTextVersion: sentTextVersion,
+          })
+        const language = i18n.language
+        await sendOnce({
+          place: 'task-step',
+          hostId: sessionHost(targetSessionId),
+          scope: targetSessionId,
+          sent: [trimmed, language],
+          send: (requestId) =>
+            host('sessions.queue', {
+              sessionId: targetSessionId,
+              content: [{ type: 'text', text: trimmed }],
+              ...(language ? { language } : {}),
+              requestId,
+            }),
+          onArrived: () => {
+            clearSent()
+            forgetError()
+          },
         })
-        useTasksStore.getState().clearStepDraft(targetTaskId, targetStepId, {
-          mode: 'text-only',
-          onlyIfTextEquals: sentText,
-          onlyIfTextVersion: sentTextVersion,
-        })
+        clearSent()
       } else {
         const currentDrafts = liveDraft.attachments
         const submittedAttachmentIds = new Set(currentDrafts.map((item) => item.id))
@@ -934,27 +959,43 @@ function StepActionComposer({
           }
           readyAttachments = prepared.attachments
         }
-        await useTasksStore.getState().request(targetHostId, () =>
-          hostAt(targetHostId, 'tasks.retriggerStep', {
-            taskId: targetTaskId,
-            stepId: targetStepId,
-            ...(trimmed ? { text: trimmed } : {}),
-            ...(readyAttachments.length > 0 ? { attachments: readyAttachments } : {}),
-          }),
-        )
-        useTasksStore.getState().clearStepDraft(targetTaskId, targetStepId, {
-          mode: 'all',
-          onlyIfTextEquals: sentText,
-          onlyIfTextVersion: sentTextVersion,
-          onlyAttachmentIds: submittedAttachmentIds,
+        const clearSent = () =>
+          useTasksStore.getState().clearStepDraft(targetTaskId, targetStepId, {
+            mode: 'all',
+            onlyIfTextEquals: sentText,
+            onlyIfTextVersion: sentTextVersion,
+            onlyAttachmentIds: submittedAttachmentIds,
+          })
+        await sendOnce({
+          place: 'task-retrigger',
+          hostId: targetHostId,
+          scope: targetTaskId,
+          sent: [targetStepId, trimmed, readyAttachments],
+          send: (requestId) =>
+            useTasksStore.getState().request(targetHostId, () =>
+              hostAt(targetHostId, 'tasks.retriggerStep', {
+                taskId: targetTaskId,
+                stepId: targetStepId,
+                ...(trimmed ? { text: trimmed } : {}),
+                ...(readyAttachments.length > 0 ? { attachments: readyAttachments } : {}),
+                requestId,
+              }),
+            ),
+          onArrived: () => {
+            clearSent()
+            forgetError()
+          },
         })
+        clearSent()
         toast(t('workbench.retriggerSuccess', { step: targetStepLabel }), undefined, {
           tone: 'success',
         })
       }
     } catch (reason) {
       if (useTasksStore.getState().summaries[targetTaskId]) {
-        useTasksStore.getState().setStepDraftError(targetTaskId, targetStepId, errorMessage(reason))
+        useTasksStore
+          .getState()
+          .setStepDraftError(targetTaskId, targetStepId, sendErrorMessage(reason))
       }
     } finally {
       if (mountedRef.current) {
@@ -1028,6 +1069,7 @@ function StepActionComposer({
           addDisabled={isSelectedRunningLocal ? t('composer.textOnly') : undefined}
           models={[]}
           voice={false}
+          tools={toolsTheme && ((controls) => <ThemedTools of={toolsTheme} controls={controls} />)}
           onFieldFocus={() => field.current?.focus()}
           field={
             <textarea
@@ -1060,9 +1102,8 @@ function StepActionComposer({
             />
           }
           send={
-            <button
-              type="button"
-              className="ui-ccc__send kettu-send"
+            <SendFace
+              state="send"
               aria-label={
                 isSelectedRunningLocal ? t('workbench.sendToStep') : t('workbench.retriggerButton')
               }
@@ -1073,7 +1114,7 @@ function StepActionComposer({
               onClick={() => void send()}
             >
               <Glyph icon={isSelectedRunningLocal ? ArrowUp02Icon : RefreshIcon} size={16} />
-            </button>
+            </SendFace>
           }
           labels={{
             composer: t('composer.label'),

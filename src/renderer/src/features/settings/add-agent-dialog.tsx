@@ -34,13 +34,15 @@ import {
   type AgentProxyMode,
   type AgentProxySettings,
 } from '@shared/settings'
-import { redactProxyCredentials } from '@shared/settings-catalog'
+import { wrongBypassRanges } from '@shared/proxy-bypass'
+import { redactProxyCredentials } from '@shared/proxy-text'
 import { MULTI_AGENT_HARNESSES, type AgentId, type HarnessId } from '@shared/thread'
 import { AgentMark, AgentTile } from '@renderer/components/agents/agent-mark'
 import { ProviderMark } from '@renderer/components/providers/provider-mark'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Dialog, DialogClose, DialogDescription, DialogTitle } from '@renderer/components/ui/dialog'
 import { RadioGroup, RadioGroupItem } from '@renderer/components/ui/radio-group'
+import { SheetInput } from '@renderer/components/ui/themed-field'
 import { usesModelProviders } from '@renderer/features/agents/readiness'
 import { errorMessage } from '@renderer/lib/host'
 import { clearFirstRead } from '@renderer/features/session/new-session/prepared'
@@ -54,7 +56,8 @@ import { useHostScope } from '@renderer/stores/host-scope'
 import { ensureProtocolBridge } from '@renderer/stores/protocol-bridge'
 import { openAgentSettings, openHarnessSettings } from '@renderer/stores/view'
 import { enabledModelsCount } from './providers/helpers'
-import { ProviderStatusDot } from './providers/providers-rows'
+import { ProviderProblemLabel } from './providers/provider-problem'
+import { providerProblemOf } from './providers/provider-problem-kind'
 import { harnessVersion } from './agent-helpers'
 import {
   LoadingDots,
@@ -146,7 +149,7 @@ export function AddAgentDialog({
   const [folderProbe, setFolderProbe] = useState<AgyFolderProbe | null>(null)
   const [probingFolder, setProbingFolder] = useState(false)
   const [officialEnabled, setOfficialEnabled] = useState(true)
-  const [selectedProviderIds, setSelectedProviderIds] = useState<string[]>([])
+  const [selectedProviderIds, setSelectedProviderIds] = useState<readonly string[]>([])
   const [flowState, setFlowState] = useState<AddAgentFlowState>(INITIAL_ADD_AGENT_FLOW_STATE)
   const [busy, setBusy] = useState(false)
   const [rollingBack, setRollingBack] = useState(false)
@@ -157,7 +160,7 @@ export function AddAgentDialog({
   const busyRef = useRef(false)
   const rollingBackRef = useRef(false)
   const hostSources = useHostModelProviders(hostId)
-  const { providers: hostProviders } = hostSources
+  const hostProviders = hostSources.providers.filter((provider) => !provider.disabled)
   const globalProxy = useSettingsStore((s) => s.settings.proxy ?? DEFAULT_SETTINGS.proxy)
   const checkpoint = flowState.checkpoint
   const hasPartialFailure = checkpoint !== null && flowState.lastErrorPhase !== null
@@ -205,13 +208,13 @@ export function AddAgentDialog({
   const tooLong = [...trimmed].length > AGENT_NAME_CHARS
   const supportsProviders = !!chosen && supportsModelProviders(chosen.harnessId)
   const usableSelectedProviderIds = supportsProviders
-    ? selectedProviderIds.filter((providerId) => {
-        const provider = hostProviders.find((p) => p.id === providerId)
-        return (
-          provider !== undefined &&
-          resolveProviderRoute(chosen.harnessId, provider, null).kind !== 'unavailable'
+    ? hostProviders
+        .filter(
+          (provider) =>
+            selectedProviderIds.includes(provider.id) &&
+            resolveProviderRoute(chosen.harnessId, provider, null).kind !== 'unavailable',
         )
-      })
+        .map((provider) => provider.id)
     : []
   const deepseekSkipApiKey =
     chosen?.harnessId === 'deepseek' && (!officialEnabled || usableSelectedProviderIds.length > 0)
@@ -224,6 +227,7 @@ export function AddAgentDialog({
     !useDefault && (takesKey || keyOnly) && (!supportsProviders || officialEnabled)
   const trimmedProxyUrl = proxyUrl.trim()
   const proxyUrlIssue = proxyMode === 'custom' ? checkCustomProxyUrl(trimmedProxyUrl) : null
+  const wrongRanges = wrongBypassRanges(proxyNoProxy)
   const shownProxyIssue =
     proxyUrlIssue === 'socks-credentials'
       ? 'socks-credentials'
@@ -335,8 +339,8 @@ export function AddAgentDialog({
 
   const toggleProviderSelection = (providerId: string, nextOn: boolean): void => {
     setSelectedProviderIds((prev) => {
-      if (nextOn) return prev.includes(providerId) ? prev : [...prev, providerId]
-      return prev.filter((id) => id !== providerId)
+      const others = prev.filter((id) => id !== providerId)
+      return nextOn ? [...others, providerId] : others
     })
   }
 
@@ -608,20 +612,7 @@ export function AddAgentDialog({
                   setFolder('default')
                   setAgyConfigMode('isolated')
                   setFolderProbe(null)
-                  if (!supportsModelProviders(next)) {
-                    setOfficialEnabled(true)
-                    setSelectedProviderIds([])
-                  } else {
-                    setSelectedProviderIds((prev) =>
-                      prev.filter((providerId) => {
-                        const provider = hostProviders.find((p) => p.id === providerId)
-                        return (
-                          provider !== undefined &&
-                          resolveProviderRoute(next, provider, null).kind !== 'unavailable'
-                        )
-                      }),
-                    )
-                  }
+                  if (!supportsModelProviders(next)) setOfficialEnabled(true)
                   setError(null)
                 }}
               />
@@ -634,7 +625,7 @@ export function AddAgentDialog({
                   <span className="k-agy-field-head__aux">{t('agents.add.nameAndColorHint')}</span>
                 </div>
                 <div className="k-agy-name-row">
-                  <input
+                  <SheetInput
                     id="agent-name"
                     value={lockedIdentity ? lockedIdentity.name : name}
                     autoFocus
@@ -643,7 +634,7 @@ export function AddAgentDialog({
                     disabled={identityDisabled}
                     placeholder={t('agents.add.namePlaceholder')}
                     aria-invalid={tooLong || undefined}
-                    className="ui-sg-input k-agy-input"
+                    className="k-agy-input"
                     onChange={(event) => {
                       if (!creationLocked) setName(event.target.value)
                     }}
@@ -1000,8 +991,7 @@ export function AddAgentDialog({
                           const route = resolveProviderRoute(chosen.harnessId, provider, null)
                           const needsConvert = route.kind === 'convert'
                           const isUnavailable = route.kind === 'unavailable'
-                          const checked =
-                            !isUnavailable && selectedProviderIds.includes(provider.id)
+                          const checked = usableSelectedProviderIds.includes(provider.id)
                           const enabledCount =
                             enabledModelsCount(provider.models) || provider.models.length
                           const modelsSummary =
@@ -1010,10 +1000,7 @@ export function AddAgentDialog({
                               : providerModelsCleared(provider)
                                 ? t('agents.modelProviders.noneTicked')
                                 : t('agents.modelProviders.modelCount', { count: enabledCount })
-                          const hasIssue =
-                            provider.status.state === 'auth_error' ||
-                            provider.status.state === 'unreachable' ||
-                            provider.status.state === 'error'
+                          const problem = providerProblemOf(provider)
                           return (
                             <div
                               key={provider.id}
@@ -1039,8 +1026,8 @@ export function AddAgentDialog({
                                   {modelsSummary}
                                 </span>
                                 <span className="kmp-arow__end">
-                                  {hasIssue ? (
-                                    <ProviderStatusDot provider={provider} />
+                                  {problem ? (
+                                    <ProviderProblemLabel problem={problem} />
                                   ) : hasBalanceFigure(provider) ? (
                                     <BalanceFigure provider={provider} muted />
                                   ) : null}
@@ -1140,6 +1127,10 @@ export function AddAgentDialog({
                           : 'agents.proxy.invalid',
                       )}
                     </span>
+                  ) : proxyMode === 'custom' && wrongRanges.length > 0 ? (
+                    <span className="kettu-sd__error">
+                      {t('advanced.proxy.wrongRanges', { entries: wrongRanges.join(', ') })}
+                    </span>
                   ) : proxyMode === 'follow' ? (
                     globalProxy.mode === 'custom' ? (
                       t('agents.proxy.addFollowCustomHint', {
@@ -1190,6 +1181,7 @@ export function AddAgentDialog({
                         spellCheck={false}
                         disabled={controlsBusy}
                         aria-label={t('agents.proxy.noProxyFor')}
+                        aria-invalid={wrongRanges.length > 0 || undefined}
                         placeholder="localhost, 127.0.0.1, .internal"
                         className={DIALOG_MONO_FIELD}
                         onChange={(event) => setProxyNoProxy(event.target.value)}

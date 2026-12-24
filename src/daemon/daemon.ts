@@ -62,6 +62,7 @@ import {
   orderedEnabledOwnRelays,
   type OwnRelayConfig,
 } from '@shared/settings'
+import { themeChoice } from '@shared/theme-mix'
 import { BUILTIN_THEME_ID } from '@shared/themes'
 import { addOwnRelay, removeOwnRelay, updateOwnRelay, useOwnRelay } from '../main/own-relay'
 import { OwnRelayAccessKeysStore } from '../main/remote-identity'
@@ -79,6 +80,8 @@ import {
   ensureProtocolBridge,
   registerProtocolBridge,
 } from '../main/native-plugins/protocol-bridge'
+import type { LogFn } from '../agent-host/storage'
+import { keptRecalls, recallReader } from '../main/native-plugins/recalls'
 import { SshAuditLog, sshAuditFile } from '../main/ssh-audit'
 import { SshSecretsStore, sshSecretsFile } from '../main/ssh-secrets'
 import { SshVault, sshVaultFile } from '../main/ssh-vault'
@@ -87,14 +90,17 @@ import { SharingStore } from '../main/sharing/store'
 import { KettuCloudSyncBackend } from '../main/sync/cloud-backend'
 import { DesktopLocalSyncAdapter } from '../main/sync/local-adapter'
 import { createInstalledPluginSyncBackend } from '../main/sync/plugin-backend'
+import { hasNetwork } from '../main/sync/auto-sync'
 import { ConfigSyncService, resolveOwnRelaySyncConfigs } from '../main/sync/service'
 import {
   readPluginThemes,
   readThemeFolder,
+  setThemeAppVersion,
   readThemeSources,
   readThemeTweaksFolder,
   ThemeStore,
 } from '../main/themes'
+import { watchThemeFolder } from '../main/theme-watch'
 import { installDiscoveredMcp } from '../main/mcp-install'
 import { watchClockJump, type ClockJumpWatcher } from '../main/clock-jump'
 import { RelayFeatures, RelayToken, readRelayFeatures } from '../main/relay-token'
@@ -1071,14 +1077,20 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       cipher: NO_SYSTEM_ENCRYPTION,
       plainTextAllowed: true,
       servers: () => settings.get().marketplace.mcp,
-      changed: (contents) => hosts?.marketKeysChanged(contents),
+      changed: (contents) => {
+        hosts?.marketKeysChanged(contents)
+        configSync?.localChanged()
+      },
       log: createLogger('market-keys'),
     })
     marketKeysToFlush = marketKeys
     const sshSecrets = await SshSecretsStore.load({
       file: sshSecretsFile(options.dataPath),
       cipher: null,
-      changed: (secrets) => hosts?.sshSecretsChanged(secrets),
+      changed: (secrets) => {
+        hosts?.sshSecretsChanged(secrets)
+        configSync?.localChanged()
+      },
       log: createLogger('ssh-secrets'),
     })
     const sshVault = await SshVault.load({
@@ -1086,27 +1098,40 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       secrets: sshSecrets,
       changed: (snapshot) => {
         hosts?.sshVaultChanged(snapshot)
+        configSync?.localChanged()
         admin?.sshVaultChanged(snapshot)
       },
       log: createLogger('ssh-vault'),
     })
     const sshAudit = new SshAuditLog(sshAuditFile(options.dataPath), createLogger('ssh-audit'))
     sshAuditToFlush = sshAudit
+    const nativePluginsLog = createLogger('native-plugins')
+    const logNativePlugins: LogFn = (level, message) => nativePluginsLog[level](message)
     const nativePlugins = createDaemonNativePlugins({
       dataPath: options.dataPath,
       version: options.version,
       settings,
       env: options.env,
-      log: createLogger('native-plugins'),
+      log: nativePluginsLog,
+      recalls: recallReader({
+        call: (call) => daemonMarketCall(call),
+        allowed: () => daemonMarketCatalogOn(),
+        log: logNativePlugins,
+      }),
+      keptRecalls: () => keptRecalls(options.dataPath, logNativePlugins),
     })
     nativePluginsRef = nativePlugins
-    registerProtocolBridge(nativePlugins, { appVersion: options.version })
+    registerProtocolBridge(nativePlugins, {
+      appVersion: options.version,
+      stop: () => hosts?.stopProtocolBridge(),
+    })
     await nativePlugins.init().catch((error: unknown) => {
       log.warn(
         `Could not initialize headless native plugins: ${error instanceof Error ? error.message : String(error)}`,
       )
     })
     settings.onChange((_, changed) => {
+      configSync?.localChanged()
       if (changed.has('marketplace')) marketKeys.prune()
     })
     // 采集静态系统与运行用户信息，供 remote-host 在 Welcome 中随 daemon 元数据一并上报。
@@ -1175,6 +1200,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       sshSecrets: () => sshSecrets.pushPayload(),
       onSshAudit: (record) => void sshAudit.append(record),
       onSshProbeResults: (results) => void sshVault.applyProbeResults(results),
+      onSyncedDataChanged: () => configSync?.localChanged(),
       marketOAuth: (serverId, state) => void marketKeys.setOAuth(serverId, state),
       ensureProtocolBridge: (onProgress) =>
         ensureProtocolBridge(nativePlugins, (progress) => onProgress(progress.percent)),
@@ -1207,6 +1233,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       firstStart: (harnesses) => settings.firstStart(harnesses),
       agentUsed: (agentId) => settings.agentUsed(agentId),
       pluginThemes: () => admin?.refreshThemes(),
+      pluginRecalls: (list) => void nativePlugins.applyRecalls(list),
       privateKey: identity.privateKey,
       deviceKey: deviceKey?.privateKey ?? null,
       devicePlatform,
@@ -1228,6 +1255,8 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         return status?.state === 'signed-in' ? status.account.id : null
       },
       marketAccount,
+      projectMoves: (moves) =>
+        settings.followMoves(moves, process.platform as 'darwin' | 'win32' | 'linux'),
       settingsCall: (call) =>
         answerSettingsCall(call, {
           settings,
@@ -1255,8 +1284,10 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
               themes: themesRef,
               chosenId: () => settings.get().appearance.colorTheme,
               selectTheme: (id) => {
-                settings.update({ appearance: { colorTheme: id } })
-                themesRef?.choose(id)
+                const { colorTheme, themeComponents } = settings.get().appearance
+                const installed = themesRef?.state().installed ?? []
+                settings.update({ appearance: themeChoice(id, installed, themeComponents) })
+                if (settings.get().appearance.colorTheme !== colorTheme) themesRef?.choose(id)
               },
             })
           : Promise.resolve({ error: 'The daemon themes store is still starting.' }),
@@ -1364,6 +1395,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     const themeTweaksDir = path.join(options.dataPath, 'theme-tweaks')
     const sourcesFile = path.join(options.dataPath, 'theme-sources.json')
     const pluginThemesFile = path.join(options.dataPath, PLUGIN_THEMES_FILE)
+    setThemeAppVersion(options.version)
     const [daemonThemeFolder, daemonThemeSources, daemonPluginThemes] = await Promise.all([
       readThemeFolder(themesDir),
       readThemeSources(sourcesFile),
@@ -1396,7 +1428,10 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         },
         // The daemon has no window to show a theme in; each device shows the one it chose.
         select: () => {},
-        changed: () => admin?.themesChanged(themes.hostThemes()),
+        changed: () => {
+          admin?.themesChanged(themes.hostThemes())
+          configSync?.localChanged()
+        },
       },
     )
     themesRef = themes
@@ -1574,6 +1609,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
           name: backend.name,
           kind: 'plugin',
           pluginId: backend.pluginId,
+          settingsRevision: backend.settingsRevision,
           ...(backend.description ? { description: backend.description } : {}),
           requiresPro: false,
         })),
@@ -1617,11 +1653,24 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       fetch: configSyncFetch,
       log: configSyncLog,
     })
-    running.onHostsChanged(() => configSync?.onOnlinePeersChanged())
-    configSync.onChange((state) => admin?.syncChanged(state))
-    void configSync.start().catch((error: unknown) => {
-      configSyncLog.warn(`Daemon config sync init failed: ${String(error)}`)
+    running.onHostsChanged(() => {
+      configSync?.onOnlinePeersChanged()
+      configSync?.localChanged()
     })
+    configSync.onChange((state) => admin?.syncChanged(state))
+    const daemonSync = configSync
+    void daemonSync
+      .start()
+      .then(() =>
+        daemonSync.startAutomatic({
+          hostReady: () => running.agentReady(),
+          online: () => hasNetwork(),
+          handOver: () => running.syncedChanges.ask(),
+        }),
+      )
+      .catch((error: unknown) => {
+        configSyncLog.warn(`Daemon config sync init failed: ${String(error)}`)
+      })
     const updater = new DaemonUpdater({
       version: options.version,
       bundleDir: options.bundleDir,
@@ -1776,6 +1825,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       account?.onResume(jumpMs)
       relayToken?.resume()
       running.resume()
+      configSync?.resumed()
     })
     clockJumpRef = clockJump
     // A container names its relay(s) in the environment, checked and applied at every start.
@@ -1850,6 +1900,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       `Kettu daemon ${options.version} running (pid ${process.pid}), data in ${options.dataPath}`,
     )
 
+    const stopWatchingThemes = watchThemeFolder(themesDir, () => themes.refresh({ rescan: true }))
     started = true
     let stopped: Promise<void> | null = null
     return {
@@ -1864,6 +1915,8 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
           }
           clockJump.stop()
           updater.stop()
+          stopWatchingThemes()
+          await configSync?.flushAutomatic()
           configSync?.stop()
           relayToken?.stop()
           account?.stop()

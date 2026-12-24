@@ -1,7 +1,7 @@
 import { useState, type CSSProperties, type ReactNode, type Ref } from 'react'
 import {
   AlertCircleIcon,
-  Archive01Icon,
+  Archive03Icon,
   ArrowUp02Icon,
   Bug01Icon,
   Download04Icon,
@@ -32,6 +32,7 @@ import { cn } from '@renderer/lib/utils'
 import { agentName, agentsOn, useAgentsStore } from '@renderer/stores/agents'
 import type { OtherHost } from '@renderer/stores/hosts'
 import { openReport } from '@renderer/stores/report'
+import { useSessionsStore } from '@renderer/stores/sessions'
 import { contentAttachments } from './composer/attachments'
 import { SentAttachments, UserContentView } from './entries/user-content'
 import { StatusGlint, TurnDots } from './turn-dots'
@@ -501,6 +502,7 @@ export function InstallCopyButton({ missing }: { missing: MissingCopy }) {
 /** In place of the composer: an archived session stays readable, and takes no further message. */
 export function ArchivedComposer({ sessionId }: { sessionId: string }) {
   const { t } = useTranslation('session')
+  const botMoved = useSessionsStore((s) => s.byId[sessionId]?.botMoved === true)
   const [restoring, setRestoring] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const restore = async () => {
@@ -518,20 +520,22 @@ export function ArchivedComposer({ sessionId }: { sessionId: string }) {
     <div className="flex flex-col gap-2">
       <div className="ks-bar">
         <HugeiconsIcon
-          icon={Archive01Icon}
+          icon={Archive03Icon}
           strokeWidth={1.9}
           aria-hidden
           className="ks-bar__icon size-4 shrink-0"
         />
-        <p>{t('view.archivedComposer')}</p>
-        <Button
-          variant="outline"
-          className="ks-btn"
-          disabled={restoring}
-          onClick={() => void restore()}
-        >
-          {t('view.restore')}
-        </Button>
+        <p>{t(botMoved ? 'view.botMovedComposer' : 'view.archivedComposer')}</p>
+        {!botMoved && (
+          <Button
+            variant="outline"
+            className="ks-btn"
+            disabled={restoring}
+            onClick={() => void restore()}
+          >
+            {t('view.restore')}
+          </Button>
+        )}
       </div>
       {error && (
         <p role="alert" className="min-w-0 px-1 text-xs wrap-anywhere text-danger">
@@ -562,7 +566,7 @@ export function ArchivedProjectComposer({ project }: { project: Project }) {
     <div className="flex flex-col gap-2">
       <div className="ks-bar">
         <HugeiconsIcon
-          icon={Archive01Icon}
+          icon={Archive03Icon}
           strokeWidth={1.9}
           aria-hidden
           className="ks-bar__icon size-4 shrink-0"

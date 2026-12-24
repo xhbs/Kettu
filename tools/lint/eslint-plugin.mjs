@@ -10,6 +10,14 @@
 //    both are alive, which throws "Object has been destroyed" and ends the app.
 // 5. no-raw-error-text: no caught error turned into text by hand in the renderer. A failed host
 //    request rejects with a plain object, which String() shows as "[object Object]".
+// 6. no-replacement-text: no text worked out at runtime as the second argument of replace() or
+//    replaceAll(), which expand $&, $', $` and $$ in it, so content breaks the file it goes into.
+//    It catches a variable, a call, and a template or sum holding one; a function, a written-out
+//    string and a const that holds one pass. It does not see String.raw, or a replace() reached
+//    through a computed name.
+// 7. one-way-out: no request or socket the agent host or the daemon opens by itself, past the one
+//    place that knows the proxy. It sees fetch, WebSocket and EventSource, request() and get() of
+//    Node's http and https, undici, and the parts the network modules are made of.
 import { colorLiteralMessage, findColorLiterals } from './color-literals.mjs'
 
 /** @type {import('eslint').Rule.RuleModule} */
@@ -934,12 +942,236 @@ const noRawErrorText = {
   },
 }
 
+/** The words of a class list as far as they are written out: strings, templates, `cn(…)`, a choice. */
+/** @param {any} node @returns {string} */
+function writtenClasses(node) {
+  switch (node?.type) {
+    case 'Literal':
+      return typeof node.value === 'string' ? node.value : ''
+    case 'JSXExpressionContainer':
+      return writtenClasses(node.expression)
+    case 'TemplateLiteral':
+      return [
+        ...node.quasis.map((/** @type {any} */ part) => part.value.cooked),
+        ...node.expressions.map(writtenClasses),
+      ].join(' ')
+    case 'ConditionalExpression':
+      return `${writtenClasses(node.consequent)} ${writtenClasses(node.alternate)}`
+    case 'LogicalExpression':
+      return writtenClasses(node.right)
+    case 'CallExpression':
+      return node.arguments.map(writtenClasses).join(' ')
+    default:
+      return ''
+  }
+}
+
+/** One ring, bar, spinner and segmented control for the whole app, so a theme changes all of them. */
+/** @type {import('eslint').Rule.RuleModule} */
+const sharedParts = {
+  meta: {
+    type: 'problem',
+    schema: [],
+    messages: {
+      ring: 'A ring that fills is Ring or StepRing from @renderer/components/ui/ring, so it looks the same everywhere and a theme can redraw it.',
+      bar: 'A bar that fills is Bar from @renderer/components/ui/bar, so it looks the same everywhere and a theme can redraw it.',
+      spinner:
+        'A spinner is Spinner or RingSpinner from @renderer/components/ui/spinner, and a refresh icon that turns is RefreshIcon from @renderer/components/refresh-icon, so they look the same everywhere and a theme can redraw them.',
+      segmented:
+        'A choice between segments is SegmentedControl from @renderer/components/affect/segmented-control, or from @renderer/components/segmented-control where segments wrap or have tooltips, so it looks the same everywhere and a theme can redraw it.',
+    },
+  },
+  create(context) {
+    return {
+      /** @param {any} node */
+      JSXOpeningElement(node) {
+        if (node.name.type !== 'JSXIdentifier' || !/^[a-z]/.test(node.name.name)) return
+        /** @param {string} name */
+        const attribute = (name) =>
+          node.attributes.find((/** @type {any} */ item) => item.name?.name === name)?.value
+        /** @param {string} name */
+        const word = (name) => {
+          const value = attribute(name)
+          return value?.type === 'Literal' ? value.value : undefined
+        }
+        const dash = attribute('strokeDasharray')
+        // The parts of a donut chart start where the one before ends, by an offset.
+        if (
+          node.name.name === 'circle' &&
+          dash?.type === 'JSXExpressionContainer' &&
+          dash.expression.type !== 'Literal' &&
+          !attribute('strokeDashoffset')
+        ) {
+          context.report({ node, messageId: 'ring' })
+        }
+        if (word('role') === 'progressbar') context.report({ node, messageId: 'bar' })
+        const classes = writtenClasses(attribute('className'))
+        if (/(?:^|[\s:])animate-spin(?:\s|$)/.test(classes)) {
+          context.report({ node, messageId: 'spinner' })
+        }
+        if (
+          /^(?:radiogroup|tablist|group)$/.test(word('role') ?? '') &&
+          /(?:^|[\s_-])seg(?:s|ment(?:s|ed)?)?(?:[\s_-]|$)/.test(classes)
+        ) {
+          context.report({ node, messageId: 'segmented' })
+        }
+      },
+    }
+  },
+}
+
+/**
+ * What a replace() call puts in, when it is a text only known at runtime.
+ * @param {any} argument
+ * @param {import('eslint').Scope.Scope} scope
+ * @returns {boolean}
+ */
+function isRuntimeText(argument, scope) {
+  const node = unwrapExpression(argument)
+  switch (node?.type) {
+    case 'Literal':
+    case 'ArrowFunctionExpression':
+    case 'FunctionExpression':
+      return false
+    case 'TemplateLiteral':
+      return node.expressions.some((/** @type {any} */ part) => isRuntimeText(part, scope))
+    case 'BinaryExpression':
+      return isRuntimeText(node.left, scope) || isRuntimeText(node.right, scope)
+    case 'ConditionalExpression':
+      return isRuntimeText(node.consequent, scope) || isRuntimeText(node.alternate, scope)
+    case 'Identifier': {
+      /** @type {import('eslint').Scope.Scope | null} */
+      let at = scope
+      while (at && !at.set.has(node.name)) at = at.upper
+      const variable = at?.set.get(node.name)
+      // A global such as encodeURIComponent is a function.
+      if (!variable || variable.defs.length === 0) return false
+      const [def] = variable.defs
+      if (def?.type === 'FunctionName') return false
+      if (def?.type !== 'Variable' || def.parent?.kind !== 'const' || !def.node.init) return true
+      if (def.node.id.type !== 'Identifier') return true
+      return isRuntimeText(def.node.init, variable.scope)
+    }
+    default:
+      return true
+  }
+}
+
+/** @type {import('eslint').Rule.RuleModule} */
+const noReplacementText = {
+  meta: {
+    type: 'problem',
+    schema: [],
+    messages: {
+      text: "replace() expands $&, $' and $$ in the text it puts in. Pass a function: replace(pattern, () => text).",
+    },
+  },
+  create(context) {
+    return {
+      /** @param {any} node */
+      CallExpression(node) {
+        const callee = unwrapExpression(node.callee)
+        if (
+          callee.type !== 'MemberExpression' ||
+          callee.computed ||
+          !/^replace(?:All)?$/.test(callee.property.name) ||
+          node.arguments.length !== 2
+        ) {
+          return
+        }
+        const text = node.arguments[1]
+        if (isRuntimeText(text, context.sourceCode.getScope(node))) {
+          context.report({ node: text, messageId: 'text' })
+        }
+      },
+    }
+  },
+}
+
+// What only the network modules may import, since each takes a proxy without knowing the settings.
+const PROXY_PARTS = new Set(['proxyFetch', 'createProxyAgent', 'resolveProxyForUrl'])
+const NETWORK_GLOBALS = new Set(['fetch', 'WebSocket', 'EventSource', 'XMLHttpRequest'])
+const HTTP_MODULES = new Set(['node:http', 'node:https', 'node:http2', 'http', 'https', 'http2'])
+const HTTP_CALLS = new Set(['request', 'get', 'connect'])
+
+/** @type {import('eslint').Rule.RuleModule} */
+const oneWayOut = {
+  meta: {
+    type: 'problem',
+    schema: [],
+    messages: {
+      past: '{{ name }} goes out past the proxy. Take a fetch from HostNetwork in src/agent-host/network.ts, hostFetch, or proxiedFetch in the daemon.',
+    },
+  },
+  create(context) {
+    /** @param {any} node @param {string} name */
+    const report = (node, name) => context.report({ node, messageId: 'past', data: { name } })
+    /** @param {any} node */
+    const inType = (node) => /^TS(?:TypeQuery|QualifiedName)$/.test(node.parent?.type ?? '')
+    /** The names this file has for Node's http modules. @type {Set<string>} */
+    const clients = new Set()
+    return {
+      /** @param {any} node */
+      ImportDeclaration(node) {
+        if (node.importKind === 'type') return
+        const from = String(node.source.value)
+        if (from === 'undici') report(node, from)
+        for (const part of node.specifiers) {
+          if (part.importKind === 'type') continue
+          const name = part.type === 'ImportSpecifier' ? part.imported.name : null
+          if (HTTP_MODULES.has(from)) {
+            if (name === null || name === 'default') clients.add(part.local.name)
+            else if (HTTP_CALLS.has(name)) report(part, name)
+          } else if (name !== null && PROXY_PARTS.has(name)) report(part, name)
+          else if (from === 'ws' && (name === null || name === 'WebSocket')) {
+            for (const variable of context.sourceCode.getDeclaredVariables(part)) {
+              for (const { identifier } of variable.references) {
+                const { parent } = /** @type {any} */ (identifier)
+                if (parent.type === 'NewExpression' && parent.callee === identifier) {
+                  report(parent, 'WebSocket')
+                }
+              }
+            }
+          }
+        }
+      },
+      /** @param {any} node */
+      MemberExpression(node) {
+        if (inType(node) || node.object.type !== 'Identifier') return
+        const name = node.computed ? node.property.value : node.property.name
+        const { name: object } = node.object
+        if (clients.has(object) && HTTP_CALLS.has(name)) report(node, `${object}.${name}`)
+        if ((object === 'globalThis' || object === 'global') && NETWORK_GLOBALS.has(name)) {
+          report(node, name)
+        }
+      },
+      'Program:exit'() {
+        // Names no scope of the file declares are globals.
+        const { globalScope } = context.sourceCode.scopeManager ?? {}
+        const uses = [
+          ...(globalScope?.through ?? []),
+          ...(globalScope?.variables ?? [])
+            .filter((variable) => variable.defs.length === 0)
+            .flatMap((variable) => variable.references),
+        ]
+        for (const identifier of new Set(uses.map((use) => use.identifier))) {
+          const { name } = /** @type {any} */ (identifier)
+          if (NETWORK_GLOBALS.has(name) && !inType(identifier)) report(identifier, name)
+        }
+      },
+    }
+  },
+}
+
 export const rules = {
   'no-color-literals': noColorLiterals,
   'no-unstable-store-selector': noUnstableStoreSelector,
   'no-hook-as-state': noHookAsState,
   'no-unguarded-window-contents': noUnguardedWindowContents,
   'no-raw-error-text': noRawErrorText,
+  'shared-parts': sharedParts,
+  'no-replacement-text': noReplacementText,
+  'one-way-out': oneWayOut,
 }
 
 export default { meta: { name: 'kettu' }, rules }

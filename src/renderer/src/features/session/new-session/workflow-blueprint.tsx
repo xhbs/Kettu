@@ -49,6 +49,7 @@ import {
   DialogTitle,
 } from '@renderer/components/ui/dialog'
 import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
+import { Ring } from '@renderer/components/ui/ring'
 import { Glyph } from '@renderer/features/shell/glyph'
 import {
   headOf,
@@ -68,6 +69,7 @@ import { useLocalHostLabel, useOtherHosts } from '@renderer/stores/hosts'
 import { hostScope, LOCAL_SCOPE } from '@renderer/stores/host-scope'
 import { openWorkflowEditor } from '@renderer/stores/view'
 import { useHostWorkflows } from '@renderer/stores/workflows'
+import { useLevelName } from '@renderer/features/session/composer/level-name'
 import { computeAutoPoolPreflight, useAutoPoolCatalog } from './workflow-auto-pool'
 import { AutoModelPoolPicker } from './workflow-auto-pool-picker'
 import {
@@ -131,42 +133,14 @@ function EffortArcIcon({ level }: { level: string }) {
         : norm.includes('xhigh') || norm.includes('max') || norm.includes('ultra')
           ? 1
           : 0.8
-  const r = 5.1
-  const fullArc = 2 * Math.PI * r * 0.72
-  const activeArc = fullArc * pct
   return (
-    <svg
-      width="12.5"
-      height="12.5"
-      viewBox="0 0 14 14"
-      aria-hidden="true"
-      className="shrink-0 text-current"
-    >
-      <circle
-        cx="7"
-        cy="7"
-        r={r}
-        fill="none"
-        stroke="currentColor"
-        strokeOpacity="0.22"
-        strokeWidth="1.6"
-        strokeDasharray={`${fullArc.toFixed(1)} 24`}
-        strokeLinecap="round"
-        transform="rotate(140 7 7)"
-      />
-      <circle
-        cx="7"
-        cy="7"
-        r={r}
-        fill="none"
-        stroke="currentColor"
-        strokeOpacity="0.88"
-        strokeWidth="1.6"
-        strokeDasharray={`${activeArc.toFixed(1)} 40`}
-        strokeLinecap="round"
-        transform="rotate(140 7 7)"
-      />
-    </svg>
+    <Ring
+      value={pct}
+      size={10.6}
+      width={1.4}
+      open={0.28}
+      className="m-[0.95px] [--ring-fill:color-mix(in_srgb,currentColor_88%,transparent)] [--ring-track:color-mix(in_srgb,currentColor_22%,transparent)]"
+    />
   )
 }
 
@@ -203,6 +177,7 @@ export function WorkflowBlueprint({
   workflowPins: Record<string, StepPick>
   draftPins: Record<string, StepPick>
 }) {
+  const levelName = useLevelName()
   const { t } = useTranslation(['session', 'tasks', 'common'])
   const otherHosts = useOtherHosts()
   const localHostLabel = useLocalHostLabel(t('tasks:pin.thisComputer'))
@@ -406,11 +381,11 @@ export function WorkflowBlueprint({
       return {
         agent: agentName(spec.agentId, effectiveHostId),
         model: names.model,
-        effort: names.effort,
+        effort: spec.effort ? levelName(spec.effort, names.effort) : null,
         effectiveHostId,
       }
     },
-    [hostId, otherHosts, localAgentOptions, remoteAgentOptions],
+    [hostId, otherHosts, localAgentOptions, remoteAgentOptions, levelName],
   )
 
   const selectedStep = selectedStepId ? (stepById.get(selectedStepId) ?? null) : null
@@ -836,7 +811,7 @@ export function WorkflowBlueprint({
                             )}
                             {names.effort && (
                               <span className="ml-1 inline-flex shrink-0 items-center gap-1 text-tertiary">
-                                <EffortArcIcon level={names.effort} />
+                                <EffortArcIcon level={spec.effort ?? names.effort} />
                                 <span>{names.effort}</span>
                               </span>
                             )}
@@ -1367,7 +1342,7 @@ function DagViewport({
                     </span>
                     {names.effort && (
                       <span className="inline-flex shrink-0 items-center gap-1 text-tertiary">
-                        <EffortArcIcon level={names.effort} />
+                        <EffortArcIcon level={spec.effort ?? names.effort} />
                         <span>{names.effort}</span>
                       </span>
                     )}
@@ -1397,7 +1372,7 @@ function DagViewport({
                   <span className="flex shrink-0 items-center gap-1.5">
                     {names.effort && (
                       <span className="inline-flex items-center gap-1 text-[calc(11px*var(--ui-scale))] text-tertiary">
-                        <EffortArcIcon level={names.effort} />
+                        <EffortArcIcon level={spec.effort ?? names.effort} />
                         <span>{names.effort}</span>
                       </span>
                     )}

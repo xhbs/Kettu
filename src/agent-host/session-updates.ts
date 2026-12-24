@@ -20,6 +20,22 @@ import {
 } from '@shared/thread'
 import type { PromptResult } from './connection'
 
+const TASK_NOTIFICATION = /^\s*<(?:background-)?task-notification[\s>]/
+
+/**
+ * What a message an agent's harness sends it about background work does to the thread; null for
+ * any other message. A monitor reports events while it goes on, and those end nothing.
+ */
+export function taskNotification(
+  text: string,
+): Extract<MapperEffect, { kind: 'roundResumed' }> | null {
+  if (!TASK_NOTIFICATION.test(text)) return null
+  return {
+    kind: 'roundResumed',
+    background: !text.includes('<event>') || text.includes('<status>'),
+  }
+}
+
 /** Per-turn bookkeeping the mapper needs to find "current" entries. */
 
 /** A worktree an agent made on its own, as it reported it. */
@@ -158,6 +174,9 @@ export type MapperEffect =
       /** Epoch ms when the retry was logged/observed, used to drop stale async reads. */
       observedAt?: number
     }
+  // The estimated tokens of the thought the agent is in, null once it ended or when the estimate
+  // belongs to none. `heard`: the agent itself just sent one, so its turn is alive.
+  | { kind: 'thinking'; tokens: number | null; heard: boolean }
   // The active turn entered or left an interruptible wait (such as clock.sleep or Sleep).
   | { kind: 'interruptibleWait'; id: string; active: boolean }
   // The agent's guess at the user's next message, after a turn ended.
@@ -170,6 +189,9 @@ export type MapperEffect =
   | { kind: 'agentTurn'; phase: 'joined' }
   | { kind: 'agentTurn'; phase: 'ended'; result: PromptResult }
   | { kind: 'agentTurn'; phase: 'failed'; error: unknown }
+  // The agent goes on by itself after it gave its reply, which may be within one run of its:
+  // because background work ended, or for something else that spoke to it.
+  | { kind: 'roundResumed'; background: boolean }
   // The session's own thread sent a request to its model, which renews its prompt cache, with what
   // it read from and wrote to that cache when the agent says.
   | { kind: 'request'; cache?: RequestCache }

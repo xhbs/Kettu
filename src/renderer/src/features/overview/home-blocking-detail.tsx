@@ -52,11 +52,12 @@ import { WorkflowSuggestionCard } from '@renderer/features/session/entries/sugge
 import { ContentBlock } from '@renderer/features/session/entries/tool-parts'
 import { Markdown } from '@renderer/features/session/markdown'
 import { basename, shortDuration } from '@renderer/lib/format'
-import { errorMessage, host } from '@renderer/lib/host'
+import { errorMessage } from '@renderer/lib/host'
+import { sendErrorMessage } from '@renderer/lib/send-once'
+import { sendNote } from './send-note'
 import { hostPath } from '@renderer/lib/host-paths'
 import { formatShortcut } from '@renderer/lib/platform'
 import { agentName } from '@renderer/stores/agents'
-import { useBotsStore } from '@renderer/stores/bots'
 import {
   focusSession,
   registerLiveViewer,
@@ -66,6 +67,7 @@ import {
 import { openTask } from '@renderer/stores/view'
 import { useHostName } from '@renderer/stores/window-host'
 import { useSuggestionsStore } from '@renderer/stores/workflow-suggestions'
+import { answerDelivery } from '@renderer/features/bots/discard-work'
 import { HomeFacts } from './home-agent-message'
 import { blockingFactsOf } from './home-helpers'
 import {
@@ -268,14 +270,13 @@ export function HomeBlockingEntryBody({
   const [planChoiceId, setPlanChoiceId] = useState('')
   const effectivePlanChoice = planChoiceId || planOptions?.defaultId || ''
 
+  const noteArrived = (sent: string) => setNoteText((now) => (now.trim() === sent ? '' : now))
+
   const sendOptionalFollowUpNote = async (text: string) => {
     const trimmed = text.trim()
     if (!trimmed) return
     try {
-      await host('sessions.prompt', {
-        sessionId: item.sessionId,
-        content: [{ type: 'text', text: trimmed }],
-      })
+      await sendNote(item.sessionId, trimmed)
     } catch {
       // Best-effort follow-up note after permission decision.
     }
@@ -756,14 +757,11 @@ export function HomeBlockingEntryBody({
           if (!trimmed || busy) return
           setBusy(true)
           try {
-            await host('sessions.prompt', {
-              sessionId: item.sessionId,
-              content: [{ type: 'text', text: trimmed }],
-            })
+            await sendNote(item.sessionId, trimmed, noteArrived)
             setNoteText('')
             toast(t('home.replySentToast'))
           } catch (caught) {
-            toast(errorMessage(caught))
+            toast(sendErrorMessage(caught))
           } finally {
             setBusy(false)
           }
@@ -783,14 +781,11 @@ export function HomeBlockingEntryBody({
               if (!trimmed || busy) return
               setBusy(true)
               try {
-                await host('sessions.prompt', {
-                  sessionId: item.sessionId,
-                  content: [{ type: 'text', text: trimmed }],
-                })
+                await sendNote(item.sessionId, trimmed, noteArrived)
                 setNoteText('')
                 toast(t('home.replySentToast'))
               } catch (caught) {
-                toast(errorMessage(caught))
+                toast(sendErrorMessage(caught))
               } finally {
                 setBusy(false)
               }
@@ -918,7 +913,6 @@ export function NativeBotDeliveryDetail({
 }) {
   const { t } = useTranslation('overview')
   const { t: tb } = useTranslation('bots')
-  const deliveryAction = useBotsStore((s) => s.deliveryAction)
   const [busy, setBusy] = useState(false)
   const [noteText, setNoteText] = useState('')
   const delivery = request.delivery!
@@ -931,12 +925,9 @@ export function NativeBotDeliveryDetail({
     setBusy(true)
     const note = noteText.trim()
     try {
-      await deliveryAction(request.id, action)
+      if (!(await answerDelivery(request, action))) return
       if (note && request.sessionId) {
-        await host('sessions.prompt', {
-          sessionId: request.sessionId,
-          content: [{ type: 'text', text: note }],
-        }).catch(() => {})
+        await sendNote(request.sessionId, note).catch(() => {})
       }
       setNoteText('')
       onActed(action, note || undefined)

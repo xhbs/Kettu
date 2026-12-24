@@ -105,7 +105,9 @@ export class BotTargetCards {
       const expiresAt = openEntry?.expiresAt ?? wait?.expiresAt
       const expired = expiresAt !== undefined && now >= expiresAt
 
-      if (!force && wait && openEntry && !expired) continue
+      // While a replay goes in, the card is out of the thread until its end.
+      const aside = !entry && live.replaying
+      if (!force && wait && (openEntry || aside) && !expired) continue
 
       const decision: 'ended' | 'expired' =
         force === 'expired' || expired ? 'expired' : (force ?? 'ended')
@@ -266,7 +268,9 @@ export class BotTargetCards {
     }
     this.host.touch(live.id)
     this.host.updateBadge()
-    const body = t('attention.botTargetAccess', { bot: ask.botName, host: ask.hostName })
+    const body = ask.handoff
+      ? t('attention.botHandoffAsk', { bot: ask.botName, to: ask.handoff.name })
+      : t('attention.botTargetAccess', { bot: ask.botName, host: ask.hostName })
     this.host.deps.events.attention(live.id, 'permission', this.host.titleOf(live), body, {
       id: entry.id,
     })
@@ -320,6 +324,18 @@ export class BotTargetCards {
     }
     if (decision === 'decline') {
       this.settleBotTargetAccess(sessionId, entryId, { decision: 'decline' }, device)
+      return
+    }
+    if (entry.handoff) {
+      if (decision !== 'allow_once') {
+        throw invalidParams('Handing on a job can only be allowed once or declined.')
+      }
+      this.settleBotTargetAccess(
+        sessionId,
+        entryId,
+        { decision, projectMode: 'selected_projects', projectPaths: [] },
+        device,
+      )
       return
     }
     const promote = registerProject === true
@@ -434,6 +450,7 @@ export class BotTargetCards {
           hostName: entry.hostName,
           level: entry.level ?? 'read',
           expiresAt: entry.expiresAt,
+          ...(entry.handoff ? { handoff: entry.handoff } : {}),
           ...(entry.registerProjectOnly ? { registerProjectOnly: true as const } : {}),
           ...(entry.unregisterProjectOnly
             ? {
