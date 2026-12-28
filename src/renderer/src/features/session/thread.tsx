@@ -48,8 +48,10 @@ import {
 } from '@renderer/stores/threads'
 import { useViewStore } from '@renderer/stores/view'
 import { createShellResizeDeferrer, isShellResizing } from '@renderer/features/shell/shell-resize'
+import { EachVisit } from '@renderer/features/split/each-visit'
 import { allPanes } from '@renderer/features/split/layout'
 import { Entry } from './entries/entry'
+import { EmptyReply } from './entries/empty-reply'
 import { ReplyFooter } from './entries/message-actions'
 import { RunGroup } from './entries/run-group'
 import { SshRunGroup } from './entries/ssh-run-group'
@@ -58,7 +60,9 @@ import { TurnStepsGroup } from './entries/turn-steps-group'
 import { resetTurnStepsExpanded } from './entries/turn-steps-model'
 import { FindInSession } from './find/find-in-session'
 import { JumpToLatest } from './jump-to-latest'
-import { LimitReachedNotice } from './limit-reached-notice'
+import { LimitReachedNotice } from './limit-reached-part'
+import { useSideChat } from '@renderer/features/side-window/side-context'
+import { SideMarks } from '@renderer/features/side-window/side-marks'
 import { MessageOutline } from './outline/message-outline'
 import { RevealTarget } from './outline/reveal-target'
 import { hoverReply } from './reply-hover'
@@ -88,9 +92,10 @@ import {
   type ScrollbarHold,
   type ViewportScrollFollowState,
 } from './reading-position'
-import { playEntrance } from './thread-entrance'
+import { playEntrance, type Entrance } from './thread-entrance'
 import { estimateStyleFor, onTextLayoutChange, placeholderStyleFor } from './thread-item-height'
 import { TurnStatus } from './turn-status'
+import { useSelectedText } from './use-selected-text'
 import {
   buildItems,
   estimateOf,
@@ -316,9 +321,10 @@ const ThreadItem = memo(function ThreadItem({
       data-thread-tail={isTail ? '' : undefined}
       style={estimateStyleFor(estimate)}
       className={cn(
-        // content-visibility's paint containment clips at the item's edge, but fold
-        // lines and tool rows reach 6 px past the column and their focus ring 4 px more.
-        '[overflow-clip-margin:10px]',
+        // content-visibility's paint containment clips at the item's edge, but a card's shadow
+        // reaches past it: the farthest is `--artifact-card-shadow-hover`, 16 px down with a
+        // 36 px blur. Fold lines, tool rows and their focus rings need 10 px.
+        '[overflow-clip-margin:52px]',
         // An open Popover, sticky expanded block, or elevated approval card marks its enclosing
         // item so paint containment lifts without per-item `:has(...)` subtree invalidation.
         'data-[popover-open]:[content-visibility:visible]',
@@ -338,15 +344,20 @@ const ThreadItem = memo(function ThreadItem({
       {item.type === 'status' ? (
         <TurnStatus sessionId={sessionId} afterSent={item.afterSent} />
       ) : item.type === 'reply' ? (
-        <ReplyFooter
-          replyKey={item.key}
-          sessionId={sessionId}
-          projectPath={projectPath}
-          agentIds={item.agentIds}
-          toolIds={item.toolIds}
-          endId={item.endId}
-          latest={item.latest}
-        />
+        <>
+          {item.endId !== null && (
+            <EmptyReply sessionId={sessionId} endId={item.endId} replyId={item.agentIds.at(-1)} />
+          )}
+          <ReplyFooter
+            replyKey={item.key}
+            sessionId={sessionId}
+            projectPath={projectPath}
+            agentIds={item.agentIds}
+            toolIds={item.toolIds}
+            endId={item.endId}
+            latest={item.latest}
+          />
+        </>
       ) : item.type === 'run' && isSshRun(item.signature) ? (
         <SshRunGroup
           sessionId={sessionId}
@@ -380,13 +391,18 @@ const ThreadItem = memo(function ThreadItem({
           agentName={agentName}
         />
       ) : (
-        <Entry
-          sessionId={sessionId}
-          entryId={item.id}
-          endId={item.endId}
-          projectPath={projectPath}
-          agentName={agentName}
-        />
+        <>
+          <Entry
+            sessionId={sessionId}
+            entryId={item.id}
+            endId={item.endId}
+            projectPath={projectPath}
+            agentName={agentName}
+          />
+          {(item.endId || item.char === 'e') && (
+            <EmptyReply sessionId={sessionId} endId={item.endId ?? item.id} />
+          )}
+        </>
       )}
     </MessageScrollerItem>
   )
@@ -651,26 +667,6 @@ function HoldOnScale({
   return null
 }
 
-/**
- * Whether text is selected in the thread. MessageScroller follows the end again once it is near
- * it, which would move the selection away while a reply streams, so a selection holds the thread.
- */
-function useSelectedText(viewport: RefObject<HTMLElement | null>): boolean {
-  const [selected, setSelected] = useState(false)
-  useEffect(() => {
-    const changed = (): void => {
-      const view = viewport.current
-      const selection = document.getSelection()
-      setSelected(
-        !!view && !!selection && !selection.isCollapsed && view.contains(selection.anchorNode),
-      )
-    }
-    document.addEventListener('selectionchange', changed)
-    return () => document.removeEventListener('selectionchange', changed)
-  }, [viewport])
-  return selected
-}
-
 /** Shown at the top while an older page loads there, after a beat so a quick one never flashes. */
 function OlderLoading({ sessionId }: { sessionId: string }) {
   const loading = useThreadsStore((s) => s.replicas[sessionId]?.loadingOlder ?? false)
@@ -829,6 +825,7 @@ export const Thread = memo(function Thread({
   locked?: boolean
 }) {
   const { t } = useTranslation(['session', 'common'])
+  const inSide = useSideChat() !== null
   const autoCollapseAfterTurn = useSettingsStore(
     (s) => s.settings.thread.autoCollapseAfterTurn ?? DEFAULT_SETTINGS.thread.autoCollapseAfterTurn,
   )
@@ -1210,6 +1207,7 @@ export const Thread = memo(function Thread({
     }
   }, [windowState, gapBeforeId])
   const steady = useRef<ScrollSteady | null>(null)
+  const entrance = useRef<Entrance | null>(null)
   const heldForJumpRef = useRef(held)
   useLayoutEffect(() => {
     const view = viewport.current
@@ -1218,8 +1216,12 @@ export const Thread = memo(function Thread({
     const attached = attachScrollSteady({
       viewport: view,
       content: column,
+      // An entrance moves the items by itself, which would be taken for a change of height.
       holds: () =>
-        !followBottomRef.current && returnToRef.current === null && !heldForJumpRef.current,
+        !followBottomRef.current &&
+        returnToRef.current === null &&
+        !heldForJumpRef.current &&
+        !entrance.current?.playing(),
       onShift: (by) => {
         // The anchor counts the reader's own scrolls, which this is none of.
         const anchor = pendingScrollAnchor.current
@@ -1692,6 +1694,24 @@ export const Thread = memo(function Thread({
     if (selected || returnPending || held || revealing.current !== null) return
 
     const prev = windowStateRef.current
+    if (prev === null && !gapOpenRef.current && renderedCount > windowConfig.hardCapMounted) {
+      const visible = findVisibleIndexRange(view, column, keyToIndex, shownFrom, items.length, {
+        allowHitTest: true,
+        heightAt,
+      })
+      const next =
+        visible && expandWindowForScroll(null, visible, shownFrom, items.length, windowConfig)
+      if (next) {
+        measureBeforeEvict(column, next.start, next.end, null)
+        captureScrollAnchor(view, column)
+        pendingWindowRef.current = null
+        setWindowState({
+          ...next,
+          widthBucket: activeWidthBucket.current,
+          heights: measuredHeights.current,
+        })
+      }
+    }
     if (prev !== null) {
       const visible = findVisibleIndexRange(view, column, keyToIndex, shownFrom, items.length, {
         allowHitTest: true,
@@ -2165,7 +2185,6 @@ export const Thread = memo(function Thread({
     [],
   )
   // From the first paint of its items, so the thread never shows before it enters.
-  const entrance = useRef<(() => void) | null>(null)
   useLayoutEffect(() => {
     if (entrance.current || items.length === 0 || !returnPositioned) return
     if (!viewport.current || !content.current) return
@@ -2195,7 +2214,7 @@ export const Thread = memo(function Thread({
   // Cleared too, so StrictMode's remount plays it again.
   useEffect(
     () => () => {
-      entrance.current?.()
+      entrance.current?.cancel()
       entrance.current = null
     },
     [],
@@ -2227,7 +2246,9 @@ export const Thread = memo(function Thread({
       scrollEdgeThreshold={STICK_TO_BOTTOM_THRESHOLD}
     >
       <CatchUp following={followBottom} behindRef={behindRef} />
-      <ScrollOnSend sent={sent} onSend={sendResumes} />
+      <EachVisit>
+        <ScrollOnSend sent={sent} onSend={sendResumes} />
+      </EachVisit>
       <MessageScroller
         data-kettu-region="thread"
         className="ks-thread min-h-0 flex-1 scroll-fade-y-overlay"
@@ -2310,34 +2331,41 @@ export const Thread = memo(function Thread({
                 content={content}
                 jumps={jumps}
               />
+              {!inSide && <SideMarks sessionId={sessionId} />}
             </MessageScrollerContent>
           </div>
         </MessageScrollerViewport>
-        <ReplyToSelection
-          key={`reply-${sessionId}`}
-          sessionId={sessionId}
-          agentName={agentName}
-          content={content}
-          viewport={viewport}
-          commenting={commenting}
-        />
+        <EachVisit>
+          <ReplyToSelection
+            key={`reply-${sessionId}`}
+            sessionId={sessionId}
+            agentName={agentName}
+            content={content}
+            viewport={viewport}
+            commenting={commenting}
+          />
+        </EachVisit>
         <JumpToLatest sessionId={sessionId} working={working} onJump={jumpToEnd} />
         <OlderLoading sessionId={sessionId} />
-        <MessageOutline
-          sessionId={sessionId}
-          working={working}
-          viewport={viewport}
-          content={content}
-          jumps={jumps}
-        />
+        {!inSide && (
+          <MessageOutline
+            sessionId={sessionId}
+            working={working}
+            viewport={viewport}
+            content={content}
+            jumps={jumps}
+          />
+        )}
         <RevealTarget sessionId={sessionId} viewport={viewport} content={content} jumps={jumps} />
-        <FindInSession
-          key={`find-${sessionId}`}
-          sessionId={sessionId}
-          viewport={viewport}
-          content={content}
-          jumps={jumps}
-        />
+        <EachVisit>
+          <FindInSession
+            key={`find-${sessionId}`}
+            sessionId={sessionId}
+            viewport={viewport}
+            content={content}
+            jumps={jumps}
+          />
+        </EachVisit>
       </MessageScroller>
       <HoldOnScale
         holdRef={scaleHold}

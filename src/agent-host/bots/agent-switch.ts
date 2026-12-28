@@ -5,9 +5,10 @@
 import type { AgentOptions } from '@shared/agent-host'
 import { decodeProviderModelChoice, hasUsableEffortChoices } from '@shared/agent-providers'
 import { harnessOf, type AgentId } from '@shared/agents'
-import type { Bot, BotChanges } from '@shared/bots'
+import type { Bot, BotChanges, BotRequest } from '@shared/bots'
 import { modelHasNoLevels } from '@shared/effort'
 import { isConfigValue } from '@shared/thread'
+import { cleanText } from './chat-text'
 import { resolveModelChoiceValue } from '../agent-options'
 
 function isBotEffortCompatibleOnTarget(
@@ -18,8 +19,9 @@ function isBotEffortCompatibleOnTarget(
   if (model !== null) {
     const decoded = decodeProviderModelChoice(model)
     if (decoded !== null) {
+      if (modelHasNoLevels(targetOptions?.noLevels, model)) return false
       if (modelHasNoLevels(targetOptions?.noLevels, decoded.modelId)) return false
-      const known = targetOptions?.levels?.[decoded.modelId]
+      const known = targetOptions?.levels?.[model] ?? targetOptions?.levels?.[decoded.modelId]
       if (hasUsableEffortChoices(known)) return isConfigValue(known, effort)
       return true
     }
@@ -124,4 +126,30 @@ export function resolveBotAgentSwitchSelection(params: {
   }
 
   return { model: nextModel, effort: nextEffort }
+}
+
+/** The model asked for, or else the Bot's own when the work runs on the Bot's agent. */
+export function modelFor(
+  bot: Bot,
+  agentId: AgentId,
+  asked: string | null | undefined,
+): string | null {
+  if (asked !== undefined) return cleanText(asked)
+  return agentId === bot.agentId ? cleanText(bot.model) : null
+}
+
+export function refreshModel(bot: Bot, request: BotRequest): void {
+  if (request.inheritBotModel && request.agentId === bot.agentId) {
+    request.model = modelFor(bot, request.agentId, undefined)
+  }
+}
+
+/** The effort asked for, or else the Bot's own when the work runs on the Bot's agent. */
+export function effortFor(
+  bot: Bot,
+  agentId: AgentId,
+  asked: string | null | undefined,
+): string | null {
+  if (asked !== undefined) return cleanText(asked)
+  return agentId === bot.agentId ? cleanText(bot.effort) : null
 }

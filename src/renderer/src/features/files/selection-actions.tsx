@@ -1,11 +1,12 @@
 // Words selected in a PDF's, a Word or a PowerPoint file's preview: the same Comment and Ask as a
 // Markdown file's reading view, laid over the stage. The pages scroll under it, so a scroll drops
-// them.
+// them. A Bot's file column wraps its Markdown and code in one too, which scrolls with them.
 
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { firstLineSelectionRect } from '@shared/selection-anchor'
 import type { FilePassage } from './file-quote'
 import { PassageActions, type PassageAgent, type PassageAt } from './passage-actions'
+import { cn } from '@renderer/lib/utils'
 
 /** Chromium's `getSelection` on a shadow root, which the DOM types leave out. */
 interface ShadowSelectableRoot extends ShadowRoot {
@@ -20,7 +21,8 @@ export default function SelectionActions({
   onSelect,
   onComment,
   onAsk,
-  className = 'absolute inset-0',
+  flow = false,
+  passageOf,
   children,
 }: {
   /** The file as a quote names it. */
@@ -29,10 +31,13 @@ export default function SelectionActions({
   canComment: boolean
   queued: boolean
   onSelect?: (passage: FilePassage | null) => void
-  className?: string
   onComment: (passage: FilePassage, note: string) => Promise<void>
   onAsk: (passage: FilePassage) => void
-  /** The stage, which fills the box. */
+  /** The box is as tall as what it holds, instead of filling the stage. */
+  flow?: boolean
+  /** The passage a selected range is, for text whose lines are known; the words alone without it. */
+  passageOf?: (range: Range) => FilePassage | null
+  /** The stage, which fills the box, or the text in it. */
   children: ReactNode
 }) {
   const box = useRef<HTMLDivElement>(null)
@@ -42,17 +47,20 @@ export default function SelectionActions({
     width: number
   } | null>(null)
   // While a comment is written its words keep their place, though the focus took the selection.
-  const [writing, setWriting] = useState(false)
+  const writing = useRef(false)
   const onSelectRef = useRef(onSelect)
+  const passageOfRef = useRef(passageOf)
   useEffect(() => {
     onSelectRef.current = onSelect
+    passageOfRef.current = passageOf
   })
 
   useEffect(() => {
     const root = box.current
-    if (!root || writing) return
+    if (!root) return
     let frame = 0
     const read = () => {
+      if (writing.current) return
       const selection = selectionIn(root)
       const range = selection?.rangeCount ? selection.getRangeAt(0) : null
       const inside = !!range && !range.collapsed && within(root, range.commonAncestorContainer)
@@ -61,7 +69,7 @@ export default function SelectionActions({
         onSelectRef.current?.(null)
         return setSelected(null)
       }
-      const passage: FilePassage = { lines: null, text }
+      const passage = passageOfRef.current?.(range) ?? { lines: null, text }
       onSelectRef.current?.(passage)
       const rect = range.getBoundingClientRect()
       const firstLine = firstLineSelectionRect(range.getClientRects(), rect) ?? rect
@@ -92,25 +100,26 @@ export default function SelectionActions({
       if (selectionIn(root)?.isCollapsed ?? true) later()
     }
     const scrolled = () => {
-      setSelected(null)
+      if (!writing.current) setSelected(null)
     }
-    root.addEventListener('mouseup', later)
+    // A drag often ends outside a narrow preview.
+    document.addEventListener('mouseup', later)
     root.addEventListener('keyup', later)
     root.addEventListener('scroll', scrolled, true)
     document.addEventListener('selectionchange', changed)
     return () => {
       cancelAnimationFrame(frame)
-      root.removeEventListener('mouseup', later)
+      document.removeEventListener('mouseup', later)
       root.removeEventListener('keyup', later)
       root.removeEventListener('scroll', scrolled, true)
       document.removeEventListener('selectionchange', changed)
     }
-  }, [writing])
+  }, [])
 
   return (
-    <div ref={box} className={className}>
+    <div ref={box} className={cn(flow ? 'relative min-w-0 flex-none' : 'absolute inset-0')}>
       {children}
-      {selected && (writing || canComment || agent) && (
+      {selected && (canComment || agent) && (
         <PassageActions
           key={selected.passage.text}
           path={path}
@@ -126,9 +135,9 @@ export default function SelectionActions({
             setSelected(null)
             onAsk(passage)
           }}
-          onWriting={() => setWriting(true)}
+          onWriting={() => (writing.current = true)}
           onClose={() => {
-            setWriting(false)
+            writing.current = false
             setSelected(null)
           }}
         />

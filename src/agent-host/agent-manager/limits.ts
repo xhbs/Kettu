@@ -63,7 +63,7 @@ import {
   antigravitySignInMethod,
   antigravityTierMultiple,
 } from '../vendor-usage/antigravity'
-import { cursorModelsConfigOption, parseCursorModelList } from '../acp/cursor-config'
+import { parseCursorModelList, type CursorCliModel } from '../acp/cursor-config'
 import { hermesConfigState, readHermesConfigOption } from '../acp/hermes-config'
 import { hasEmptyAgyModelTable, validAgyModelChoices } from '../acp/agy-model'
 import {
@@ -116,8 +116,10 @@ import {
   sameLimitsErrorAction,
   sameEmail,
 } from './accounts'
+import { liveSessionCount, runInHiddenSession, withHiddenSession } from './hidden-activity'
 import {
   accountMoved,
+  awaitsRun,
   readForCurrentAccount,
   readForOther,
   runsOnOldAccount,
@@ -413,6 +415,7 @@ export class UsageLimits {
   }
 
   clearLimitsError(slot: Slot): void {
+    slot.limitsAwaitRun = false
     slot.limitsError = null
     slot.limitsErrorAction = null
   }
@@ -426,6 +429,7 @@ export class UsageLimits {
     const nextAction = error ? action : null
     const waited = slot.limitsPending
     slot.limitsPending = false
+    if (error) slot.limitsAwaitRun = false
     if (
       !waited &&
       slot.limitsError === error &&
@@ -590,11 +594,11 @@ export class UsageLimits {
       const now = Date.now()
       const version = runtime.init.version ?? slot.h.binaryVersion
       if (!version || compareVersions(version, '3.1.0') < 0) return
-      let hiddenSession: string | null = null
       let reply: unknown
       try {
-        hiddenSession = (await connection.newSession(os.homedir(), { hidden: 'limits' })).sessionId
-        reply = await connection.request<unknown>('_account/read', { sessionId: hiddenSession })
+        reply = await runInHiddenSession(runtime, os.homedir(), 'limits', (sessionId) =>
+          connection.request!<unknown>('_account/read', { sessionId }),
+        )
       } catch (error) {
         if (this.isMethodNotFoundError(error)) {
           slot.limitsUnsupported = true
@@ -604,8 +608,6 @@ export class UsageLimits {
           )
         }
         throw this.limitsError(slot, error)
-      } finally {
-        if (hiddenSession) await connection.closeSession(hiddenSession).catch(() => {})
       }
       const usage = parseMistralAccount(reply, now)
       if (!usage) throw this.limitsError(slot, new Error(t('agent.unknownUsageReply')))
@@ -793,7 +795,7 @@ export class UsageLimits {
     let limits: PlanLimit[]
     const epoch = slot.accountEpoch
     try {
-      limits = await connection.readLimits()
+      limits = await withHiddenSession(runtime, () => connection.readLimits!())
     } catch (error) {
       if (readForOther(slot, epoch)) return
       throw this.limitsError(slot, error)
@@ -802,9 +804,9 @@ export class UsageLimits {
     const now = Date.now()
     slot.limitsReadAt = now
     this.clearLimitsError(slot)
-    const mergedRaw = throughGateway(slot)
-      ? []
-      : mergeReadLimits([...slot.limits.values()], limits, now)
+    const known = [...slot.limits.values()]
+    const opts = slot.def.id === 'claude-code' ? { monotonic: true } : undefined
+    const mergedRaw = throughGateway(slot) ? [] : mergeReadLimits(known, limits, now, opts)
     const merged =
       slot.def.id === 'codex' && limits.length === 0
         ? pruneStaleCodexSpendLimits(mergedRaw)
@@ -1021,6 +1023,7 @@ export class UsageLimits {
       })
     } catch (error) {
       if (readForOther(slot, epoch)) return
+      if (awaitsRun(slot, error, now)) return this.host.emit(slot)
       if (error instanceof KeychainRefused) {
         throw new HostError('agent_error', t('agent.keychainRefused', { agent: slot.name }))
       }
@@ -1063,15 +1066,14 @@ export class UsageLimits {
   }
 
   /**
-   * Populates Cursor's cached models via `cursor-agent --list-models` without creating an ACP
-   * session (Cursor ACP does not support deleting probe sessions). Preserves existing ACP options
-   * when already known and surfaces auth-required / timeout / failure states cleanly.
+   * The models `cursor-agent --list-models` names, without an ACP session (Cursor ACP does not
+   * support deleting probe sessions). Surfaces auth-required / timeout / failure states cleanly.
    */
-  async readCursorCliModels(
+  async listCursorModels(
     slot: Slot,
     log: (message: string) => void,
     { strict }: { strict: boolean },
-  ): Promise<ConfigOption[] | null> {
+  ): Promise<CursorCliModel[] | null> {
     const agentId = slot.id
     const timeoutMs = this.host.timings.optionsMs
     const noOptionsError = () =>
@@ -1115,8 +1117,8 @@ export class UsageLimits {
       if (strict) throw noOptionsError()
       return null
     }
-    const option = cursorModelsConfigOption(parseCursorModelList(run.stdout))
-    if (!option) {
+    const models = parseCursorModelList(run.stdout)
+    if (models.length === 0) {
       if (authNeeded) {
         const combined = `${run.stdout}\n${stderr}`
         if (await this.host.checkProxyUnreachable(agentId, combined)) {
@@ -1131,10 +1133,8 @@ export class UsageLimits {
       if (strict) throw noOptionsError()
       return null
     }
-    const config = [option]
-    this.host.hooks().optionsSeen(agentId, config, this.host.deps.reportsDir)
     this.host.signedIn(agentId)
-    return config
+    return models
   }
 
   hermesConfigOptions(slot: Slot) {
@@ -1909,6 +1909,7 @@ export class UsageLimits {
   async releaseAfterAntigravitySwitch(slot: Slot): Promise<void> {
     void this.cancelAntigravityUsage(slot)
     await this.host.hooks().accountChanged(slot.id)
+    // Only count user sessions: hidden sessions run on the old account.
     if (slot.runtime && this.host.hooks().liveSessions(slot.id) === 0) {
       await this.host.stopProcess(slot)
     }
@@ -1970,7 +1971,7 @@ export class UsageLimits {
     }
     if (slot.runtime && !slot.runtime.connection.unpromptedSessions) return false
     const wasRunning = Boolean(slot.runtime)
-    if (options?.restartIdle && slot.runtime && this.host.hooks().liveSessions(slot.id) === 0) {
+    if (options?.restartIdle && slot.runtime && liveSessionCount(slot, this.host.hooks()) === 0) {
       // A long-lived idle `agy acp` process keeps pre-upgrade tier metadata cached; restart it
       // only when no live sessions are attached so existing sessions are never interrupted.
       await this.host.stopProcess(slot)
@@ -2022,7 +2023,7 @@ export class UsageLimits {
       if (
         !wasRunning &&
         slot.runtime &&
-        this.host.hooks().liveSessions(slot.id) === 0 &&
+        liveSessionCount(slot, this.host.hooks()) === 0 &&
         !slot.idleTimer
       ) {
         this.host.sessionsChanged(slot.id)

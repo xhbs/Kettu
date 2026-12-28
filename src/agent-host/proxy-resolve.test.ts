@@ -80,6 +80,18 @@ describe('proxy URL normalization and redaction', () => {
       'socks5://user:pass@127.0.0.1:10808',
     )
     expect(normalizeProxyUrl('ftp://proxy.example.com:21')).toBeNull()
+    expect(normalizeProxyUrl('http://127.0.0.1:0')).toBeNull()
+    expect(normalizeProxyUrl('http://127.0.0.1:00')).toBeNull()
+    expect(normalizeProxyUrl('socks5://127.0.0.1:0')).toBeNull()
+    expect(normalizeProxyUrl('http://127.0.0.1:3128/path')).toBeNull()
+    expect(normalizeProxyUrl('http://alice:s3cr3t@127.0.0.1:3128/path')).toBeNull()
+    expect(normalizeProxyUrl('http://127.0.0.1:3128?q=1')).toBeNull()
+    expect(normalizeProxyUrl('http://127.0.0.1:3128#frag')).toBeNull()
+    expect(normalizeProxyUrl('http://127.0.0.1:3128//')).toBeNull()
+    expect(normalizeProxyUrl('socks5://127.0.0.1:1080/path')).toBeNull()
+    expect(normalizeProxyUrl('http://alice:s3cr3t@127.0.0.1:3128/')).toBe(
+      'http://alice:s3cr3t@127.0.0.1:3128',
+    )
     expect(normalizeProxyUrl('not a proxy')).toBeNull()
     expect(normalizeProxyUrl('')).toBeNull()
   })
@@ -129,7 +141,7 @@ describe('PAC and OS system proxy parsing', () => {
     expect(matchesNoProxy(new URL('https://api.telegram.org/'), '*')).toBe(true)
   })
 
-  it('matches address ranges as the desktop does, and looks no name up', () => {
+  it('matches a list as the desktop does, and looks no name up', () => {
     for (const { list, url, direct } of BYPASS_EXAMPLES) {
       expect(matchesNoProxy(new URL(url), list), `${list} ${url}`).toBe(direct)
     }

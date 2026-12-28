@@ -66,6 +66,9 @@ jobs:
       - name: Fetch Cua Driver
         run: node tools/install/cua-driver.mjs
 
+      - name: Fetch Remote Desktop
+        run: node tools/install/remote-desktop.mjs
+
       - name: Build app
         run: pnpm build
         env:

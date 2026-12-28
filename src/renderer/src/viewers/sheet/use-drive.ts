@@ -3,6 +3,7 @@
 
 import { useEffect, useSyncExternalStore } from 'react'
 import { RUNTIME_VERSION } from '@shared/artifact-capabilities'
+import { COPY_MESSAGE_BYTES } from '@shared/artifact-runtime/page-messages'
 import {
   BOOK_FORMATS,
   BOOK_INPUT_CHARS,
@@ -23,6 +24,7 @@ export type BookAsk =
       shown: { sheet: string | null; was: string | null }
     }
   | { do: 'format'; format: BookFormat; color: string | null }
+  | { do: 'hit'; seq: number; x: number; y: number }
 
 const COLOR = /^#[0-9a-fA-F]{6}$/
 
@@ -34,7 +36,8 @@ function fromParent(event: MessageEvent): BookDrive | null {
   return data.kind === 'select-book' ||
     data.kind === 'select-book-do' ||
     data.kind === 'select-book-input' ||
-    data.kind === 'select-book-format'
+    data.kind === 'select-book-format' ||
+    data.kind === 'select-book-hit'
     ? (data as BookDrive)
     : null
 }
@@ -77,6 +80,18 @@ window.addEventListener('message', (event) => {
           typeof drive.color === 'string' && COLOR.test(drive.color) ? drive.color : null
         asked?.({ do: 'format', format: drive.format, color })
       }
+      return
+    case 'select-book-hit':
+      if (
+        Number.isSafeInteger(drive.seq) &&
+        drive.seq >= 1 &&
+        typeof drive.x === 'number' &&
+        Number.isFinite(drive.x) &&
+        typeof drive.y === 'number' &&
+        Number.isFinite(drive.y)
+      ) {
+        asked?.({ do: 'hit', seq: drive.seq, x: drive.x, y: drive.y })
+      }
   }
 })
 const subscribe = (notify: () => void): (() => void) => {
@@ -98,4 +113,18 @@ export function useDrive(onAsk: (ask: BookAsk) => void): BookState | null {
 /** Hands a report to the page script, which sends it to the window. */
 export function report(book: BookReport): void {
   window.dispatchEvent(new CustomEvent(BOOK_REPORT_EVENT, { detail: book }))
+}
+
+/** The most a copy's report may be, less what the page script wraps it in. */
+const COPY_BYTES = COPY_MESSAGE_BYTES - 2_048
+
+/** Hands copied cells to the window to put on the clipboard; false when no window does that. */
+export function copyThroughWindow(text: string, html: string): boolean {
+  if (!latest?.copies) return false
+  const fits = (copy: BookReport) =>
+    new TextEncoder().encode(JSON.stringify(copy)).length <= COPY_BYTES
+  const whole: BookReport = { t: 'copy', text, html }
+  const plain: BookReport = { t: 'copy', text, html: null }
+  report(fits(whole) ? whole : fits(plain) ? plain : { t: 'copy', text: null, html: null })
+  return true
 }

@@ -6,6 +6,8 @@
  * - While scrolling, if the viewport approaches previously virtualized placeholders, the mounted
  *   range expands (with a lookahead buffer) unless total mounted items exceed a safety cap or the
  *   scroll jumps over an unmounted gap.
+ * - A thread that is scrolled without a pause mounts every item it passes, so past twice the cap the
+ *   far ones are evicted at once.
  * - After scrolling settles (idle debounce), items far outside the viewport are measured once and
  *   evicted to exact-height placeholders to keep DOM and heap bounded.
  */
@@ -28,35 +30,35 @@ export interface ThreadWindowConfig {
 }
 
 export const DESKTOP_WINDOW_CONFIG: ThreadWindowConfig = {
-  windowThreshold: 120,
-  overscanItems: 40,
-  expandBufferItems: 20,
-  hardCapMounted: 180,
-  pinTail: 10,
-  hysteresis: 8,
-  idleEvictMs: 350,
-}
-
-/** Tighter virtualization tier for desktop 2-3 pane splits so off-screen items evict sooner. */
-export const DESKTOP_SPLIT_WINDOW_CONFIG: ThreadWindowConfig = {
-  windowThreshold: 64,
-  overscanItems: 24,
-  expandBufferItems: 14,
-  hardCapMounted: 110,
+  windowThreshold: 38,
+  overscanItems: 18,
+  expandBufferItems: 16,
+  hardCapMounted: 96,
   pinTail: 10,
   hysteresis: 6,
   idleEvictMs: 320,
 }
 
+/** Tighter virtualization tier for desktop 2-3 pane splits so off-screen items evict sooner. */
+export const DESKTOP_SPLIT_WINDOW_CONFIG: ThreadWindowConfig = {
+  windowThreshold: 32,
+  overscanItems: 14,
+  expandBufferItems: 12,
+  hardCapMounted: 76,
+  pinTail: 10,
+  hysteresis: 5,
+  idleEvictMs: 300,
+}
+
 /** Compact virtualization tier for desktop 4+ pane grids to cap combined DOM across panes. */
 export const DESKTOP_GRID_WINDOW_CONFIG: ThreadWindowConfig = {
-  windowThreshold: 44,
-  overscanItems: 16,
-  expandBufferItems: 10,
-  hardCapMounted: 76,
+  windowThreshold: 26,
+  overscanItems: 10,
+  expandBufferItems: 8,
+  hardCapMounted: 60,
   pinTail: 8,
   hysteresis: 4,
-  idleEvictMs: 280,
+  idleEvictMs: 260,
 }
 
 export const WEB_WINDOW_CONFIG: ThreadWindowConfig = {
@@ -274,12 +276,17 @@ export function expandWindowForScroll(
 ): IndexRange | null {
   const renderedCount = totalItems - shownFrom
   if (renderedCount <= config.windowThreshold) return null
-  // Never start evicting while the user is actively scrolling; wait for idle eviction.
-  if (current === null) return null
-
   const lastIndex = totalItems - 1
   const visStart = Math.min(lastIndex, Math.max(shownFrom, visible.start))
   const visEnd = Math.min(lastIndex, Math.max(visStart, visible.end))
+
+  if (current === null) {
+    // Evicting waits for the scrolling to settle, unless what has mounted meanwhile has no end.
+    return renderedCount > config.hardCapMounted * 2
+      ? clampNeededRange(shownFrom, lastIndex, visStart, visEnd, config.hardCapMounted)
+      : null
+  }
+
   const needStart = Math.max(shownFrom, visStart - config.expandBufferItems)
   const needEnd = Math.min(lastIndex, visEnd + config.expandBufferItems)
 
