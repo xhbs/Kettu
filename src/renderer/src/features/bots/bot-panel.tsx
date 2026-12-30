@@ -580,6 +580,13 @@ export const BotProfileColumn = memo(function BotProfileColumn({
         void handleSpaceDrop(event)
       }}
     >
+      {!floating && (
+        <div
+          aria-hidden="true"
+          data-kettu-region="topbar"
+          className="kbp-drag-bar app-region-drag"
+        />
+      )}
       <div className="kbp-tools app-region-no-drag">
         <Tooltip>
           <TooltipTrigger
@@ -635,10 +642,10 @@ export const BotProfileColumn = memo(function BotProfileColumn({
                 />
               ) : (
                 <>
-                  <div className="kbp-subhead app-region-no-drag">
+                  <div className="kbp-subhead">
                     <button
                       type="button"
-                      className="kbp-subhead__back"
+                      className="kbp-subhead__back app-region-no-drag"
                       onClick={() => setTasksPage({ kind: 'list' })}
                     >
                       <Glyph icon={ArrowLeft01Icon} size={14} />
@@ -2934,8 +2941,8 @@ function TaskDetail({
 
   return (
     <div className="kbp-td-shell">
-      <div className="kbp-subhead app-region-no-drag">
-        <button type="button" className="kbp-subhead__back" onClick={onBack}>
+      <div className="kbp-subhead">
+        <button type="button" className="kbp-subhead__back app-region-no-drag" onClick={onBack}>
           <Glyph icon={ArrowLeft01Icon} size={14} />
           <span>{t('panel.tasks')}</span>
         </button>
@@ -3102,8 +3109,8 @@ function WorkflowDetail({
   if (!task) {
     return (
       <div className="kbp-td-shell">
-        <div className="kbp-subhead app-region-no-drag">
-          <button type="button" className="kbp-subhead__back" onClick={onBack}>
+        <div className="kbp-subhead">
+          <button type="button" className="kbp-subhead__back app-region-no-drag" onClick={onBack}>
             <Glyph icon={ArrowLeft01Icon} size={14} />
             <span>{t('panel.tasks')}</span>
           </button>
@@ -3133,8 +3140,8 @@ function WorkflowDetail({
 
   return (
     <div className="kbp-td-shell">
-      <div className="kbp-subhead app-region-no-drag">
-        <button type="button" className="kbp-subhead__back" onClick={onBack}>
+      <div className="kbp-subhead">
+        <button type="button" className="kbp-subhead__back app-region-no-drag" onClick={onBack}>
           <Glyph icon={ArrowLeft01Icon} size={14} />
           <span>{t('panel.tasks')}</span>
         </button>
